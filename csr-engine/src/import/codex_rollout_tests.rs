@@ -1893,3 +1893,9 @@ fn rollout_that_vanishes_before_open_is_a_soft_skip() {
     let vanished = dir.path().join("rollout-vanished.jsonl");
     assert!(parse_rollout(&vanished).unwrap().is_none());
 }
+
+#[path = "codex_rollout_delta_tests.rs"]
+mod delta_tests;
+
+#[path = "codex_relink_tests.rs"]
+mod relink_tests;

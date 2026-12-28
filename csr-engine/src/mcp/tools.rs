@@ -19,8 +19,6 @@ use crate::storage::witness_verdicts::VerdictChannel;
 use crate::storage::Storage;
 use crate::temporal;
 
-use super::tool_guards as guards;
-
 /// Demote-channel memories age three times faster when active forgetting is
 /// enabled. This models synaptic downscaling: disproven code memories weaken
 /// through the existing decay mechanism rather than being deleted. The T4
@@ -46,10 +44,10 @@ impl SearchProjectScope {
     /// `MCP_CLIENT_CWD` only) feeds *only* the `project="all"` family boost —
     /// changing its source would silently change ranking for every explicit
     /// `project="all"` call, which is out of scope here. `default_scope_project`
-    /// (from `cross_project::resolve_client_dir` + `resolve_project_from_cwd`,
-    /// `MCP_CLIENT_CWD` then `CLAUDE_PROJECT_DIR`) is what an *omitted* project
-    /// resolves to — see module docs on why `MCP_CLIENT_CWD` alone left every
-    /// Claude Code stdio search unscoped.
+    /// (from `cross_project::resolve_client_dir`: `MCP_CLIENT_CWD`, then
+    /// `CLAUDE_PROJECT_DIR`, then the server's folder) is what an *omitted*
+    /// project resolves to — see that function's docs on why `MCP_CLIENT_CWD`
+    /// alone left every Claude Code stdio search unscoped.
     fn resolve_with(
         storage: &Storage,
         requested_project: Option<&str>,
@@ -611,86 +609,10 @@ pub(crate) async fn stamp_whole_call(
 }
 
 /// Full semantic search with rich XML results.
-pub async fn reflect_on_past(
-    storage: &Arc<Storage>,
-    embeddings: &Arc<EmbeddingEngine>,
-    search: &Arc<RwLock<SearchEngine>>,
-    query: &str,
-    limit: usize,
-    min_score: f32,
-    project: Option<&str>,
-) -> Result<String> {
-    super::stage_timing::scope(
-        query,
-        reflect_on_past_untimed(
-            storage, embeddings, search, query, limit, min_score, project,
-        ),
-    )
-    .await
-}
-
-async fn reflect_on_past_untimed(
-    storage: &Arc<Storage>,
-    embeddings: &Arc<EmbeddingEngine>,
-    search: &Arc<RwLock<SearchEngine>>,
-    query: &str,
-    limit: usize,
-    min_score: f32,
-    project: Option<&str>,
-) -> Result<String> {
-    validate_page(0, limit)?;
-    let search_mode = search_mode_from(std::env::var("CSR_SEARCH_MODE").ok().as_deref());
-    // `partition_enabled` (the pre-existing `CSR_NO_VALIDITY_PARTITION` kill
-    // switch) gates ancestry availability too, so it must NOT be folded with
-    // `CSR_DREAM_CONSUMPTION` — that fold is exactly the regression the
-    // rejected first T2 attempt shipped (it killed release-ancestry ranking
-    // whenever dream consumption defaulted off). `consumption_enabled` gates
-    // ONLY whether the resolved verdict map is populated; ancestry loads
-    // independently of it — see `CandidateSignals`'s doc.
-    let partition_enabled = validity_partition_enabled();
-    let consumption_mode = consumption_mode_for_partition(partition_enabled);
-    let active_forgetting = active_forgetting_enabled();
-    // Retrieval-handle fast path: `conv_<uuid>` (or a bare UUID) resolves by
-    // exact tag. Falls through to semantic search only when the tag matches
-    // nothing, so a stale handle still gets a best-effort answer.
-    if let Some(conv_id) = extract_conv_id(query) {
-        if let Some(result) = lookup_by_conv_tag(
-            storage,
-            conv_id,
-            query,
-            limit.max(5),
-            consumption_mode,
-            active_forgetting,
-        )? {
-            return Ok(result);
-        }
-    }
-
-    let embed_start = Instant::now();
-    let query_vec = embed_query(embeddings, query).await?;
-    let embed_ms = embed_start.elapsed().as_millis() as u64;
-    super::stage_timing::stage("embed", embed_start);
-    let intent_start = Instant::now();
-    let rerank_intent = resolve_rerank_intent(embeddings, &query_vec).await;
-    super::stage_timing::stage("intent", intent_start);
-
-    reflect_on_past_with_vec_intent(
-        storage,
-        search,
-        &query_vec,
-        query,
-        limit,
-        min_score,
-        project,
-        embed_ms,
-        partition_enabled,
-        consumption_mode,
-        active_forgetting,
-        rerank_intent,
-        search_mode,
-    )
-    .await
-}
+#[path = "tools_multiquery.rs"]
+mod multiquery_recall;
+pub use multiquery_recall::reflect_on_past;
+pub(super) use multiquery_recall::{keyword_recall, more_from_parts, reflect_with_hints};
 
 /// Keyword-only recall for a server whose configured daemon is not
 /// answering: the production pipeline in FTS mode — no query embedding, no
@@ -923,8 +845,10 @@ pub(crate) enum RecallRerankMode<'a> {
     Candidate(&'a crate::search::trained_rerank::LinearModel),
 }
 
+#[cfg(test)]
+use crate::search::hybrid::collapse_to_sessions_by;
 use crate::search::hybrid::{
-    collapse_to_sessions_by, id_channel_weight, keyword_chunk_hits, RRF_K,
+    collapse_ranked_sessions, id_channel_weight, keyword_chunk_hits, RRF_K,
 };
 pub use crate::search::hybrid::{search_mode_from, SearchMode};
 
@@ -1076,6 +1000,15 @@ fn sink_live_session(enriched: &mut [EnrichedResult], storage: &Storage, query: 
     sink_session_hits(enriched, storage, live.as_deref(), query);
 }
 
+#[path = "echo_recall.rs"]
+mod echo_recall;
+#[path = "echo_turn.rs"]
+mod echo_turn;
+#[path = "tools_exact_phrase.rs"]
+mod exact_phrase;
+#[path = "tool_evidence.rs"]
+mod tool_evidence;
+
 /// Sink the rows that cannot answer a question below the rows that can, never
 /// dropping one: first the rows that only restate a question
 /// ([`crate::search::echo::is_question_echo`]), then CSR's own search-result
@@ -1093,7 +1026,10 @@ fn sink_non_answers(enriched: &mut [EnrichedResult], query: &str) {
         .map(|result| {
             (
                 result.chunk.id.clone(),
-                non_answer_class(&result.chunk.content, query),
+                non_answer_class(&result.chunk.content, query).max(u8::from(
+                    !result.chunk.conversation_id.starts_with("plan:")
+                        && echo_turn::transcript_question_copy(&result.chunk.content, query),
+                )),
             )
         })
         .collect();
@@ -1499,16 +1435,31 @@ async fn reflect_on_past_with_vec_in_scope_mode(
     super::stage_timing::stage("format", format_start);
     // Session attributes appear only while the episode channel runs; with it
     // off the page is the chunk-only page, byte for byte.
-    if search_mode == SearchMode::Hybrid && crate::search::episodes::channel_active(storage) {
-        return Ok(annotate_sessions(xml, &page.enriched));
-    }
-    Ok(xml)
+    let xml =
+        if search_mode == SearchMode::Hybrid && crate::search::episodes::channel_active(storage) {
+            annotate_sessions(xml, &page.enriched)
+        } else {
+            xml
+        };
+    let wide = wide_evidence::gather(
+        storage,
+        query,
+        scope,
+        &page.enriched,
+        partition_enabled,
+        consumption_mode,
+        active_forgetting,
+    )
+    .await;
+    let xml = inline_evidence::append(xml, &page.inline_evidence);
+    Ok(wide_evidence::append(xml, &wide))
 }
 
 /// The final result page of the production recall pipeline, before it is
 /// formatted: what `reflect_on_past` returns and what the health probe reads.
 struct FinalPage {
     enriched: Vec<EnrichedResult>,
+    inline_evidence: Vec<inline_evidence::Evidence>,
     display_rank_scores: Vec<DisplayRankScore>,
     search_ms: u64,
     /// Cross-encoder summary of the recall; `None` off the CE path.
@@ -1551,6 +1502,7 @@ const VECTOR_POOL_MIN: usize = 120;
 #[derive(Clone)]
 struct SettledPool {
     enriched: Vec<EnrichedResult>,
+    inline_evidence: Vec<inline_evidence::Evidence>,
     display_rank_scores: Vec<DisplayRankScore>,
     search_ms: u64,
     /// Cross-encoder summary of the recall that built this pool.
@@ -1594,6 +1546,7 @@ impl SettledPool {
         SettledPool {
             published: frozen,
             enriched,
+            inline_evidence: fresh.inline_evidence,
             display_rank_scores,
             search_ms: fresh.search_ms,
             ce: fresh.ce,
@@ -1759,209 +1712,13 @@ fn clear_pool_cache(storage: &Arc<Storage>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn reflect_final_page(
-    storage: &Arc<Storage>,
-    search: &Arc<RwLock<SearchEngine>>,
-    query_vec: &[f32],
-    query: &str,
-    limit: usize,
-    min_score: f32,
-    scope: &SearchProjectScope,
-    partition_enabled: bool,
-    consumption_mode: ConsumptionMode,
-    active_forgetting: bool,
-    rerank_intent: &str,
-    search_mode: SearchMode,
-    rerank_mode: RecallRerankMode<'_>,
-    record_retrievals: bool,
-) -> Result<FinalPage> {
-    // Read before the pool is built: a verdict that lands while it is built
-    // leaves the pool keyed to the older generation, i.e. stale, never fresh.
-    let gen_start = Instant::now();
-    let verdict_generation = storage.verdict_generation();
-    super::stage_timing::stage("p_verdict_gen", gen_start);
-    let mut pool = settled_pool(
-        storage,
-        search,
-        query_vec,
-        query,
-        limit,
-        min_score,
-        scope,
-        partition_enabled,
-        consumption_mode,
-        active_forgetting,
-        rerank_intent,
-        search_mode,
-        rerank_mode,
-    )
-    .await?;
-    // Only the runtime ranking is paged later; an offline eval run under
-    // another reranker must not stand in for it.
-    pool.published = limit.min(pool.enriched.len());
-    if matches!(rerank_mode, RecallRerankMode::Runtime) {
-        cache_pool(
-            storage,
-            PoolKey::new(
-                query,
-                scope,
-                min_score,
-                search_mode,
-                partition_enabled,
-                consumption_mode,
-                active_forgetting,
-                verdict_generation,
-            ),
-            pool.clone(),
-        );
-    }
-    let mut enriched = pool.enriched;
-    enriched.truncate(limit);
-
-    if crate::mcp::stage_probe::is_active() {
-        let ranked: Vec<(String, String, f32)> = enriched
-            .iter()
-            .map(|e| (e.chunk.id.clone(), e.chunk.conversation_id.clone(), e.score))
-            .collect();
-        crate::mcp::stage_probe::record_stage("final_page", &ranked);
-    }
-
-    // TAD: log each RETURNED memory as an MCP-search retrieval event — after the
-    // limit cut, so telemetry agrees with what the caller actually saw.
-    // session_id="mcp" is a fixed label for the retrieval log, not the Claude Code
-    // session (that one is `live_session_id`, used by the sink). Non-fatal.
-    if record_retrievals {
-        for e in &enriched {
-            let _ = storage.log_retrieval_event(&e.chunk.id, "chunk", "mcp_search", "mcp");
-        }
-    }
-
-    Ok(FinalPage {
-        enriched,
-        display_rank_scores: pool.display_rank_scores,
-        search_ms: pool.search_ms,
-        ce: pool.ce,
-        cross_source_collapsed: pool.cross_source_collapsed,
-        exhausted: pool.exhausted,
-    })
-}
-
-/// Gather, fuse, sink and settle a pool wide enough for the first `need`
-/// rows. Sinking happens over the whole pool BEFORE any cut, so the rows that
-/// carry no answer give their slots to rows that do.
-#[allow(clippy::too_many_arguments)]
-async fn settled_pool(
-    storage: &Arc<Storage>,
-    search: &Arc<RwLock<SearchEngine>>,
-    query_vec: &[f32],
-    query: &str,
-    need: usize,
-    min_score: f32,
-    scope: &SearchProjectScope,
-    partition_enabled: bool,
-    consumption_mode: ConsumptionMode,
-    active_forgetting: bool,
-    rerank_intent: &str,
-    search_mode: SearchMode,
-    rerank_mode: RecallRerankMode<'_>,
-) -> Result<SettledPool> {
-    // OVERFETCH (validity partition, issue 2; non-answer sinks): fetching
-    // exactly `need` candidates lets one demoted or sunk top-N hit permanently
-    // displace the valid N+1 candidate — it was never fetched, so the sink has
-    // nothing to promote. Fetch extra, sink over the full set, cut at the end.
-    let first = recall_pool(need);
-    let memo = CallMemo::default();
-    let mut pass = reflect_gather_pass(
-        storage,
-        search,
-        query_vec,
-        query,
-        first,
-        vector_pool(need),
-        min_score,
-        scope,
-        partition_enabled,
-        consumption_mode,
-        active_forgetting,
-        rerank_intent,
-        search_mode,
-        rerank_mode,
-        need,
-        &memo,
-    )
-    .await?;
-    let mut search_ms = pass.search_ms;
-
-    // ADAPTIVE REFETCH (single, bounded): when demotions and the same-text collapse
-    // leave fewer than `need` valid distinct texts AND the first window came back full,
-    // refetch ONCE at 10*need (hard cap) and repartition; if still short, accept.
-    let valid = pass
-        .enriched
-        .iter()
-        .filter(|e| !is_demote_channel(&pass.validity, &e.chunk.id));
-    let (rows, distinct) = (valid.clone().count(), page::distinct_rows(valid));
-    if distinct < need && pass.window_full {
-        // Echoes left out of the first window, or copies the page shows once, took
-        // places the page needs: read wider than the first window, not the 10x floor.
-        let widened = if pass.echo_dropped > 0 || distinct < rows {
-            first.saturating_mul(3)
-        } else {
-            0
-        };
-        let refetch = need.saturating_mul(10).max(widened);
-        if refetch > first {
-            pass = reflect_gather_pass(
-                storage,
-                search,
-                query_vec,
-                query,
-                refetch,
-                refetch,
-                min_score,
-                scope,
-                partition_enabled,
-                consumption_mode,
-                active_forgetting,
-                rerank_intent,
-                search_mode,
-                rerank_mode,
-                need,
-                &memo,
-            )
-            .await?;
-            search_ms += pass.search_ms;
-        }
-    }
-
-    let mut enriched = pass.enriched;
-    let ids_before: Vec<String> = enriched.iter().map(|e| e.chunk.id.clone()).collect();
-    // Sink resolved chunks AND dream-verdict-demoted chunks BEFORE the limit
-    // cut so stale results do not occupy slots that should go to
-    // unresolved/non-demoted chunks ranked below them.
-    settle_window(&mut enriched, storage, &pass.validity, active_forgetting);
-    // Last ordering step: the caller's own live chat answers no past question.
-    sink_live_session(&mut enriched, storage, query);
-    // The same text in two conversations is one row, kept at the better place
-    // it holds in the order the caller gets. Done last: a copy the sinks move
-    // down (the live chat, a resolved or demoted row) must not have given the
-    // places of the copies above it away.
-    let same_text = collapse_same_text(&mut enriched);
-    // The label reads the order the caller gets, not the one before the sinks.
-    let ce = refresh_ce(pass.ce, pass.ce_inputs.as_ref(), &ids_before, &enriched);
-    Ok(SettledPool {
-        enriched,
-        display_rank_scores: pass.display_rank_scores,
-        search_ms,
-        ce,
-        exhausted: !pass.window_full,
-        published: 0,
-        cross_source_collapsed: Collapsed {
-            same_text,
-            ..pass.cross_source_collapsed
-        },
-    })
-}
+#[path = "tools_inline_evidence.rs"]
+mod inline_evidence;
+#[path = "tools_settle.rs"]
+mod settle;
+#[path = "tools_wide_evidence.rs"]
+mod wide_evidence;
+use settle::{reflect_final_page, settled_pool};
 
 /// What the passes of one recall share. The adaptive refetch runs the gather
 /// pass a second time over a wider window for the same query; a chunk already
@@ -2020,6 +1777,11 @@ impl CallMemo {
 /// single adaptive refetch before cutting.
 struct GatherPass {
     enriched: Vec<EnrichedResult>,
+    /// Eligible passage candidates in their independent ranked order. Keep
+    /// them separate until the normal grouped pool has completely settled.
+    passage_candidates: Option<Vec<EnrichedResult>>,
+    /// Only eligible originally picked representatives can receive inline evidence.
+    inline_anchor_ids: HashSet<String>,
     /// Effective rerank scores keyed only for candidates whose rank differs
     /// from pure raw-score order. Later structural partitions do not alter it.
     display_rank_scores: Vec<DisplayRankScore>,
@@ -2198,9 +1960,36 @@ fn ce_pair_text(chunk: &crate::import::ConversationChunk) -> String {
     )
 }
 
+#[cfg(test)]
+#[path = "answer_weights.rs"]
+mod answer_weights;
 #[path = "tools_ce_pool.rs"]
 mod ce_pool;
-use ce_pool::{ce_pool_ids, log_ce_rows, log_ce_scores};
+#[cfg(test)]
+#[path = "fast8.rs"]
+mod fast8;
+#[path = "independent.rs"]
+mod independent;
+#[cfg(test)]
+#[path = "joint_core7.rs"]
+mod joint_core7;
+#[path = "tools_lexical.rs"]
+mod lexical;
+#[path = "tools_passage.rs"]
+mod passage;
+#[cfg(test)]
+#[path = "rep8.rs"]
+mod rep8;
+#[cfg(test)]
+#[path = "thread_answer.rs"]
+mod thread_answer;
+#[path = "tools_turn.rs"]
+mod turn;
+#[path = "weighted.rs"]
+mod weighted;
+#[path = "weighted_page.rs"]
+mod weighted_page;
+use ce_pool::{ce_pool_ids, final_ce_summary, log_ce_rows, log_ce_scores};
 
 /// Order produced by [`ce_reorder`].
 #[derive(Debug, PartialEq)]
@@ -2968,11 +2757,16 @@ pub(crate) fn recall_lanes_enabled() -> bool {
 /// The keyword reads of one recall pass: the rows that depend on the query and
 /// the window size alone.
 struct KeywordLegs {
+    /// Per phrase, the ids of a deeper keyword read ([`wide_evidence`]).
+    wide: Vec<Vec<String>>,
+    variant_lex: Vec<Vec<String>>,
     postings_hits: Vec<(String, f64)>,
     postings_weight: f64,
     keyword: crate::search::hybrid::KeywordChunkHits,
     reflection_fts_hits: Vec<(String, usize, f64)>,
     reflection_prefix_ids: Vec<String>,
+    /// The chunks that hold the whole query as one phrase ([`exact_phrase`]).
+    phrase: Vec<crate::import::ConversationChunk>,
     /// Milliseconds each read took, by stage name (read on the lane thread).
     leg_ms: Vec<(&'static str, f64)>,
 }
@@ -2987,71 +2781,15 @@ fn keyword_legs(
     search_mode: SearchMode,
     family: Option<&[&str]>,
 ) -> Result<KeywordLegs> {
-    read_keyword_legs(storage, query, fetch, search_mode, family, false)
-}
-
-fn leg_rows<T: Default>(read: Result<T>, strict: bool) -> Result<T> {
-    match read {
-        Err(e) if !strict && !crate::storage::chunk_keyword::is_interrupt(&e) => Ok(T::default()),
-        result => result,
-    }
-}
-
-fn read_keyword_legs(
-    storage: &Storage,
-    query: &str,
-    fetch: usize,
-    search_mode: SearchMode,
-    family: Option<&[&str]>,
-    strict: bool,
-) -> Result<KeywordLegs> {
-    let mut postings_hits: Vec<(String, f64)> = Vec::new();
-    let mut postings_weight = 0.0_f64;
-    // Empty (no allocation) unless stage timing is on.
-    let timing = super::stage_timing::enabled();
-    let mut leg_ms: Vec<(&'static str, f64)> = Vec::new();
-    if search_mode == SearchMode::Hybrid {
-        let idents = crate::search::identifiers::analyze_query(query);
-        if !idents.is_empty() {
-            let sub_start = Instant::now();
-            postings_hits = leg_rows(storage.search_postings(&idents, fetch, family), strict)?;
-            if timing {
-                leg_ms.push(("f_postings", sub_start.elapsed().as_secs_f64() * 1000.0));
-            }
-            if !postings_hits.is_empty() {
-                postings_weight = id_channel_weight(&idents, &postings_term_dfs(storage, &idents));
-            }
-        }
-    }
-    let sub_start = Instant::now();
-    let family_vec = family.map(<[&str]>::to_vec);
-    let keyword = if strict {
-        crate::search::hybrid::keyword_chunk_hits_strict(storage, query, fetch, family_vec)?
-    } else {
-        keyword_chunk_hits(storage, query, fetch, family_vec)?
-    };
-    if timing {
-        leg_ms.push(("f_chunks_fts", sub_start.elapsed().as_secs_f64() * 1000.0));
-    }
-    let sub_start = Instant::now();
-    let reflection_fts_hits = leg_rows(storage.fts5_search_reflections(query, fetch), strict)?;
-    if timing {
-        leg_ms.push(("f_refl_fts", sub_start.elapsed().as_secs_f64() * 1000.0));
-    }
-    let sub_start = Instant::now();
-    let reflection_prefix_ids =
-        leg_rows(storage.fts5_reflection_prefix_matches(query, fetch), strict)?;
-    if timing {
-        leg_ms.push(("f_refl_prefix", sub_start.elapsed().as_secs_f64() * 1000.0));
-    }
-    Ok(KeywordLegs {
-        postings_hits,
-        postings_weight,
-        keyword,
-        reflection_fts_hits,
-        reflection_prefix_ids,
-        leg_ms,
-    })
+    multiquery_recall::read_pooled_keywords(
+        storage,
+        query,
+        &multiquery_recall::phrases(),
+        fetch,
+        search_mode,
+        family,
+        false,
+    )
 }
 
 /// Start [`keyword_legs`] on the blocking pool over a lane connection of its
@@ -3082,6 +2820,7 @@ fn spawn_keyword_lane_with(
     }
     let storage = Arc::clone(storage);
     let query = query.to_string();
+    let extras = multiquery_recall::phrases();
     let family: Option<Vec<String>> = scope
         .effective_project
         .is_some()
@@ -3094,7 +2833,15 @@ fn spawn_keyword_lane_with(
         let family: Option<Vec<&str>> = family
             .as_ref()
             .map(|projects| projects.iter().map(String::as_str).collect());
-        read_keyword_legs(&lane, &query, fetch, search_mode, family.as_deref(), true)
+        multiquery_recall::read_pooled_keywords(
+            &lane,
+            &query,
+            &extras,
+            fetch,
+            search_mode,
+            family.as_deref(),
+            true,
+        )
     }))
 }
 
@@ -3207,178 +2954,14 @@ fn sink_rig_rows(
     }
 }
 
-/// The cross-encoder stage of hybrid recall: score the pool (first
-/// [`CE_POOL`] fused chunks plus the S1 top sessions' representatives) and
-/// return the new session order with its score summary. Fails open: with no
-/// model or a scoring error the S1 order comes back unchanged, no summary.
-#[allow(clippy::too_many_arguments)]
-fn ce_rerank_stage(
-    query: &str,
-    collapsed: Vec<String>,
-    fused: Vec<String>,
-    enriched: &[EnrichedResult],
-    session_keys: &HashMap<String, String>,
-    answer_class: &HashMap<String, u8>,
-    representatives: &HashMap<String, Vec<PoolChunk>>,
-    admitted: &[String],
-    memo: &CallMemo,
-    daemon: Option<&crate::search::vector_ipc::VectorProxy>,
-) -> (Vec<String>, HashMap<String, f32>) {
-    if collapsed.is_empty() {
-        return (collapsed, HashMap::new());
-    }
-    let ce_start = Instant::now();
-    let result = ce_rerank_stage_inner(
-        query,
-        collapsed,
-        fused,
-        enriched,
-        session_keys,
-        answer_class,
-        representatives,
-        admitted,
-        memo,
-        daemon,
-    );
-    super::stage_timing::stage("ce", ce_start);
-    result
-}
+#[path = "tools_vectors.rs"]
+mod vector_candidates;
 
-#[allow(clippy::too_many_arguments)]
-fn ce_rerank_stage_inner(
-    query: &str,
-    collapsed: Vec<String>,
-    fused: Vec<String>,
-    enriched: &[EnrichedResult],
-    session_keys: &HashMap<String, String>,
-    answer_class: &HashMap<String, u8>,
-    representatives: &HashMap<String, Vec<PoolChunk>>,
-    admitted: &[String],
-    memo: &CallMemo,
-    daemon: Option<&crate::search::vector_ipc::VectorProxy>,
-) -> (Vec<String>, HashMap<String, f32>) {
-    let by_id: HashMap<&str, &EnrichedResult> = enriched
-        .iter()
-        .map(|result| (result.chunk.id.as_str(), result))
-        .collect();
-    let fused: Vec<String> = fused
-        .into_iter()
-        .filter(|id| by_id.contains_key(id.as_str()))
-        .collect();
-    let protected: Vec<String> = collapsed
-        .iter()
-        .take(CE_PROTECTED_SESSIONS)
-        .filter(|id| by_id.contains_key(id.as_str()))
-        .cloned()
-        .collect();
-    let mut pool = ce_pool_ids(&fused, &protected, CE_POOL);
-    // Status-intent admissions ride on top of the window (empty otherwise).
-    for id in admitted {
-        if by_id.contains_key(id.as_str()) && !pool.contains(id) {
-            pool.push(id.clone());
-        }
-    }
-    tracing::debug!(pool = ?pool, "cross-encoder pool (chunk ids)");
-    // A server that forwards to the daemon scores there and never loads the
-    // model: the model and its ORT arena would stay resident in every
-    // server. Without a daemon the process scores for itself.
-    let encoder = match daemon {
-        Some(_) => None,
-        None => {
-            let Some(encoder) = cross_encoder::global() else {
-                warn_ce_unavailable("model files unavailable");
-                return (collapsed, HashMap::new());
-            };
-            Some(encoder)
-        }
-    };
-    let texts: Vec<String> = pool
-        .iter()
-        .map(|id| ce_pair_text(&by_id[id.as_str()].chunk))
-        .collect();
-    let units: Vec<&str> = texts.iter().map(String::as_str).collect();
-    let keys: Vec<String> = pool
-        .iter()
-        .zip(&texts)
-        .map(|(id, text)| CallMemo::ce_key(id, text))
-        .collect();
-    let score_fresh = |fresh: &[&str]| -> Result<Vec<f32>> {
-        match (daemon, encoder) {
-            (Some(daemon), _) => {
-                super::stage_timing::count("ce_pairs", fresh.len() as u64);
-                daemon
-                    .rerank(query, fresh)
-                    .ok_or_else(|| anyhow::anyhow!("daemon rerank unavailable"))
-            }
-            (None, Some(encoder)) => encoder.score(query, fresh),
-            (None, None) => anyhow::bail!("no cross-encoder"),
-        }
-    };
-    let scores = match memo.ce_scores(&keys, &units, score_fresh) {
-        Ok(scores) if scores.len() == pool.len() => scores,
-        Ok(scores) => {
-            warn_ce_unavailable(&format!(
-                "scorer returned {} scores for {} units",
-                scores.len(),
-                pool.len()
-            ));
-            return (collapsed, HashMap::new());
-        }
-        Err(error) => {
-            warn_ce_unavailable(&format!("{error:#}"));
-            return (collapsed, HashMap::new());
-        }
-    };
-    let scored: Vec<(String, String, u8, f32)> = pool
-        .iter()
-        .zip(scores)
-        .map(|(id, score)| {
-            (
-                id.clone(),
-                session_keys.get(id).cloned().unwrap_or_else(|| id.clone()),
-                answer_class.get(id).copied().unwrap_or(0),
-                score,
-            )
-        })
-        .collect();
-    let ordered =
-        ce_reorder_with_representatives(&collapsed, session_keys, &scored, representatives);
-    if tracing::enabled!(tracing::Level::DEBUG) {
-        let picks = ce_reorder(&collapsed, session_keys, &scored).order;
-        log_ce_scores(&scored);
-        log_ce_rows(&ordered, &picks, session_keys, &scored, &by_id);
-    }
-    (ordered.order, ordered.by_session)
-}
-
-/// The cross-encoder summary of the list the caller finally shows, for the
-/// relevance label. `final_sessions` is the session of each final row, best
-/// first; `scores` the cross-encoder score per session. The top is the score of
-/// the row that ended up first, the runner-up the next scored row, the median
-/// over every scored row: the label reads the scores that order the output,
-/// not the pool's best before later filters and sinks moved rows. `None` when
-/// the first row has no finite score (not pooled, or the cross-encoder did not
-/// run), where the caller keeps the cosine label.
-fn final_ce_summary(
-    final_sessions: &[&str],
-    scores: &HashMap<String, f32>,
-) -> Option<format::CeSummary> {
-    let mut seen: HashSet<&str> = HashSet::new();
-    let ranked: Vec<Option<f32>> = final_sessions
-        .iter()
-        .filter(|session| seen.insert(**session))
-        .map(|session| scores.get(*session).copied().filter(|s| s.is_finite()))
-        .collect();
-    let top = (*ranked.first()?)?;
-    let runner_up = ranked.iter().skip(1).flatten().next().copied();
-    let all: Vec<f32> = ranked.iter().flatten().copied().collect();
-    let median = format::CeSummary::from_scores(&all)?.median;
-    Some(format::CeSummary {
-        top,
-        runner_up,
-        median,
-    })
-}
+#[path = "tools_ce_rerank.rs"]
+mod ce_stage;
+use ce_stage::ce_rerank_stage;
+#[cfg(test)]
+use ce_stage::ce_rerank_stage_inner;
 
 /// One retrieval + enrichment pass for `reflect_on_past_with_vec`: HNSW
 /// search (chunks + reflections) at window size `fetch`, TAD/decay scoring,
@@ -3422,33 +3005,34 @@ async fn reflect_gather_pass(
     super::stage_timing::stage("p_lane_spawn", lane_start);
     let search_start = Instant::now();
 
-    // Search BOTH chunks and reflections unless keyword-only ablation is active.
-    let (chunk_results, reflection_results) = if search_mode == SearchMode::Fts {
-        (Vec::new(), Vec::new())
-    } else {
-        let idx = search.read().await;
-        let chunks = if scope.effective_project.is_some() {
-            let mut ids = HashSet::new();
-            for project in &scope.family_projects {
-                ids.extend(storage.get_chunk_ids_for_project(project)?);
-            }
-            idx.search_chunks_filtered(query_vec, vector_fetch, min_score, &ids)
-        } else {
-            idx.search_chunks(query_vec, vector_fetch, min_score)
-        };
-        let reflections = idx.search_reflections(query_vec, vector_fetch, min_score);
-        (chunks, reflections)
-    };
+    let vector_candidates::Candidates {
+        variant_pages,
+        chunks: chunk_results,
+        chunk_rows,
+        reflections: reflection_results,
+        gemma_dims,
+        full,
+    } = vector_candidates::gather(
+        storage,
+        search,
+        scope,
+        search_mode,
+        policy,
+        query,
+        query_vec,
+        vector_fetch,
+        min_score,
+    )
+    .await?;
+    let gemma = gemma_dims.is_some();
     let search_ms = search_start.elapsed().as_millis() as u64;
     super::stage_timing::stage("hnsw", search_start);
     let decay_start = Instant::now();
-    let mut window_full =
-        chunk_results.len() == vector_fetch || reflection_results.len() == vector_fetch;
+    let mut window_full = full;
 
-    // Enrich chunk results with metadata
     let chunk_ids: Vec<String> = chunk_results.iter().map(|r| r.id.clone()).collect();
     let sub_start = Instant::now();
-    let chunks = storage.get_chunks_by_ids(&chunk_ids)?;
+    let chunks = chunk_rows.map_or_else(|| storage.get_chunks_by_ids(&chunk_ids), Ok)?;
     super::stage_timing::stage("d_chunks_by_ids", sub_start);
     let mut verdict_lane = spawn_verdict_prefetch(storage, &chunks);
 
@@ -3587,9 +3171,7 @@ async fn reflect_gather_pass(
         }
     }
 
-    // Snapshot only candidates produced by the semantic/reflection channels.
-    // FTS-only chunks are appended below and still participate in reranking,
-    // but must not receive a semantic-list RRF contribution.
+    // Only semantic candidates (or a checked answer from their turn) receive semantic credit.
     let semantic_candidate_ids: HashSet<String> = enriched
         .iter()
         .map(|result| result.chunk.id.clone())
@@ -3598,12 +3180,15 @@ async fn reflect_gather_pass(
     super::stage_timing::stage("decay_enrich", decay_start);
     let fts_start = Instant::now();
     let mut fts_order = Vec::new();
-    // Identifier-postings channel (hybrid only): ranked chunk ids, best first,
-    // and the channel weight the query's identifiers earn. Empty and 0.0 when
-    // the query has no identifiers or the postings table is absent or empty.
+    let mut turn_hit = None;
+    let mut phrase = exact_phrase::Phrase::default();
+    let mut witness_order = Vec::new();
+    // Hybrid identifier postings and the weight earned by the query.
     let mut postings_hits: Vec<(String, f64)> = Vec::new();
     let mut postings_weight = 0.0_f64;
+    let mut variant_lex = Vec::new();
     let mut reflection_fts_hits: Vec<(String, usize, f64)> = Vec::new();
+    let mut recovered_ids = HashSet::new();
     let mut reflection_prefix_ids: Vec<String> = Vec::new();
     // Hybrid always supplements semantic retrieval with FTS5. Vector mode
     // skips FTS entirely; FTS mode reaches this block with no semantic hits.
@@ -3632,16 +3217,22 @@ async fn reflect_gather_pass(
         postings_hits = legs.postings_hits;
         postings_weight = legs.postings_weight;
         let mut fts_window_full = legs.keyword.window_full;
+        variant_lex = legs.variant_lex;
+        wide_evidence::start(
+            storage,
+            search,
+            query_vec,
+            min_score,
+            legs.wide,
+            page,
+            policy,
+            search_mode,
+        )
+        .await;
         let fts_hits = legs.keyword.hits;
-        // Reflections have their own keyword index (`reflections_fts`). Merge
-        // both families by bm25 into ONE keyword ranking, so a stored memory can
-        // earn a keyword rank in the RRF fusion below instead of always arriving
-        // semantic-only and losing to any chunk present in both lists.
+        // Merge both keyword indexes so reflections can earn a keyword rank in RRF.
         reflection_fts_hits = legs.reflection_fts_hits;
-        // `reflections_fts` carries no project column (only the tags JSON
-        // does), so the keyword channel is unscoped: out-of-family hits are
-        // not dropped here — `sink_out_of_family_under_explicit_scope`
-        // decides (strong or keyword-top-K rows keep their rank, weak ones sink).
+        // Reflections have only tags. Leave family checks to the downstream sink.
         fts_window_full |= reflection_fts_hits.len() == fetch;
         // Exact-prefix reflections: a memory whose content starts with the
         // query verbatim is a stronger keyword signal than anything the
@@ -3653,40 +3244,9 @@ async fn reflect_gather_pass(
         // Prepended ahead of the bm25 merge so it always wins the keyword
         // channel rather than just competing on bm25 scale.
         reflection_prefix_ids = legs.reflection_prefix_ids;
-        fts_order = {
-            let mut keyword_ranking: Vec<(&str, usize, f64)> = fts_hits
-                .iter()
-                .map(|(chunk, ordinal, bm25)| (chunk.id.as_str(), *ordinal, *bm25))
-                .chain(
-                    reflection_fts_hits
-                        .iter()
-                        .map(|(id, ordinal, bm25)| (id.as_str(), *ordinal, *bm25)),
-                )
-                .collect();
-            keyword_ranking.sort_by(|left, right| {
-                left.2
-                    .total_cmp(&right.2)
-                    .then_with(|| left.1.cmp(&right.1))
-                    .then_with(|| left.0.cmp(right.0))
-            });
-            let mut ordered: Vec<String> =
-                Vec::with_capacity(reflection_prefix_ids.len() + keyword_ranking.len());
-            let mut seen: HashSet<String> = HashSet::new();
-            for id in &reflection_prefix_ids {
-                if seen.insert(id.clone()) {
-                    ordered.push(id.clone());
-                }
-            }
-            for (id, _, _) in keyword_ranking {
-                if seen.insert(id.to_string()) {
-                    ordered.push(id.to_string());
-                }
-            }
-            ordered
-        };
-        // Chunks only the postings channel reached: loaded here and appended
-        // through the same enrichment path the keyword-only chunks take below.
-        let postings_only: Vec<crate::import::ConversationChunk> = if postings_weight > 0.0 {
+        (fts_order, witness_order) =
+            lexical::rank_keywords(&fts_hits, &reflection_fts_hits, &reflection_prefix_ids);
+        let mut postings_only: Vec<crate::import::ConversationChunk> = if postings_weight > 0.0 {
             let known: HashSet<&str> = enriched
                 .iter()
                 .map(|e| e.chunk.id.as_str())
@@ -3701,6 +3261,32 @@ async fn reflect_gather_pass(
         } else {
             Vec::new()
         };
+        if !gemma
+            && search_mode == SearchMode::Hybrid
+            && policy == RetrievalPolicy::CrossEncoder
+            && multiquery_recall::pooling()
+            && !crate::search::status_intent::is_status_query(query)
+        {
+            let recovered =
+                echo_recall::candidates(storage, query, family.as_deref(), &enriched, &fts_hits)
+                    .await;
+            recovered_ids.extend(recovered.iter().map(|c| c.id.clone()));
+            echo_recall::merge(recovered, &mut fts_order, &mut postings_only, &fts_hits);
+        }
+        if gemma && search_mode == SearchMode::Hybrid && policy == RetrievalPolicy::CrossEncoder {
+            turn_hit = turn::expand(
+                storage,
+                query,
+                &chunk_ids,
+                &chunks,
+                &mut fts_order,
+                &mut postings_only,
+            );
+        }
+        if exact_phrase::serves(gemma, policy) {
+            phrase =
+                exact_phrase::Phrase::admit(legs.phrase, &enriched, &fts_hits, &mut postings_only);
+        }
         if !fts_hits.is_empty() || !postings_only.is_empty() {
             if !fts_hits.is_empty() {
                 window_full |= fts_window_full;
@@ -3713,12 +3299,7 @@ async fn reflect_gather_pass(
                 .chain(postings_only)
                 .filter(|chunk| !existing_ids.contains(&chunk.id))
                 .collect();
-            // Validity was resolved over the SEMANTIC candidate set only —
-            // FTS-appended chunks can carry conversation ids that set never
-            // saw, and those must not slip past the partition (or past the
-            // active-forgetting decay decision below). Re-resolve for every new
-            // chunk id and merge the maps; a new chunk can share a conversation
-            // with the semantic pass and still needs its own verdict decision.
+            // New rows need their own validity check, even for a known session.
             let extra_chunks: Vec<crate::import::ConversationChunk> = appended
                 .iter()
                 .filter(|chunk| !queried_chunk_ids.contains(&chunk.id))
@@ -3836,13 +3417,16 @@ async fn reflect_gather_pass(
     // behind take the freed places, and the adaptive refetch in `settled_pool`
     // counts what is left.
     let echo_start = Instant::now();
+    let provenance_read_ok;
     let chunk_provenance: HashMap<String, Option<crate::provenance::ChunkProvenance>> = {
         let ids: Vec<&str> = enriched
             .iter()
             .filter(|e| !reflection_tags.contains_key(&e.chunk.id))
             .map(|e| e.chunk.id.as_str())
             .collect();
-        let found = storage.get_chunk_provenance_many(&ids).unwrap_or_default();
+        let found = storage.get_chunk_provenance_many(&ids);
+        provenance_read_ok = found.is_ok();
+        let found = found.unwrap_or_default();
         ids.iter()
             .map(|id| (id.to_string(), found.get(*id).cloned()))
             .collect()
@@ -3854,7 +3438,9 @@ async fn reflect_gather_pass(
     // provenance (the session ran the bench/eval rig, or the row is a rig
     // call's output). The page counts both as dropped for the refetch.
     if let Some(handle) = verdict_lane.take() {
+        let wait_start = std::time::Instant::now();
         let _ = handle.await;
+        super::stage_timing::stage("synthetic_prefetch_wait", wait_start);
     }
     echo_dropped.extend(drop_synthetic_rows(
         storage,
@@ -4023,7 +3609,7 @@ async fn reflect_gather_pass(
                 .collect()
         },
     );
-    let order: Vec<String> = trained_order
+    let mut order: Vec<String> = trained_order
         .map(|rows| rows.into_iter().map(|(candidate, _)| candidate).collect())
         .unwrap_or_else(|| match policy {
             RetrievalPolicy::Legacy => crate::search::rerank::rerank(candidates),
@@ -4077,11 +3663,17 @@ async fn reflect_gather_pass(
             })?
         })
         .collect();
-    let semantic_order: Vec<String> = order
+    let mut semantic_order: Vec<String> = order
         .iter()
         .filter(|id| semantic_candidate_ids.contains(*id))
         .cloned()
         .collect();
+    if gemma {
+        ce_pool::restore_chunk_order(&mut semantic_order, &chunk_ids);
+        if let Some(hit) = turn_hit {
+            hit.credit(&mut semantic_order, &fts_order);
+        }
+    }
     // Captured before `fts_order` is moved into `final_order` below (the
     // `SearchMode::Fts` arm takes it by value) — only used by the stage
     // probe's fuse_rrf checkpoint.
@@ -4107,6 +3699,15 @@ async fn reflect_gather_pass(
     // is represented by that chunk. A channel with weight 0.0 is skipped.
     let mut collapsed_sessions: Option<(HashSet<String>, HashMap<String, String>)> = None;
     let mut ce_session_scores: HashMap<String, f32> = HashMap::new();
+    #[cfg(test)]
+    let thread_answer_enabled = !gemma
+        && page == 5
+        && multiquery_recall::passage_offset().is_none()
+        && thread_answer::enabled();
+    #[cfg(test)]
+    let mut thread_answer_ce_order = Vec::new();
+    let mut passage_candidates = None;
+    let mut inline_anchor_ids = HashSet::new();
     let final_order = match search_mode {
         SearchMode::Hybrid => {
             // Episode channel: bm25 over `episodes_fts`, one more lexical
@@ -4166,6 +3767,12 @@ async fn reflect_gather_pass(
                 .map(|e| (e.chunk.id.clone(), session_key_of(storage, &e.chunk)))
                 .collect();
             super::stage_timing::stage("session_keys", session_keys_start);
+            let copied_turns: HashSet<String> = enriched
+                .iter()
+                .filter(|row| !row.chunk.conversation_id.starts_with("plan:"))
+                .filter(|row| echo_turn::transcript_question_copy(&row.chunk.content, query))
+                .map(|row| row.chunk.id.clone())
+                .collect();
             let answer_class: HashMap<String, u8> = enriched
                 .iter()
                 .map(|e| {
@@ -4174,13 +3781,12 @@ async fn reflect_gather_pass(
                         episode_class
                             .get(&e.chunk.id)
                             .copied()
-                            .unwrap_or_else(|| non_answer_class(&e.chunk.content, query)),
+                            .unwrap_or_else(|| non_answer_class(&e.chunk.content, query))
+                            .max(u8::from(copied_turns.contains(&e.chunk.id))),
                     )
                 })
                 .collect();
-            // S8: superseded units leave every fused channel before session
-            // collapse, so session max and the cross-encoder pool never see
-            // them. They trail the page once per session, after the cross-encoder.
+            // Keep superseded units out of fusion and append them after reranking.
             let sunk = run_assertions_stage(
                 storage,
                 &mut enriched,
@@ -4188,13 +3794,59 @@ async fn reflect_gather_pass(
                 &signals.validity,
                 assertions_enabled(),
             );
+            let adjust = gemma && policy == RetrievalPolicy::CrossEncoder;
+            let scoped = scope.effective_project.is_some();
+            // Settled here, before fusion, so the row is scored with the rest
+            // and the page keeps one row for its session.
+            let phrase_pick = phrase.choose(
+                storage,
+                query,
+                &mut enriched,
+                &mut fts_order,
+                &mut order,
+                &status_admission.picks,
+                |row| {
+                    let id = &row.chunk.id;
+                    !sunk.contains(id)
+                        && answer_class.get(id) == Some(&0)
+                        && !is_demote_channel(&signals.validity, id)
+                        && (!scoped || scope.is_family(&row.chunk.project_name))
+                },
+            );
+            let (eligible, witness) = if adjust {
+                let eligible: HashSet<_> = enriched
+                    .iter()
+                    .filter(|r| {
+                        let id = &r.chunk.id;
+                        !sunk.contains(id)
+                            && answer_class.get(id) == Some(&0)
+                            && !is_demote_channel(&signals.validity, id)
+                            && (!scoped
+                                || (semantic_candidate_ids.contains(id)
+                                    && (scope.is_family(&r.chunk.project_name)
+                                        || reflection_tags.get(id).is_some_and(|tags| {
+                                            reflection_in_family(tags, scope)
+                                        }))))
+                    })
+                    .map(|r| r.chunk.id.clone())
+                    .collect();
+                let witness = lexical::phrase_witness(query, &witness_order, &enriched, |r| {
+                    eligible.contains(&r.chunk.id)
+                })
+                .cloned();
+                (eligible, witness)
+            } else {
+                (HashSet::new(), None)
+            };
+            let weak_lexical = adjust && lexical::weak_lexical(query, witness.is_some());
+            let lexical_weight = ce_pool::lexical_weight(gemma, weak_lexical, scoped, query);
             let fused_before_partition: Vec<String> = if sunk.is_empty() {
                 Vec::new()
             } else {
                 crate::search::hybrid::fuse_rrf_weighted(
                     &[
                         (&semantic_order, 1.0),
-                        (&fts_order, 1.0),
+                        (&fts_order, lexical_weight),
                         (&postings_order, postings_weight),
                         (&episode_order, episode_weight),
                     ],
@@ -4205,10 +3857,12 @@ async fn reflect_gather_pass(
             let fts_order = assertions_partition::without_sunk(&fts_order, &sunk);
             let postings_order = assertions_partition::without_sunk(&postings_order, &sunk);
             let episode_order = assertions_partition::without_sunk(&episode_order, &sunk);
-            let mut collapsed = collapse_to_sessions_by(
+            #[cfg(test)]
+            ce_pool::FUSION_LEXICAL_WEIGHT.set(Some(lexical_weight));
+            let mut collapsed = collapse_ranked_sessions(
                 &[
                     (&semantic_order, 1.0),
-                    (&fts_order, 1.0),
+                    (&fts_order, lexical_weight),
                     (&postings_order, postings_weight),
                     (&episode_order, episode_weight),
                 ],
@@ -4219,7 +3873,12 @@ async fn reflect_gather_pass(
                         .unwrap_or_else(|| id.to_string())
                 },
                 |id| answer_class.get(id).copied().unwrap_or(0),
-                RRF_K,
+                if weak_lexical && gemma_dims == Some(256) {
+                    8
+                } else {
+                    RRF_K
+                },
+                gemma,
             );
             // Session representative: a tool-output pick yields to the
             // session's best content chunk in the pool. Stored author only.
@@ -4229,7 +3888,7 @@ async fn reflect_gather_pass(
                 let chunk_fused = crate::search::hybrid::fuse_rrf_weighted(
                     &[
                         (&semantic_order, 1.0),
-                        (&fts_order, 1.0),
+                        (&fts_order, lexical_weight),
                         (&postings_order, postings_weight),
                     ],
                     RRF_K,
@@ -4250,14 +3909,12 @@ async fn reflect_gather_pass(
                     &representative_pool_map,
                 );
             }
-            // A session whose best unit is an episode shows that episode as
-            // its excerpt, under the session's best chunk when it has one.
             let mut episode_remap: HashMap<String, String> = HashMap::new();
             if let Some(hits) = episode_hits.as_ref() {
                 let chunk_fused = crate::search::hybrid::fuse_rrf_weighted(
                     &[
                         (&semantic_order, 1.0),
-                        (&fts_order, 1.0),
+                        (&fts_order, lexical_weight),
                         (&postings_order, postings_weight),
                     ],
                     RRF_K,
@@ -4274,19 +3931,48 @@ async fn reflect_gather_pass(
             // pooled sessions by their best score. Under the legacy policy
             // the S1 order stands untouched.
             let collapsed = if policy == RetrievalPolicy::CrossEncoder {
-                let fused: Vec<String> = crate::search::hybrid::fuse_rrf_weighted(
-                    &[
-                        (&semantic_order, 1.0),
-                        (&fts_order, 1.0),
-                        (&postings_order, postings_weight),
-                        (&episode_order, episode_weight),
-                    ],
-                    RRF_K,
-                )
-                .into_iter()
-                .map(|id| episode_remap.get(&id).cloned().unwrap_or(id))
-                .collect();
-                let (reordered, session_ce) = ce_rerank_stage(
+                let fused: Vec<String> = if gemma {
+                    collapsed
+                        .iter()
+                        .take(multiquery_recall::pool_cap())
+                        .cloned()
+                        .collect()
+                } else {
+                    crate::search::hybrid::fuse_rrf_weighted(
+                        &[
+                            (&semantic_order, 1.0),
+                            (&fts_order, lexical_weight),
+                            (&postings_order, postings_weight),
+                            (&episode_order, episode_weight),
+                        ],
+                        RRF_K,
+                    )
+                    .into_iter()
+                    .map(|id| episode_remap.get(&id).cloned().unwrap_or(id))
+                    .collect()
+                };
+                let mut admitted = status_admission.admitted;
+                if gemma {
+                    let paired: HashSet<_> = fused
+                        .iter()
+                        .take(multiquery_recall::pool_cap())
+                        .map(|id| session_keys.get(id).unwrap_or(id))
+                        .collect();
+                    for lane in [&chunk_ids, &fts_order] {
+                        admitted.extend(ce_pool::lane_evidence(
+                            lane,
+                            &session_keys,
+                            &paired,
+                            |id| {
+                                !sunk.contains(id)
+                                    && answer_class.get(id) == Some(&0)
+                                    && !is_demote_channel(&signals.validity, id)
+                            },
+                        ));
+                    }
+                }
+                let prior = gemma.then(|| collapsed.clone());
+                let (mut reordered, session_ce) = ce_rerank_stage(
                     query,
                     collapsed,
                     fused,
@@ -4294,10 +3980,28 @@ async fn reflect_gather_pass(
                     &session_keys,
                     &answer_class,
                     &representative_pool_map,
-                    &status_admission.admitted,
+                    &admitted,
+                    gemma.then_some(&signals.validity),
                     memo,
                     rerank_daemon.as_deref(),
                 );
+                if let Some(prior) = prior {
+                    ce_pool::blend_order(
+                        &mut reordered,
+                        &prior,
+                        &session_keys,
+                        &session_ce,
+                        lexical_weight,
+                    );
+                    ce_pool::promote_witness(
+                        &mut reordered,
+                        witness.as_ref(),
+                        &session_keys,
+                        &eligible,
+                        scoped,
+                        &fts_order,
+                    );
+                }
                 ce_session_scores = session_ce;
                 let reordered =
                     apply_status_picks(reordered, &session_keys, &status_admission.picks, &sunk);
@@ -4311,6 +4015,10 @@ async fn reflect_gather_pass(
                     page,
                 );
                 ce_pool::log_final_order(&reordered, &session_keys, &ce_session_scores);
+                #[cfg(test)]
+                if thread_answer_enabled {
+                    thread_answer_ce_order.clone_from(&reordered);
+                }
                 if let Some(enriched_conv) = enriched_conv.as_ref() {
                     let ranked: Vec<(String, String, f32)> = reordered
                         .iter()
@@ -4328,6 +4036,318 @@ async fn reflect_gather_pass(
             } else {
                 collapsed
             };
+            // MiniLM multi-query retrieval exposes a wider pool than the
+            // cross-encoder can score. Revisit the actual passages before
+            // reducing each session to one row. Keep status picks intact.
+            let collapsed = if !gemma
+                && multiquery_recall::pooling()
+                && !ce_session_scores.is_empty()
+                && !crate::search::status_intent::is_status_query(query)
+            {
+                let candidate_ids: Vec<_> =
+                    enriched.iter().map(|row| row.chunk.id.clone()).collect();
+                let resolution_ledger = storage.get_resolutions_batch(&candidate_ids);
+                if resolution_ledger.is_err() && multiquery_recall::passage_offset().is_some() {
+                    anyhow::bail!(
+                        "Alternative passages unavailable: could not read the resolution ledger."
+                    );
+                }
+                let mut demoted = HashSet::new();
+                let mut allowed: HashSet<&str> = enriched
+                    .iter()
+                    .filter(|row| {
+                        let id = &row.chunk.id;
+                        !row.chunk.is_sidechain
+                            && !row.chunk.conversation_id.starts_with("plan:")
+                            && resolution_ledger.as_ref().is_ok_and(|ledger| {
+                                !ledger.get(id).is_some_and(|entry| {
+                                    entry.source
+                                        == crate::storage::queries::RESOLUTION_SOURCE_USER_CONFIRMED
+                                        && entry.status == "resolved"
+                                })
+                            })
+                            && chunk_provenance.contains_key(id)
+                            && !sunk.contains(id)
+                            && answer_class.get(id) == Some(&0)
+                            && (!scoped || scope.is_family(&row.chunk.project_name))
+                    })
+                    .map(|row| row.chunk.id.as_str())
+                    .filter(|&id| {
+                        if is_demote_channel(&signals.validity, id) {
+                            demoted.insert(id);
+                            return false;
+                        }
+                        true
+                    })
+                    .collect();
+                let (mut picked, alternatives) = passage::select(
+                    query,
+                    &order,
+                    &collapsed,
+                    &enriched,
+                    &session_keys,
+                    |id| allowed.contains(id),
+                    |id| {
+                        demoted.contains(id)
+                            || (copied_turns.contains(id) && answer_class.get(id) == Some(&1))
+                    },
+                );
+                let row_by_id: HashMap<_, _> = enriched
+                    .iter()
+                    .map(|row| (row.chunk.id.as_str(), row))
+                    .collect();
+                let exact = multiquery_recall::exact_terms();
+                let exact_count = |id: &str| {
+                    row_by_id.get(id).map_or(0, |row| {
+                        let text = row.chunk.content.to_lowercase();
+                        exact
+                            .iter()
+                            .filter(|term| text.contains(term.as_str()))
+                            .count()
+                    })
+                };
+                let author = |id: &str| {
+                    chunk_provenance
+                        .get(id)
+                        .and_then(Option::as_ref)
+                        .map(|p| p.author)
+                };
+                for (old, new) in collapsed.iter().zip(&mut picked) {
+                    if old.as_str() == new.as_str() {
+                        continue;
+                    }
+                    let new_is_tool = author(new) == Some(crate::provenance::Speaker::ToolResult);
+                    let old_is_known_content = author(old)
+                        .is_some_and(|speaker| speaker != crate::provenance::Speaker::ToolResult);
+                    if demoted.contains(old.as_str()) {
+                        // A valid sibling has no CE score of its own. Do not
+                        // advertise the demoted row's score for its replacement.
+                        if let Some(key) = session_keys.get(old) {
+                            ce_session_scores.remove(key);
+                        }
+                    } else if copied_turns.contains(old) {
+                        // An echo can contain every literal. Prefer its eligible
+                        // assistant sibling without assigning the echo's score.
+                        if author(new) == Some(crate::provenance::Speaker::Assistant) {
+                            if let Some(key) = session_keys.get(old) {
+                                ce_session_scores.remove(key);
+                            }
+                        } else {
+                            new.clone_from(old);
+                        }
+                    } else if (new_is_tool && old_is_known_content)
+                        || (!exact.is_empty() && exact_count(old) > exact_count(new))
+                    {
+                        new.clone_from(old);
+                    }
+                }
+                // Keep the cross-encoder position of eligible recovered sources.
+                // A keyword-only source has no vector-page votes by construction.
+                for id in &recovered_ids {
+                    allowed.remove(id.as_str());
+                }
+                passage::rerank_sessions(
+                    query,
+                    &variant_pages,
+                    &mut picked,
+                    &enriched,
+                    &session_keys,
+                    &allowed,
+                );
+                // Revisit only tool-output representatives. A higher-fusion
+                // sibling may have been unscored while a better one was scored.
+                // Use the exact per-call pair cache, with no extra inference.
+                {
+                    use crate::provenance::Speaker;
+                    let scores = memo.ce.lock().unwrap_or_else(|e| e.into_inner());
+                    let scored = |id: &str| {
+                        let row = row_by_id.get(id)?;
+                        let pair = ce_pair_text(&row.chunk);
+                        scores.get(&CallMemo::ce_key(id, &pair)).copied()
+                    };
+                    for chosen in picked.iter_mut().take(5) {
+                        if !allowed.contains(chosen.as_str())
+                            || author(chosen) != Some(Speaker::ToolResult)
+                        {
+                            continue;
+                        }
+                        let Some(key) = session_keys.get(chosen.as_str()) else {
+                            continue;
+                        };
+                        let Some(current) = row_by_id.get(chosen.as_str()) else {
+                            continue;
+                        };
+                        if tool_evidence::preserve(query, &current.chunk.content) {
+                            continue;
+                        }
+                        let alternatives = order.iter().filter_map(|id| {
+                            if !allowed.contains(id.as_str())
+                                || session_keys.get(id) != Some(key)
+                                || author(id) != Some(Speaker::Assistant)
+                                || exact_count(id) < exact_count(chosen)
+                            {
+                                return None;
+                            }
+                            let row = row_by_id.get(id.as_str())?;
+                            Some((id.as_str(), row.chunk.conversation_id.as_str(), scored(id)))
+                        });
+                        if let Some((id, score)) = tool_evidence::choose(
+                            scored(chosen),
+                            &current.chunk.conversation_id,
+                            alternatives,
+                            CE_REPRESENTATIVE_TIE,
+                        ) {
+                            *chosen = id.to_owned();
+                            ce_session_scores.insert(key.clone(), score);
+                        }
+                    }
+                }
+                if let Some(conversations) = enriched_conv.as_ref() {
+                    for (stage, ids) in [
+                        ("passage_pool", &alternatives),
+                        ("passage_selected", &picked),
+                    ] {
+                        let ranked: Vec<_> = ids
+                            .iter()
+                            .map(|id| {
+                                (
+                                    id.clone(),
+                                    conversations.get(id).cloned().unwrap_or_default(),
+                                    adjusted_scores.get(id).copied().unwrap_or(0.0),
+                                )
+                            })
+                            .collect();
+                        crate::mcp::stage_probe::record_stage(stage, &ranked);
+                    }
+                }
+                #[cfg(test)]
+                if thread_answer_enabled {
+                    // Use the exact lists recorded by the native checkpoints.
+                    // The HNSW checkpoint includes reflections after chunks.
+                    let hnsw_order: Vec<_> = chunk_results
+                        .iter()
+                        .chain(reflection_results.iter())
+                        .map(|row| row.id.clone())
+                        .collect();
+                    // Hints stores alternates first, followed by exact-only
+                    // variants. The fitted features use the alternates alone.
+                    let mut variants = multiquery_recall::phrases();
+                    variants.truncate(multiquery_recall::alternate_count());
+                    let _ = thread_answer::apply(
+                        storage,
+                        query,
+                        &variants,
+                        &exact,
+                        thread_answer::StageRanks {
+                            rerank: &order,
+                            hnsw_fetch: &hnsw_order,
+                            ce_rerank: &thread_answer_ce_order,
+                        },
+                        &alternatives,
+                        &mut picked,
+                        &row_by_id,
+                        &session_keys,
+                        &allowed,
+                        &mut ce_session_scores,
+                    );
+                    if let Some(conversations) = enriched_conv.as_ref() {
+                        let ranked: Vec<_> = picked
+                            .iter()
+                            .map(|id| {
+                                (
+                                    id.clone(),
+                                    conversations.get(id).cloned().unwrap_or_default(),
+                                    adjusted_scores.get(id).copied().unwrap_or(0.0),
+                                )
+                            })
+                            .collect();
+                        crate::mcp::stage_probe::record_stage("thread_answer", &ranked);
+                    }
+                }
+                // Select distinct passages before the ordinary policy, live-session
+                // and deduplication stages. Repeat this on passage_offset requests
+                // so that the actual first-page IDs are excluded there too.
+                if page == 5
+                    && provenance_read_ok
+                    && resolution_ledger.is_ok()
+                    && independent::enabled()
+                {
+                    let started = Instant::now();
+                    match independent::promote(
+                        storage,
+                        query,
+                        query_vec,
+                        &mut picked,
+                        &enriched,
+                        &allowed,
+                        &alternatives,
+                    ) {
+                        Ok(true) => {
+                            // The CE scored grouped representatives, not these passages.
+                            ce_session_scores.clear();
+                            crate::mcp::stage_timing::count("independent_moves", 1);
+                        }
+                        Ok(false) => {}
+                        Err(_) => crate::mcp::stage_timing::count("independent_error", 1),
+                    }
+                    crate::mcp::stage_timing::stage("independent", started);
+                }
+                if weighted_page::enabled()
+                    && provenance_read_ok
+                    && resolution_ledger.is_ok()
+                    && !multiquery_recall::include_evidence()
+                    && multiquery_recall::passage_offset().is_none()
+                    && exact.is_empty()
+                    && page == 5
+                {
+                    weighted_page::apply(
+                        storage,
+                        query,
+                        &mut picked,
+                        &enriched,
+                        &session_keys,
+                        &allowed,
+                        &variant_lex,
+                        &variant_pages,
+                    );
+                }
+                if multiquery_recall::include_evidence()
+                    && provenance_read_ok
+                    && resolution_ledger.is_ok()
+                {
+                    inline_anchor_ids.extend(
+                        picked
+                            .iter()
+                            .filter(|id| {
+                                allowed.contains(id.as_str())
+                                    && exact_count(id) == 0
+                                    && row_by_id.get(id.as_str()).is_some_and(|row| {
+                                        !row.chunk.content.starts_with("[keyword] ")
+                                    })
+                            })
+                            .cloned(),
+                    );
+                }
+                if multiquery_recall::passage_offset().is_some() || !inline_anchor_ids.is_empty() {
+                    // Keep all eligible candidates, including provisional picks.
+                    // Later policy, origin dedupe and tail handling can change
+                    // which representatives the primary pool actually keeps.
+                    passage_candidates = Some(
+                        alternatives
+                            .iter()
+                            .filter(|id| {
+                                multiquery_recall::passage_offset().is_some()
+                                    || allowed.contains(id.as_str())
+                            })
+                            .filter_map(|id| row_by_id.get(id.as_str()))
+                            .map(|row| (**row).clone())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                picked
+            } else {
+                collapsed
+            };
             let session_of = |id: &str| {
                 session_keys
                     .get(id)
@@ -4335,19 +4355,27 @@ async fn reflect_gather_pass(
                     .unwrap_or_else(|| id.to_string())
             };
             let collapsed = assertions_partition::trail_sunk(
-                collapsed,
+                exact_phrase::promoted(collapsed, phrase_pick.as_ref(), &session_keys),
                 &fused_before_partition,
                 &sunk,
                 session_of,
             );
-            // A superseded unit that was in the top `page` keeps the last
-            // shown slot, so its receipt note is still on the page.
-            let collapsed = assertions_partition::keep_sunk_in_page(
+            let mut collapsed = assertions_partition::keep_sunk_in_page(
                 collapsed,
                 &fused_before_partition,
                 &sunk,
                 page,
             );
+            if adjust {
+                ce_pool::prefer_origins(&mut collapsed, &enriched, &session_keys, &order, |id| {
+                    (!sunk.contains(id) && answer_class.get(id) == Some(&0)).then(|| {
+                        chunk_provenance
+                            .get(id)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|p| p.author == crate::provenance::Speaker::ToolResult)
+                    })
+                });
+            }
             let represented: HashSet<String> = collapsed
                 .iter()
                 .filter_map(|id| session_keys.get(id).cloned())
@@ -4384,14 +4412,14 @@ async fn reflect_gather_pass(
             assertions_partition::keep_sunk_in_page(tailed, &before, &sunk, page)
         }
     };
-    // Exact-prefix reflections win the keyword channel outright (see where
-    // `reflection_prefix_ids` is built) — but RRF alone does not reliably
-    // surface a hit that is present in ONLY the keyword list ahead of items
-    // present (even weakly) in both the semantic AND keyword lists: with
-    // enough double-counted competition, position-only fusion still buries
-    // it. An exact opening match is strong enough evidence to skip fusion
-    // entirely and place it first, the same way an exact `conv_<uuid>`
-    // handle bypasses similarity ranking (`extract_conv_id`).
+    // Keep exact-prefix reflections first even when other rows have RRF
+    // support from multiple channels.
+    if multiquery_recall::passage_offset().is_some() && passage_candidates.is_none() {
+        anyhow::bail!(
+            "Alternative passages require MiniLM hybrid multi-query search with a working reranker and a non-status query."
+        );
+    }
+    // Always build exactly the normal primary pool, even for a passage request.
     let final_order = promote_exact_prefix_reflections(final_order, &reflection_prefix_ids);
     if let Some(enriched_conv) = enriched_conv.as_ref() {
         let ranked: Vec<(String, String, f32)> = final_order
@@ -4432,7 +4460,7 @@ async fn reflect_gather_pass(
             .unwrap_or(usize::MAX)
     };
     enriched.sort_by_key(|e| rank_of(&e.chunk.id));
-    // One row per session: a chunk that lost its session to a better chunk
+    // Keep explicit independent picks too. A chunk that lost its session to a better chunk
     // leaves the page. Rows in no ranking at all (a demoted chunk the rerank
     // left out) keep their tail place unless their session already has a row.
     if let Some((represented, session_keys)) = collapsed_sessions.as_ref() {
@@ -4469,6 +4497,17 @@ async fn reflect_gather_pass(
         &reflection_raw_cosine,
         &reflection_keyword_ids,
     );
+    if let Some(rows) = passage_candidates.as_mut() {
+        sink_non_answers(rows, query);
+        sink_rig_rows(storage, rows, &reflection_tags, query);
+        sink_out_of_family_under_explicit_scope(
+            rows,
+            scope,
+            &reflection_tags,
+            &reflection_raw_cosine,
+            &reflection_keyword_ids,
+        );
+    }
 
     // Dedupe BEFORE the limit cut (CodeRabbit): truncating first let a higher-
     // ranked plan chunk survive while its origin conversation fell outside the
@@ -4556,10 +4595,12 @@ async fn reflect_gather_pass(
     };
     Ok(GatherPass {
         enriched,
+        passage_candidates,
+        inline_anchor_ids,
         display_rank_scores,
         validity: signals.validity,
         window_full,
-        echo_dropped: echo_dropped.len(),
+        echo_dropped: phrase.other_drops(&echo_dropped),
         search_ms,
         ce,
         cross_source_collapsed,
@@ -4683,6 +4724,7 @@ mod quick;
 pub use quick::quick_check;
 #[cfg(test)]
 use quick::quick_check_with_vec;
+pub(super) use quick::{quick_check_with_hints, quick_keyword};
 
 #[path = "tools_page.rs"]
 mod page;
@@ -4748,436 +4790,13 @@ pub use recency::search_by_recency;
 mod timeline;
 pub use timeline::get_timeline;
 
-/// Attach the WP2 Stage 2 two-channel attribution render string
-/// (`Storage::code_attribution_for_node`) onto every node in `nodes`, in
-/// place. Per-node lookup errors fail soft to "unattributed" — a single
-/// storage hiccup must never blank an entire result set or fall back to
-/// `first_conv_id`.
-fn attach_attribution(storage: &Arc<Storage>, nodes: &mut [crate::storage::codegraph::NodeRow]) {
-    for n in nodes.iter_mut() {
-        if n.id.is_empty() {
-            n.attribution = "unattributed".to_string();
-            continue;
-        }
-        n.attribution = storage
-            .code_attribution_for_node(&n.id)
-            .unwrap_or_else(|_| "unattributed".to_string());
-    }
-}
-
-/// File ledger (§8b) — deterministic, immutable per-file dossier built from the
-/// code graph + code_evolution. FTS5 is only a secondary fallback when the file
-/// has no graph/evolution history.
-pub async fn search_by_file(
-    storage: &Arc<Storage>,
-    file_path: &str,
-    limit: usize,
-    project: Option<&str>,
-) -> Result<String> {
-    search_by_file_with_map(
-        storage,
-        file_path,
-        limit,
-        project,
-        crate::codemap::disabled(),
-    )
-    .await
-}
-
-/// Paths of the code map's `<code_map>` section for a file lookup.
-const CODE_MAP_PATH_CAP: usize = 10;
-/// Definitions of the code map's `<code_map>` section for a symbol lookup.
-const CODE_MAP_DEFINITION_CAP: usize = 10;
-
-/// Which repos of the code map a tool call may show: those of one explicit
-/// project, its family aliases included. `None` = every repo.
-#[derive(Clone, Copy)]
-struct MapScope<'a> {
-    project: &'a str,
-    family_projects: &'a [String],
-}
-
-impl<'a> MapScope<'a> {
-    /// A scope for an explicit, specific project; none for an empty or `all` one.
-    fn for_project(project: &'a str, family_projects: &'a [String]) -> Option<Self> {
-        (!project.is_empty() && !project.eq_ignore_ascii_case("all")).then_some(Self {
-            project,
-            family_projects,
-        })
-    }
-
-    /// The map repos whose checkout or worktree directory name is the project,
-    /// a family alias of it, or in the family list.
-    fn repos(&self, conn: &rusqlite::Connection) -> Result<crate::codemap::RepoScope> {
-        crate::codemap::repos_matching(conn, &|label| {
-            label == self.project
-                || self.family_projects.iter().any(|f| f == label)
-                || cross_project::same_project_family(self.project, label)
-        })
-    }
-}
-
-/// The code map's answer for a file argument: the formatted `<code_map>` section
-/// and how many distinct views hold the matched paths. `None` when the code map
-/// is off, its tables are missing, or nothing matches. Read-only; any storage
-/// error counts as "no answer", never as a failure of the tool.
-fn code_map_file_section(
-    storage: &Arc<Storage>,
-    arg: &str,
-    map_off: bool,
-    scope: Option<MapScope<'_>>,
-) -> Option<(String, usize)> {
-    if map_off || arg.trim().is_empty() {
-        return None;
-    }
-    let lookup = storage
-        .with_connection(|conn| {
-            let repos = scope.map(|s| s.repos(conn)).transpose()?;
-            crate::codemap::lookup_files_scoped(conn, arg, CODE_MAP_PATH_CAP, repos.as_ref())
-        })
-        .ok()?;
-    if lookup.files.is_empty() {
-        return None;
-    }
-    let views: HashSet<&str> = lookup
-        .files
-        .iter()
-        .flat_map(|f| f.presence.iter().map(|p| p.worktree_path.as_str()))
-        .collect();
-    Some((
-        format::format_code_map_files(&lookup.files, lookup.total_paths),
-        views.len(),
-    ))
-}
-
-/// The code map's definitions named exactly `symbol`, formatted as a
-/// `<code_map>` section. `None` when off, missing tables, or no definition.
-fn code_map_definitions_section(
-    storage: &Arc<Storage>,
-    symbol: &str,
-    map_off: bool,
-    scope: Option<MapScope<'_>>,
-) -> Option<String> {
-    if map_off || symbol.trim().is_empty() {
-        return None;
-    }
-    let hits = storage
-        .with_connection(|conn| {
-            let repos = scope.map(|s| s.repos(conn)).transpose()?;
-            crate::codemap::query_exact_scoped(
-                conn,
-                symbol.trim(),
-                CODE_MAP_DEFINITION_CAP,
-                repos.as_ref(),
-            )
-        })
-        .ok()?;
-    (!hits.is_empty()).then(|| format::format_code_map_definitions(&hits))
-}
-
-/// [`search_by_file`] with the code-map switch injectable, so tests need not
-/// touch the process environment.
-pub(super) async fn search_by_file_with_map(
-    storage: &Arc<Storage>,
-    file_path: &str,
-    limit: usize,
-    project: Option<&str>,
-    map_off: bool,
-) -> Result<String> {
-    // The code-graph ledger (`code_nodes`/`code_evolution`/
-    // `code_graph_file_state`) filters by an exact `project` match — no
-    // family-alias widening like `family_chunk_ids` gives the chunk search
-    // tools. Defaulting an *omitted* project to the caller's
-    // `CLAUDE_PROJECT_DIR` family name the way those tools do would narrow
-    // this ledger down to just that one project name and silently drop
-    // everything filed under a family alias (e.g. `claude-self-reflect`'s
-    // `claude-self-reflect-csr-engine` code nodes) — strictly worse than
-    // before this tool was scoped at all, since an omitted project used to
-    // run fully unscoped. Only an *explicit, specific* project narrows the
-    // ledger; omitted or `"all"` stays global, exactly as before the
-    // CLAUDE_PROJECT_DIR default-scope fallback existed.
-    let proj = match project {
-        Some(p) if !p.is_empty() && !p.eq_ignore_ascii_case("all") => p.to_string(),
-        _ => String::new(),
-    };
-
-    let mut ledger = storage.code_file_ledger(&proj, file_path)?;
-    let map = code_map_file_section(
-        storage,
-        file_path,
-        map_off,
-        MapScope::for_project(&proj, &[]),
-    );
-    if !ledger.symbols.is_empty() || !ledger.timeline.is_empty() {
-        attach_attribution(storage, &mut ledger.symbols);
-        let mut out = format::format_file_ledger(&ledger);
-        if let Some((section, _)) = &map {
-            out.push('\n');
-            out.push_str(section);
-        }
-        return Ok(out);
-    }
-
-    // Secondary enrichment: fall back to FTS5 over chunk content. The ledger
-    // is empty here, but that is not the same as "never extracted": a
-    // supported-language file with no definitions and no recorded edits is
-    // indexed and legitimately empty. Report the real state so the caller can
-    // tell a coverage gap from an honest absence.
-    // The path is matched as one phrase of its tokens (`csr engine src storage
-    // mod rs`), not as free-text words: those fold a path into a single token
-    // no chunk holds.
-    // With a live session the window is wider than the page, so its sunk hits
-    // can give their places to others; without one it is exactly `limit`.
-    let live = live_session_id();
-    let window = if live.is_some() {
-        overfetch(limit)
-    } else {
-        limit
-    };
-    let hits = match crate::storage::queries::fts5_path_expr(file_path) {
-        Some(expr) => storage.fts5_search_expr(&expr, window, project)?,
-        None => Vec::new(),
-    };
-    let chunks: Vec<_> = hits.into_iter().map(|(chunk, _, _)| chunk).collect();
-    let notes = csr_text_notes(storage, &chunks);
-    // CSR-text rows after the clean ones, order kept inside each group
-    let (clean, csr): (Vec<_>, Vec<_>) = chunks
-        .into_iter()
-        .partition(|chunk| !notes.contains_key(&chunk.id));
-    let mut chunks: Vec<_> = clean.into_iter().chain(csr).collect();
-    sink_session_chunks(&mut chunks, storage, live.as_deref(), file_path);
-    chunks.truncate(limit);
-    let Some((section, views)) = map else {
-        return Ok(format::format_file_results(
-            &chunks,
-            file_path,
-            ledger.indexed,
-            &notes,
-        ));
-    };
-    if chunks.is_empty() {
-        // No conversation touched the file, but the code map holds it.
-        return Ok(format::format_file_map_only(
-            file_path,
-            ledger.indexed,
-            views,
-            &section,
-        ));
-    }
-    let mut out = format::format_file_results(&chunks, file_path, ledger.indexed, &notes);
-    out.push('\n');
-    out.push_str(&section);
-    Ok(out)
-}
-
-/// Code-graph query: neighbors | callers | callees (no transitive impact in v1).
-pub async fn code_graph(
-    storage: &Arc<Storage>,
-    symbol: Option<&str>,
-    file: Option<&str>,
-    mode: &str,
-    limit: usize,
-) -> Result<String> {
-    let project = cross_project::resolve_current_project().unwrap_or_default();
-    let mut family_projects: Vec<String> = storage
-        .with_connection(crate::storage::codegraph::project_names)?
-        .into_iter()
-        .filter(|candidate| {
-            project.is_empty() || cross_project::same_project_family(&project, candidate)
-        })
-        .collect();
-    family_projects.sort();
-    family_projects.dedup();
-    if !project.is_empty() && !family_projects.contains(&project) {
-        family_projects.push(project.clone());
-    }
-    code_graph_for_projects(
-        storage,
-        symbol,
-        file,
-        mode,
-        limit,
-        &project,
-        &family_projects,
-    )
-}
-
-fn code_graph_for_projects(
-    storage: &Arc<Storage>,
-    symbol: Option<&str>,
-    file: Option<&str>,
-    mode: &str,
-    limit: usize,
-    project: &str,
-    family_projects: &[String],
-) -> Result<String> {
-    code_graph_with_map(
-        storage,
-        symbol,
-        file,
-        mode,
-        limit,
-        project,
-        family_projects,
-        crate::codemap::disabled(),
-    )
-}
-
-/// [`code_graph_for_projects`] plus the code map: its definitions of the exact
-/// symbol name (or its entry for the file) are appended to the graph answer, and
-/// replace the empty answer when the conversation code graph does not know the
-/// target. `map_off` is the injectable kill switch.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn code_graph_with_map(
-    storage: &Arc<Storage>,
-    symbol: Option<&str>,
-    file: Option<&str>,
-    mode: &str,
-    limit: usize,
-    project: &str,
-    family_projects: &[String],
-    map_off: bool,
-) -> Result<String> {
-    let (graph_knows, graph_out) =
-        code_graph_core(storage, symbol, file, mode, limit, project, family_projects)?;
-    if map_off {
-        return Ok(graph_out);
-    }
-    // A specific project sees only its own repos in the map, as the graph does.
-    let scope = MapScope::for_project(project, family_projects);
-    // A symbol wins over a file, as in `resolve_node_id`.
-    let section = match (
-        symbol.filter(|s| !s.trim().is_empty()),
-        file.filter(|f| !f.trim().is_empty()),
-    ) {
-        (Some(s), _) => code_map_definitions_section(storage, s, map_off, scope),
-        (None, Some(f)) => {
-            code_map_file_section(storage, f, map_off, scope).map(|(section, _)| section)
-        }
-        (None, None) => None,
-    };
-    let Some(section) = section else {
-        return Ok(graph_out);
-    };
-    if graph_knows {
-        return Ok(format!("{graph_out}\n{section}"));
-    }
-    let target_label = symbol.or(file).unwrap_or("");
-    let shown_mode = match mode {
-        "callers" | "callees" => mode,
-        _ => "neighbors",
-    };
-    Ok(format::format_code_graph_from_map(
-        shown_mode,
-        target_label,
-        &section,
-    ))
-}
-
-/// The conversation code graph's answer, and whether the graph knows the target
-/// at all (false when no node resolves, or a callers lookup finds nothing for a
-/// symbol the graph has no node for).
-fn code_graph_core(
-    storage: &Arc<Storage>,
-    symbol: Option<&str>,
-    file: Option<&str>,
-    mode: &str,
-    limit: usize,
-    project: &str,
-    family_projects: &[String],
-) -> Result<(bool, String)> {
-    let target_label = symbol.or(file).unwrap_or("").to_string();
-
-    match mode {
-        "callers" => {
-            let name = match symbol {
-                Some(s) if !s.is_empty() => s,
-                _ => {
-                    return Ok((
-                        false,
-                        format::format_code_graph(mode, &target_label, &[], &[]),
-                    ))
-                }
-            };
-            let mut nodes = storage.with_connection(|conn| {
-                crate::storage::codegraph::query_callers_in_projects(
-                    conn,
-                    name,
-                    family_projects,
-                    guards::fetch_limit(limit),
-                )
-            })?;
-            guards::keep_real_nodes(&mut nodes, limit);
-            attach_attribution(storage, &mut nodes);
-            let knows = !nodes.is_empty()
-                || resolve_node_id(storage, symbol, file, project, family_projects)?.is_some();
-            Ok((
-                knows,
-                format::format_code_graph(mode, &target_label, &nodes, &[]),
-            ))
-        }
-        "callees" => {
-            let node_id = match resolve_node_id(storage, symbol, file, project, family_projects)? {
-                Some(id) => id,
-                None => {
-                    return Ok((
-                        false,
-                        format::format_code_graph(mode, &target_label, &[], &[]),
-                    ))
-                }
-            };
-            let mut nodes = storage.with_connection(|conn| {
-                crate::storage::codegraph::query_callees_in_projects(
-                    conn,
-                    &node_id,
-                    family_projects,
-                    guards::fetch_limit(limit),
-                )
-            })?;
-            guards::keep_real_nodes(&mut nodes, limit);
-            attach_attribution(storage, &mut nodes);
-            Ok((
-                true,
-                format::format_code_graph(mode, &target_label, &nodes, &[]),
-            ))
-        }
-        _ => {
-            // Default: neighbors (1-hop, both directions).
-            let node_id = match resolve_node_id(storage, symbol, file, project, family_projects)? {
-                Some(id) => id,
-                None => {
-                    return Ok((
-                        false,
-                        format::format_code_graph("neighbors", &target_label, &[], &[]),
-                    ))
-                }
-            };
-            let mut neighbors = storage.with_connection(|conn| {
-                crate::storage::codegraph::query_neighbors_in_projects(
-                    conn,
-                    &node_id,
-                    family_projects,
-                    None,
-                    guards::fetch_limit(limit),
-                )
-            })?;
-            guards::keep_real_edges(&mut neighbors, limit);
-            for ne in neighbors.iter_mut() {
-                ne.node.attribution = if ne.node.id.is_empty() {
-                    "unattributed".to_string()
-                } else {
-                    storage
-                        .code_attribution_for_node(&ne.node.id)
-                        .unwrap_or_else(|_| "unattributed".to_string())
-                };
-            }
-            Ok((
-                true,
-                format::format_code_graph("neighbors", &target_label, &[], &neighbors),
-            ))
-        }
-    }
-}
+#[path = "tools_code_graph.rs"]
+mod code_graph_tools;
+pub use code_graph_tools::{code_graph, search_by_file};
+#[cfg(test)]
+use code_graph_tools::{code_graph_for_projects, resolve_node_id};
+#[cfg(test)]
+pub(super) use code_graph_tools::{code_graph_with_map, search_by_file_with_map};
 
 /// Epsilon band for csr_why's recency tie-break (D2). Deliberately matches the
 /// existing primacy-boost band in src/search/rerank.rs (PRIMACY_BAND = 0.05) — tight
@@ -5346,12 +4965,8 @@ async fn why_untimed(
     super::stage_timing::stage("w_anchors", w_start);
     let w_start = Instant::now();
 
-    // TAD: log each returned chunk as an MCP-search retrieval event. session_id="mcp" is
-    // a fixed label for the log (not the Claude Code session) — same pattern as
-    // reflect_on_past. Non-fatal: a logging failure must never fail the search.
-    for item in &ranking.items {
-        let _ = storage.log_retrieval_event(&item.chunk_id, "chunk", "mcp_search", "mcp");
-    }
+    // TAD: log each returned chunk as an MCP-search retrieval event, as reflect_on_past does.
+    settle::log_mcp_retrievals(storage, ranking.items.iter().map(|i| i.chunk_id.as_str()));
 
     super::stage_timing::stage("w_retrieval_log", w_start);
     let w_start = Instant::now();
@@ -5565,40 +5180,6 @@ pub(crate) fn format_why_labeled(
     out.push('\n');
 
     out
-}
-
-/// Resolve a symbol/file to a single best node id (highest rank).
-fn resolve_node_id(
-    storage: &Arc<Storage>,
-    symbol: Option<&str>,
-    file: Option<&str>,
-    project: &str,
-    family_projects: &[String],
-) -> Result<Option<String>> {
-    if let Some(s) = symbol.filter(|s| !s.is_empty()) {
-        let mut nodes = storage.code_nodes_by_name(s, "", i64::MAX as usize)?;
-        nodes.retain(|node| !guards::is_scratch_path(&node.file));
-        if !family_projects.is_empty() {
-            nodes.retain(|node| family_projects.contains(&node.project));
-            // `code_nodes_by_name` is already rank-descending. Stable sorting
-            // only promotes an exact-project definition over equally valid
-            // aliases without disturbing rank order inside either group.
-            nodes.sort_by_key(|node| node.project != project);
-        }
-        return Ok(nodes.into_iter().next().map(|n| n.id));
-    }
-    if let Some(f) = file.filter(|f| !f.is_empty()) {
-        let mut nodes = storage.all_code_nodes()?;
-        nodes.retain(|node| {
-            node.kind != "module"
-                && !guards::is_scratch_path(&node.file)
-                && (node.file == f || node.file.ends_with(f))
-                && (family_projects.is_empty() || family_projects.contains(&node.project))
-        });
-        nodes.sort_by_key(|node| node.project != project);
-        return Ok(nodes.into_iter().next().map(|n| n.id));
-    }
-    Ok(None)
 }
 
 /// Concept search — semantic search with concept-specific label.
@@ -6880,7 +6461,7 @@ fn assertions_enabled() -> bool {
 const CLAIM_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 struct ClaimCache {
-    store: usize,
+    store: u64,
     read_at: Instant,
     claims: Arc<Vec<crate::storage::assertions::ClaimAssertion>>,
 }
@@ -6890,7 +6471,7 @@ static CLAIM_CACHE: std::sync::Mutex<Option<ClaimCache>> = std::sync::Mutex::new
 /// The claim rules, read once per store per [`CLAIM_CACHE_TTL`]. Fails open: a
 /// read error is an empty rule set and is not cached.
 fn cached_claims(storage: &Storage) -> Arc<Vec<crate::storage::assertions::ClaimAssertion>> {
-    let store = storage as *const Storage as usize;
+    let store = storage.cache_identity();
     if let Ok(guard) = CLAIM_CACHE.lock() {
         if let Some(cache) = guard.as_ref() {
             if cache.store == store && cache.read_at.elapsed() < CLAIM_CACHE_TTL {

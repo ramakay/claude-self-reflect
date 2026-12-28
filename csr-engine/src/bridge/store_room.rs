@@ -3,6 +3,7 @@ use super::{
     row_to_session, scope, BridgeStore, Connection, ItemView, OptionalExtension, PaneTurn, Result,
     RoomSnapshot, SessionRecord, TurnActivity, HOOK_BUSY, PIDLESS_IDLE_SECS, PUSH_WINDOW_SECS,
 };
+use crate::bridge::duck_verdict;
 use rusqlite::params;
 use std::{
     collections::{HashMap, HashSet},
@@ -57,6 +58,28 @@ pub(crate) fn room_peers(conn: &Connection, room: &str, now: f64) -> Result<Vec<
 }
 
 impl BridgeStore {
+    /// Recent room joins and departures have actual timestamps in the enrollment record.
+    pub fn room_lifecycle(&self, room: &str, now: f64) -> Result<Vec<(String, f64, String)>> {
+        self.with_conn(|conn| {
+            let (joined, reaped): (bool, bool) = conn.query_row("SELECT
+                EXISTS(SELECT 1 FROM pragma_table_info('bridge_sessions') WHERE name = 'joined_at'),
+                EXISTS(SELECT 1 FROM pragma_table_info('bridge_sessions') WHERE name = 'reaped')", [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let sql = if joined { "SELECT provider, at, event FROM (
+                SELECT provider, joined_at AS at, 'joined' AS event FROM bridge_sessions WHERE room = ?1
+                UNION ALL SELECT provider, left_at AS at, CASE WHEN reaped THEN 'ended' ELSE 'left' END AS event FROM bridge_sessions WHERE room = ?1
+            ) WHERE at >= ?2 AND at <= ?3 ORDER BY at DESC LIMIT 50" } else if reaped {
+                "SELECT provider, left_at, CASE WHEN reaped THEN 'ended' ELSE 'left' END FROM bridge_sessions WHERE room = ?1 AND left_at >= ?2 AND left_at <= ?3 ORDER BY left_at DESC LIMIT 50"
+            } else {
+                "SELECT provider, left_at, 'left' FROM bridge_sessions WHERE room = ?1 AND left_at >= ?2 AND left_at <= ?3 ORDER BY left_at DESC LIMIT 50"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map(params![room, now - 86400., now], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
     /// Read room state (active peers, unread count for `viewer_session`, newest items).
     pub fn room_snapshot(
         &self,
@@ -106,8 +129,17 @@ impl BridgeStore {
                        AND i.observed_at > ?5
                        AND i.kind != 'context_state'
                        AND (i.kind != 'turn' OR (?4 != 0 AND json_extract(i.data, '$.channel') = 'peer_reply'))
+                       AND (?4 = 0 OR i.origin_session NOT IN (?6, ?7))
                        AND b.state != 'acked'",
-                    params![viewer, room, now, for_pane, now - PUSH_WINDOW_SECS],
+                    params![
+                        viewer,
+                        room,
+                        now,
+                        for_pane,
+                        now - PUSH_WINDOW_SECS,
+                        duck_verdict::SENDER,
+                        duck_verdict::PANE_SENDER
+                    ],
                     |r| r.get(0),
                 )?;
                 usize::try_from(all).unwrap_or(0)
@@ -194,16 +226,20 @@ fn pane_items(
     // Subscriber transcripts stay private. The separate hook-observed final
     // reply may participate as an ordinary peer item.
     let mut attention = PaneAttention::default();
+    // A dream is asked of the agent alone: it never waits for the person.
     let mut requests = conn.prepare(
         "SELECT i.id, i.origin_session, i.observed_at, b.state != 'acked' FROM bridge_items i
          JOIN bridge_inbox b ON b.item_id = i.id AND b.recipient = i.to_session
          WHERE i.room = ?1 AND i.expires_at > ?2 AND i.to_session = ?3 AND i.observed_at > ?4
-           AND i.origin_session != ?3 AND i.kind IN ('ask','task','decision','blocker')
+           AND i.origin_session NOT IN (?3, ?5, ?6)
+           AND i.kind IN ('ask','task','decision','blocker')
            AND i.id NOT IN (SELECT caused_by FROM bridge_items
                WHERE room = ?1 AND origin_session = ?3 AND kind = 'answer' AND caused_by IS NOT NULL)
          ORDER BY i.seq DESC",
     )?;
-    for request in requests.query_map(params![room, now, viewer, now - PUSH_WINDOW_SECS], |r| {
+    let (duck, pane) = (duck_verdict::SENDER, duck_verdict::PANE_SENDER);
+    let asked = params![room, now, viewer, now - PUSH_WINDOW_SECS, duck, pane];
+    for request in requests.query_map(asked, |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -298,4 +334,54 @@ fn pane_items(
         arrival,
         ..PaneRoomItems::default()
     })
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::bridge::{
+        item::{Origin, Provider},
+        store,
+    };
+
+    #[test]
+    fn enrollment_records_join_and_leave_without_turning_heartbeats_into_joins() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = BridgeStore::open(&temp.path().join("bridge.db")).unwrap();
+        let room = crate::bridge::item::room_id("/fixture/.git");
+        let origin = Origin {
+            provider: Provider::Codex,
+            session: "fixture".into(),
+            worktree: "/fixture".into(),
+        };
+        store::explicit_join(&db, &room, &origin, None, 100.).unwrap();
+        store::explicit_join(&db, &room, &origin, None, 120.).unwrap();
+        assert_eq!(
+            db.room_lifecycle(&room, 130.).unwrap(),
+            [("codex".into(), 100., "joined".into())]
+        );
+        db.mark_session_left("fixture", 140.).unwrap();
+        assert_eq!(
+            db.room_lifecycle(&room, 150.).unwrap(),
+            [
+                ("codex".into(), 140., "left".into()),
+                ("codex".into(), 100., "joined".into())
+            ]
+        );
+        store::explicit_join(&db, &room, &origin, None, 160.).unwrap();
+        assert_eq!(
+            db.room_lifecycle(&room, 170.).unwrap(),
+            [("codex".into(), 160., "joined".into())]
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bridge_sessions SET joined_at=NULL WHERE session='fixture'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        store::explicit_join(&db, &room, &origin, None, 180.).unwrap();
+        assert!(db.room_lifecycle(&room, 190.).unwrap().is_empty());
+    }
 }

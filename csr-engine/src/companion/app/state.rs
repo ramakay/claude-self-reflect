@@ -66,6 +66,23 @@ pub fn remember(cx: &Ctx, key: &str, value: &str, kept: usize) -> Result<()> {
     cx.store.set(MACHINE, key, &json!(list[from..]))
 }
 
+/// The turn under way was opened by a dream CSR sent by itself (`dreamer`'s `digit` entry). It is
+/// no prompt of the person's, and its steps bring the next dream no nearer: else each dream sent
+/// would pay for the next one.
+pub fn mark_errand(cx: &Ctx, on: bool) -> Result<()> {
+    if on {
+        return cx.store.set(&cx.sid, "errand", &json!(true));
+    }
+    if on_errand(cx) {
+        cx.store.delete(&cx.sid, "errand")?;
+    }
+    Ok(())
+}
+
+pub fn on_errand(cx: &Ctx) -> bool {
+    matches!(cx.store.get(&cx.sid, "errand"), Ok(Some(Value::Bool(true))))
+}
+
 /// Held while a row is read and written back: the TypeScript's `update` is atomic, and two
 /// handlers of one engine can reach the same row between their awaits.
 static ROWS: Mutex<()> = Mutex::new(());

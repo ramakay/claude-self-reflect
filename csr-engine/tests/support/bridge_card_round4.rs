@@ -107,7 +107,7 @@ fn solo_live_and_off_home_render_the_right_words_at_both_sizes_and_themes() {
                         "Codex",
                         "+1 more",
                         "Claude Code",
-                        "AGY (Neon)",
+                        "agy (Neon)",
                         "working · 6m",
                         "window 84% full",
                         "59% of the week left",
@@ -346,7 +346,7 @@ fn opening_by_number_and_click_acknowledges_only_the_opened_item() {
 }
 
 #[test]
-fn text_usage_figure_starts_on_first_row_after_v_then_i() {
+fn text_usage_figure_starts_below_the_masthead_after_v_then_i() {
     let room = Room::new(false);
     let mut pane = room.pane(30, Theme::Dark);
     pane.pixels = false;
@@ -354,6 +354,13 @@ fn text_usage_figure_starts_on_first_row_after_v_then_i() {
     pane.key("v");
     pane.key("i");
     let rows = pane.frame(46, 30, NOW);
-    assert!(!text::plain(&rows[0]).trim().is_empty());
-    assert_eq!(pane.acts[&0]["key"], "instrument:figure");
+    assert_eq!(text::plain(&rows[0]).trim(), "claude-sess");
+    assert_eq!(pane.acts[&0]["key"], "instrument:team");
+    let (figure_row, _) = rows
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, line)| !text::plain(line).trim().is_empty())
+        .expect("the first card below the masthead is drawn");
+    assert_eq!(pane.acts[&figure_row]["key"], "instrument:figure");
 }

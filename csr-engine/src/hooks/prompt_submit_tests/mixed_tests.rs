@@ -932,7 +932,7 @@ async fn lineage_pickup_skips_an_episode_whose_text_is_csr_text() {
         ))),
         root.path().to_path_buf(),
     );
-    let (picked, _) = pick_lineage_episode(&engine, &cwd, "continue please").unwrap();
+    let (picked, _) = pick_lineage_episode(&engine, &cwd, "continue please", None).unwrap();
     assert_eq!(picked.session_id, "clean");
 }
 

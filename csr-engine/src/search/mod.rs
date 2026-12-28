@@ -3,8 +3,10 @@ pub mod code_rank;
 pub mod cross_encoder;
 pub mod cross_project;
 pub mod decay;
+mod delta_scan;
 pub mod echo;
 pub mod episodes;
+mod gen_exact;
 pub mod hybrid;
 pub mod identifiers;
 mod mapped_files;
@@ -199,13 +201,11 @@ pub struct GenServe {
     pub delta_ids: Vec<String>,
     /// Row-major `delta_ids.len() * DIMS` floats.
     pub delta_vecs: Vec<f32>,
+    delta_norms: Vec<f64>,
     /// Ids upserted or deleted after the watermark: the generation's copy of
     /// each is stale and never served.
     pub shadow: HashSet<String>,
     delta_pos: HashMap<String, usize>,
-    /// Hashes of the generation's ids: O(1) membership without a second copy
-    /// of every id string.
-    gen_keys: HashSet<u64>,
     /// How many ids of `shadow` the generation holds.
     shadowed_in_gen: usize,
 }
@@ -215,27 +215,19 @@ const GEN_DIMS: usize = crate::index_gen::DIMS;
 /// Cap on one growth step of the generation overfetch.
 const GEN_ESCALATION_FACTOR: usize = 8;
 
-fn gen_key(id: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    id.hash(&mut hasher);
-    hasher.finish()
-}
-
 impl GenServe {
     fn new(
         gen: crate::index_gen::Generation,
         upserts: Vec<(String, Vec<f32>)>,
         deleted: HashSet<String>,
     ) -> Self {
-        let gen_keys: HashSet<u64> = gen.ids().iter().map(|id| gen_key(id)).collect();
         let mut serve = Self {
             gen,
             delta_ids: Vec::new(),
             delta_vecs: Vec::new(),
+            delta_norms: Vec::new(),
             shadow: HashSet::new(),
             delta_pos: HashMap::new(),
-            gen_keys,
             shadowed_in_gen: 0,
         };
         for id in &deleted {
@@ -249,7 +241,7 @@ impl GenServe {
     }
 
     fn in_gen(&self, id: &str) -> bool {
-        self.gen_keys.contains(&gen_key(id))
+        self.gen.ids().row_of(id).is_some()
     }
 
     fn shadow_id(&mut self, id: &str) {
@@ -265,11 +257,13 @@ impl GenServe {
         }
         if let Some(&pos) = self.delta_pos.get(&id) {
             self.delta_vecs[pos * GEN_DIMS..(pos + 1) * GEN_DIMS].copy_from_slice(vector);
+            self.delta_norms[pos] = delta_scan::norm_squared(vector);
             return;
         }
         self.delta_pos.insert(id.clone(), self.delta_ids.len());
         self.delta_ids.push(id);
         self.delta_vecs.extend_from_slice(vector);
+        self.delta_norms.push(delta_scan::norm_squared(vector));
     }
 
     /// Drop the delta copy of `id`; `true` when there was one.
@@ -285,6 +279,7 @@ impl GenServe {
             self.delta_pos.insert(self.delta_ids[pos].clone(), pos);
         }
         self.delta_ids.pop();
+        self.delta_norms.swap_remove(pos);
         self.delta_vecs.truncate(last * GEN_DIMS);
         true
     }
@@ -327,7 +322,9 @@ impl GenServe {
         let permitted = |id: &str| allowed.is_none_or(|ids| ids.contains(id));
         let total = self.gen.len();
         let mut results: Vec<SearchResult> = Vec::new();
-        if total > 0 {
+        if let Some(found) = self.exact_allowed(query_vec, min_score, allowed) {
+            results = found;
+        } else if total > 0 {
             let base = if allowed.is_some() { limit * 5 } else { limit };
             let mut fetch = (base + self.shadowed_in_gen).clamp(1, total);
             loop {
@@ -354,26 +351,7 @@ impl GenServe {
                 fetch = fetch.saturating_mul(GEN_ESCALATION_FACTOR).min(total);
             }
         }
-        for (row, id) in self.delta_ids.iter().enumerate() {
-            if !permitted(id) {
-                continue;
-            }
-            let vector = &self.delta_vecs[row * GEN_DIMS..(row + 1) * GEN_DIMS];
-            let score = 1.0 - DistCosine {}.eval(vector, query_vec);
-            if score >= min_score {
-                results.push(SearchResult {
-                    id: id.clone(),
-                    score,
-                });
-            }
-        }
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        results.truncate(limit);
-        results
+        delta_scan::merge(self, query_vec, limit, min_score, allowed, results)
     }
 }
 
@@ -2675,7 +2653,6 @@ fn log_hnsw_load_failure(kind: &str, failure: &HnswLoadFailure) {
         }
     }
 }
-
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
     if let Some(message) = payload.downcast_ref::<&str>() {
         message
@@ -2685,7 +2662,8 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
         "non-string panic payload"
     }
 }
-
+#[cfg(test)]
+mod regen_benchmark;
 #[cfg(test)]
 mod tests {
     #[test]
@@ -4867,10 +4845,7 @@ mod vector_gen_tests {
     #[test]
     fn vector_gen_a_damaged_generation_is_an_error_not_a_rebuild() {
         let f = fixture(true);
-        let ids = index_gen::ids_path(&f.dir, "chunks-g1");
-        let mut bytes = std::fs::read(&ids).unwrap();
-        bytes[0] = b'X';
-        std::fs::write(&ids, bytes).unwrap();
+        index_gen::damage_in_place(&index_gen::ids_path(&f.dir, "chunks-g1"));
         assert!(SearchEngine::load_with_generation(&f.dir, &f.storage, 1).is_err());
     }
 
@@ -4949,6 +4924,12 @@ mod vector_gen_tests {
         assert_eq!(hits[0].id, "c4");
         let c2 = hits.iter().find(|h| h.id == "c2").unwrap();
         assert!(c2.score < 0.99, "c2 is served from its new vector");
+        let serve = engine.chunk_gen.as_ref().unwrap();
+        let exact = serve.exact_allowed(&vector(4), -1.0, Some(&allowed));
+        for hit in exact.expect("a small set is read by key") {
+            let mut graph = serve.gen.search(&vector(4), N).into_iter();
+            assert!(graph.any(|(id, score)| id == hit.id && (score - hit.score).abs() < 1e-3));
+        }
         let high = engine.search_chunks_filtered(&vector(4), 5, 0.99, &allowed);
         assert_eq!(high.len(), 1);
         assert!(engine

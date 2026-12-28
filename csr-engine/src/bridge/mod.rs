@@ -24,18 +24,26 @@ pub mod cli;
 pub mod codex;
 pub mod config;
 mod dry_run;
+pub(crate) mod duck_setting;
+pub(crate) mod duck_verdict;
+pub(crate) mod edit_spool;
 pub mod feed;
 pub mod fleet;
 mod gate_delta;
 pub(crate) mod gates;
+pub(crate) mod goal_consumers;
+pub mod goals;
 mod guard;
 pub(crate) mod handoff_config;
+pub(crate) mod helper_assignment;
 mod herdr_wake;
+mod host_memory;
+mod independent;
 pub mod instructions;
 pub(crate) mod integrity;
 pub mod item;
 pub mod kits;
-mod launch;
+pub(crate) mod launch;
 pub(crate) mod lead;
 mod loop_guard;
 pub(crate) mod loop_watch;
@@ -64,13 +72,38 @@ pub(crate) mod store_lead; // S12 WP2: bridge_lead_terms (declared here, not in 
 pub mod team;
 mod verify;
 
+#[cfg(test)]
+mod late_edit_tests;
+
 /// Explicitly unlock at the end of the operation. A helper forked by another
 /// thread can still hold a duplicate of this open file description until exec.
-pub(crate) struct HeldFlock(std::fs::File);
+/// Closing the file alone would leave the lock to that copy, and a caller that
+/// tries once and gives up would skip its work.
+#[derive(Debug)]
+pub struct HeldFlock(std::fs::File);
 
 impl HeldFlock {
+    /// Keep `file`, which the caller has just locked.
+    pub(crate) fn new(file: std::fs::File) -> Self {
+        Self(file)
+    }
+
     fn unlock(&self) -> std::io::Result<()> {
         fs2::FileExt::unlock(&self.0)
+    }
+}
+
+impl std::ops::Deref for HeldFlock {
+    type Target = std::fs::File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for HeldFlock {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
     }
 }
 

@@ -544,7 +544,11 @@ mod switch_tests;
 #[path = "tests/fleet_lb_tests.rs"]
 mod fleet_lb_tests;
 
+mod errand_tests;
+
 mod neon_tests;
+
+mod repeat_tests;
 
 mod verdict_tests;
 

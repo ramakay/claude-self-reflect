@@ -2,10 +2,11 @@
 //!
 //! - `mode`: whether a person drives the session (`interactive`) or a script does (`headless`).
 //! - `briefed_at`: when the session got its one room brief. One brief per session id.
-//! - `human_at`: the newest prompt a person typed in the session. The newest stamp in a room is
-//!   the owner's window ("you are here").
+//! - `human_at`: the newest apparent interactive prompt. It locates the owner's likely window
+//!   for delivery; seat elections use only separately verified input.
 //!
-//! Additive only: `CREATE TABLE IF NOT EXISTS`, no `ALTER`. An older binary ignores the table.
+//! The independent marker and its presence triggers are additive. The triggers also clear
+//! prompt stamps written by older binaries that do not consult the marker during elections.
 //! Readers that must not create it use [`read_presence`], which answers empty with no table.
 use super::{BridgeStore, Connection, OptionalExtension, Result, HOOK_BUSY};
 use rusqlite::params;
@@ -19,7 +20,84 @@ CREATE TABLE IF NOT EXISTS bridge_presence (
     briefed_at REAL,
     human_at REAL
 );
+-- The old human_at column contains interactive-prompt guesses from previous
+-- releases. A new verified stamp is required before it may move the lead.
+CREATE TABLE IF NOT EXISTS bridge_verified_human (
+    session TEXT PRIMARY KEY,
+    at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS goal_briefs(
+ room TEXT NOT NULL, session TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(room,session));
+CREATE TABLE IF NOT EXISTS bridge_independent_sessions (session TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS bridge_claude_window_modes (
+    room TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    started_at INTEGER NOT NULL,
+    independent INTEGER NOT NULL,
+    PRIMARY KEY (room, pid)
+);
+CREATE INDEX IF NOT EXISTS bridge_claude_independent_rooms
+ON bridge_claude_window_modes (room) WHERE independent = 1;
+CREATE TRIGGER IF NOT EXISTS bridge_independent_clear
+AFTER INSERT ON bridge_independent_sessions BEGIN
+    UPDATE bridge_presence SET human_at = NULL WHERE session = NEW.session;
+END;
+CREATE TRIGGER IF NOT EXISTS bridge_independent_clear_verified
+AFTER INSERT ON bridge_independent_sessions BEGIN
+    DELETE FROM bridge_verified_human WHERE session = NEW.session;
+END;
+CREATE TRIGGER IF NOT EXISTS bridge_independent_no_new_human
+AFTER INSERT ON bridge_presence
+WHEN NEW.human_at IS NOT NULL AND EXISTS (
+    SELECT 1 FROM bridge_independent_sessions WHERE session = NEW.session
+) BEGIN
+    UPDATE bridge_presence SET human_at = NULL WHERE session = NEW.session;
+END;
+CREATE TRIGGER IF NOT EXISTS bridge_independent_no_updated_human
+AFTER UPDATE OF human_at ON bridge_presence
+WHEN NEW.human_at IS NOT NULL AND EXISTS (
+    SELECT 1 FROM bridge_independent_sessions WHERE session = NEW.session
+) BEGIN
+    UPDATE bridge_presence SET human_at = NULL WHERE session = NEW.session;
+END;
 "#;
+
+fn has_independent_table(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'bridge_independent_sessions'
+                       AND type = 'table')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn is_independent_conn(conn: &Connection, session: &str) -> Result<bool> {
+    Ok(has_independent_table(conn)?
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bridge_independent_sessions WHERE session = ?1)",
+            [session],
+            |row| row.get::<_, bool>(0),
+        )?)
+}
+
+pub(in crate::bridge) fn set_independent_conn(
+    conn: &Connection,
+    session: &str,
+    value: bool,
+) -> Result<()> {
+    if value {
+        conn.execute(
+            "INSERT OR IGNORE INTO bridge_independent_sessions (session) VALUES (?1)",
+            [session],
+        )?;
+    } else {
+        conn.execute(
+            "DELETE FROM bridge_independent_sessions WHERE session = ?1",
+            [session],
+        )?;
+    }
+    Ok(())
+}
 
 /// Who drives a session: a person at a terminal, or a script (`codex exec`, `agy -p`,
 /// `claude -p`). Only an interactive session takes the lead or counts as the owner's window.
@@ -59,8 +137,68 @@ pub(crate) struct Presence {
 }
 
 impl BridgeStore {
-    /// Record that `session` ran a hook now. A prompt a person typed (`human_prompt` in an
-    /// interactive session) stamps `human_at`. `briefed_at` is never touched here.
+    // Used only when a Claude hook has no process identity to disambiguate windows.
+    pub(in crate::bridge) fn has_independent_claude_window(&self, room: &str) -> Result<bool> {
+        self.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bridge_claude_window_modes
+                               WHERE room = ?1 AND independent = 1)",
+                [room],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    pub(in crate::bridge) fn claude_window_mode(
+        &self,
+        room: &str,
+        (pid, started_at): (u32, i64),
+    ) -> Result<Option<bool>> {
+        self.with_conn(|conn| {
+            if self.read_only
+                && !conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                      WHERE name = 'bridge_claude_window_modes' AND type = 'table')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Ok(None);
+            }
+            Ok(conn
+                .query_row(
+                    "SELECT independent FROM bridge_claude_window_modes
+                     WHERE room = ?1 AND pid = ?2 AND started_at = ?3",
+                    params![room, pid, started_at],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    pub(in crate::bridge) fn is_independent(&self, session: &str) -> Result<bool> {
+        self.with_conn(|conn| is_independent_conn(conn, session))
+    }
+
+    pub(in crate::bridge) fn independent_in_room(
+        &self,
+        room: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        self.with_conn(|conn| {
+            if !has_independent_table(conn)? {
+                return Ok(Default::default());
+            }
+            let mut stmt = conn.prepare(
+                "SELECT i.session FROM bridge_independent_sessions i
+                 JOIN bridge_sessions s ON s.session = i.session WHERE s.room = ?1",
+            )?;
+            let sessions = stmt.query_map([room], |row| row.get(0))?;
+            Ok(sessions.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Record a hook now. An apparent interactive prompt stamps `human_at` for delivery.
+    /// This is not evidence of physical input. `briefed_at` is never touched here.
     pub fn note_presence(
         &self,
         session: &str,
@@ -72,7 +210,9 @@ impl BridgeStore {
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO bridge_presence (session, mode, briefed_at, human_at)
-                 VALUES (?1, ?2, NULL, ?3)
+                 VALUES (?1, ?2, NULL, CASE WHEN NOT EXISTS (
+                    SELECT 1 FROM bridge_independent_sessions WHERE session = ?1
+                 ) THEN ?3 END)
                  ON CONFLICT(session) DO UPDATE SET
                     mode = excluded.mode,
                     human_at = COALESCE(excluded.human_at, bridge_presence.human_at)",
@@ -80,6 +220,30 @@ impl BridgeStore {
             )?;
             Ok(())
         })
+    }
+
+    /// Explicit evidence seam for election fixtures. No current vendor hook authenticates keys.
+    #[cfg(test)]
+    pub(crate) fn note_verified_human(
+        &self,
+        session: &str,
+        mode: Mode,
+        human: bool,
+        now: f64,
+    ) -> Result<()> {
+        self.note_presence(session, mode, human, now)?;
+        if human && mode == Mode::Interactive {
+            self.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO bridge_verified_human(session, at)
+                     SELECT session, human_at FROM bridge_presence WHERE session=?1 AND human_at=?2
+                     ON CONFLICT(session) DO UPDATE SET at=excluded.at",
+                    params![session, now],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// Whether `session` already got its room brief.
@@ -113,18 +277,35 @@ impl BridgeStore {
     /// The owner's window: the session in `room` with the newest `human_at`, and when. A session
     /// that left the room does not count.
     pub fn human_window(&self, room: &str) -> Result<Option<(String, f64)>> {
-        self.with_conn(|conn| human_window_conn(conn, room))
+        self.with_conn(|conn| Ok(conn.query_row(
+            "SELECT p.session, p.human_at FROM bridge_presence p
+             JOIN bridge_sessions s ON s.session=p.session
+             WHERE s.room=?1 AND s.left_at IS NULL AND p.mode='interactive' AND p.human_at IS NOT NULL
+             ORDER BY p.human_at DESC LIMIT 1", [room], |r| Ok((r.get(0)?, r.get(1)?))
+        ).optional()?))
+    }
+
+    pub(crate) fn verified_human_window(&self, room: &str) -> Result<Option<(String, f64)>> {
+        self.with_conn(|conn| verified_human_window_conn(conn, room))
     }
 }
 
-fn human_window_conn(conn: &Connection, room: &str) -> Result<Option<(String, f64)>> {
+fn verified_human_window_conn(conn: &Connection, room: &str) -> Result<Option<(String, f64)>> {
+    let has_verified: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='bridge_verified_human')",
+        [], |row| row.get(0),
+    )?;
+    if !has_verified {
+        return Ok(None);
+    }
     Ok(conn
         .query_row(
-            "SELECT p.session, p.human_at FROM bridge_presence p
+            "SELECT p.session, v.at FROM bridge_presence p
+             JOIN bridge_verified_human v ON v.session=p.session
              JOIN bridge_sessions s ON s.session = p.session
              WHERE s.room = ?1 AND s.left_at IS NULL AND p.human_at IS NOT NULL
                AND p.mode = 'interactive'
-             ORDER BY p.human_at DESC LIMIT 1",
+             ORDER BY v.at DESC LIMIT 1",
             [room],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
         )

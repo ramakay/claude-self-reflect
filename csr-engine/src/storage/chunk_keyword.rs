@@ -132,17 +132,26 @@ fn indexed_chunks(conn: &Connection) -> Result<usize> {
         [],
         |r| r.get(0),
     )?;
+    Ok(usize::try_from(sqlite_varint(&mut bytes.as_slice())?)?)
+}
+
+/// SQLite FTS5 §9.1: seven bits per byte, except the ninth uses all eight.
+pub(super) fn sqlite_varint(bytes: &mut &[u8]) -> Result<u64> {
     let mut value = 0u64;
-    for (i, b) in bytes.into_iter().take(9).enumerate() {
+    for i in 0..9 {
+        let (&b, rest) = bytes
+            .split_first()
+            .ok_or_else(|| anyhow::anyhow!("truncated FTS5 varint"))?;
+        *bytes = rest;
         if i == 8 {
-            return Ok(usize::try_from((value << 8) | u64::from(b))?);
+            return Ok((value << 8) | u64::from(b));
         }
         value = (value << 7) | u64::from(b & 127);
         if b < 128 {
-            return Ok(usize::try_from(value)?);
+            return Ok(value);
         }
     }
-    anyhow::bail!("missing document count in FTS averages record")
+    unreachable!()
 }
 
 pub(super) fn data_version(conn: &Connection) -> rusqlite::Result<i64> {
@@ -260,6 +269,179 @@ impl KeywordCache {
         }
         Ok(expr)
     }
+}
+
+/// Projects with at most this many chunks together are ranked by rowid. The
+/// join scores and sorts every match in the whole store, then reads the chunk
+/// row of each until every project is full. A small project never fills, so
+/// that is seconds of work for a few rows.
+const FEW_ROWS: usize = 20_000;
+
+/// (rowid, bm25) of the first `limit` matches of each project, best first.
+pub(super) fn rank_projects(
+    conn: &Connection,
+    expr: &str,
+    limit: usize,
+    projects: &[&str],
+) -> Result<Vec<Vec<(i64, f64)>>> {
+    let wanted = serde_json::to_string(projects)?;
+    if let Some(few) = few_rows(conn, &wanted, projects)? {
+        return rank_few(conn, expr, limit, projects.len(), &few);
+    }
+    // A large project often comes with many small aliases. Those never fill,
+    // so they are ranked by rowid and only the large ones go through the join.
+    let (small, large) = by_size(conn, projects)?;
+    let mut kept = vec![Vec::new(); projects.len()];
+    for (slots, direct) in [(small, true), (large, false)] {
+        if slots.is_empty() {
+            continue;
+        }
+        let names: Vec<&str> = slots.iter().map(|slot| projects[*slot]).collect();
+        let wanted = serde_json::to_string(&names)?;
+        let few = if direct {
+            few_rows(conn, &wanted, &names)?
+        } else {
+            None
+        };
+        let hits = match few {
+            Some(few) => rank_few(conn, expr, limit, names.len(), &few)?,
+            None => rank_joined(conn, expr, limit, &names, &wanted)?,
+        };
+        for (slot, hits) in slots.into_iter().zip(hits) {
+            kept[slot] = hits;
+        }
+    }
+    Ok(kept)
+}
+
+/// The places of the smallest projects that hold at most [`FEW_ROWS`] chunks
+/// together, and the places of the rest. A repeated name keeps its first place.
+fn by_size(conn: &Connection, projects: &[&str]) -> Result<(Vec<usize>, Vec<usize>)> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM chunks WHERE project_name = ?1 LIMIT ?2)",
+    )?;
+    let mut sizes = Vec::new();
+    for (slot, name) in projects.iter().enumerate() {
+        if !projects[..slot].contains(name) {
+            let size: i64 =
+                stmt.query_row(rusqlite::params![name, FEW_ROWS as i64 + 1], |r| r.get(0))?;
+            sizes.push((size as usize, slot));
+        }
+    }
+    sizes.sort_unstable();
+    let mut total = 0;
+    let cut = sizes
+        .iter()
+        .take_while(|(size, _)| {
+            total += size;
+            total <= FEW_ROWS
+        })
+        .count();
+    let large = sizes.split_off(cut);
+    let slots = |sizes: Vec<(usize, usize)>| sizes.into_iter().map(|(_, slot)| slot).collect();
+    Ok((slots(sizes), slots(large)))
+}
+
+/// The unary plus keeps `rowid` a plain filter: the index is walked once and a
+/// row outside `few` is dropped before it is scored.
+fn rank_few(
+    conn: &Connection,
+    expr: &str,
+    limit: usize,
+    slots: usize,
+    few: &HashMap<i64, usize>,
+) -> Result<Vec<Vec<(i64, f64)>>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT rowid, bm25(chunks_fts) FROM chunks_fts
+         WHERE chunks_fts MATCH ?1 AND +rowid IN (SELECT value FROM json_each(?2))",
+    )?;
+    let rowids = serde_json::to_string(&few.keys().collect::<Vec<_>>())?;
+    let mut rows = stmt.query([expr, &rowids])?;
+    let mut kept = vec![Vec::new(); slots];
+    while let Some(row) = rows.next()? {
+        let rowid: i64 = row.get(0)?;
+        kept[few[&rowid]].push((rowid, row.get::<_, f64>(1)?));
+    }
+    for hits in &mut kept {
+        hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        hits.truncate(limit);
+    }
+    Ok(kept)
+}
+
+fn rank_joined(
+    conn: &Connection,
+    expr: &str,
+    limit: usize,
+    projects: &[&str],
+    wanted: &str,
+) -> Result<Vec<Vec<(i64, f64)>>> {
+    let mut kept: Vec<Vec<(i64, f64)>> = vec![Vec::new(); projects.len()];
+    let mut stmt = conn.prepare_cached(
+        "SELECT c.rowid, c.project_name, bm25(chunks_fts)
+         FROM chunks c
+         JOIN chunks_fts fts ON fts.rowid = c.rowid
+         WHERE chunks_fts MATCH ?1
+           AND c.project_name IN (SELECT value FROM json_each(?2))
+         ORDER BY fts.rank",
+    )?;
+    let mut rows = stmt.query([expr, wanted])?;
+    let mut open = projects.len();
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        let Some(slot) = projects.iter().position(|p| *p == name) else {
+            continue;
+        };
+        if kept[slot].len() >= limit {
+            continue;
+        }
+        kept[slot].push((row.get(0)?, row.get(2)?));
+        if kept[slot].len() == limit {
+            open -= 1;
+            if open == 0 {
+                break;
+            }
+        }
+    }
+    Ok(kept)
+}
+
+/// The rowids of `projects`, each with its place in the list, or `None` when
+/// there are more than [`FEW_ROWS`].
+fn few_rows(
+    conn: &Connection,
+    wanted: &str,
+    projects: &[&str],
+) -> Result<Option<HashMap<i64, usize>>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT rowid, project_name FROM chunks
+         WHERE project_name IN (SELECT value FROM json_each(?1)) LIMIT ?2",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![wanted, FEW_ROWS as i64 + 1])?;
+    let mut few = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let name = row.get_ref(1)?.as_str()?;
+        if let Some(slot) = projects.iter().position(|project| *project == name) {
+            few.insert(row.get(0)?, slot);
+        }
+    }
+    Ok((few.len() <= FEW_ROWS).then_some(few))
+}
+
+/// Whether the first `limit` rows of each of `windows` leave the caller's page
+/// short: fewer than `limit` rows in all, or copies of too few texts. A page
+/// shows one row per text, and callers read at least four rows for each.
+fn short_of_a_page(windows: &[Vec<Hit>], limit: usize) -> bool {
+    let first = || windows.iter().flat_map(|window| window.iter().take(limit));
+    if limit == 0 || first().count() < limit {
+        return limit > 0;
+    }
+    let mut texts = HashSet::new();
+    !first().any(|(chunk, _, _)| {
+        let words = chunk.content.split_whitespace();
+        texts.insert(words.collect::<Vec<_>>().join(" ").to_lowercase());
+        texts.len() >= limit.div_ceil(4)
+    })
 }
 
 fn all_terms() -> bool {
@@ -412,6 +594,10 @@ impl Storage {
         )
     }
 
+    /// `projects` count as one search, as every project does without a scope:
+    /// the full expression runs when together they are [`short_of_a_page`]. A
+    /// small alias is nearly always short on its own, and the scores of two
+    /// expressions do not compare, so it gets no second read.
     pub(crate) fn recall_fts_projects(
         &self,
         query: &str,
@@ -421,8 +607,65 @@ impl Storage {
         self.recall_window(
             query,
             |conn, expr| queries::search_projects_matched(conn, expr, limit, projects),
-            |windows| windows.iter().any(|rows| rows.len() < limit),
+            |windows| short_of_a_page(windows, limit),
         )
+    }
+
+    /// The windows of [`Self::recall_fts_window`] or, with `projects`, of
+    /// [`Self::recall_fts_projects`], read on to `depth` rows in the one MATCH.
+    /// `limit` alone decides whether the reduced expression was enough, so the
+    /// first `limit` rows are the rows those two return.
+    pub(crate) fn recall_fts_deep(
+        &self,
+        query: &str,
+        limit: usize,
+        depth: usize,
+        projects: Option<&[&str]>,
+    ) -> Result<Vec<Vec<Hit>>> {
+        let depth = depth.max(limit);
+        self.recall_window(
+            query,
+            |conn, expr| match (expr, projects) {
+                (expr, Some(projects)) => {
+                    queries::search_projects_matched(conn, expr, depth, projects)
+                }
+                (Some(expr), None) => Ok(vec![queries::fts5_search_matched(
+                    conn, &expr, depth, None, None,
+                )?]),
+                (None, None) => Ok(vec![Vec::new()]),
+            },
+            |windows| match projects {
+                Some(_) => short_of_a_page(windows, limit),
+                None => windows.iter().map(Vec::len).sum::<usize>() < limit,
+            },
+        )
+    }
+
+    /// The chunks one FTS5 expression selects, best BM25 first, at most `limit`
+    /// over the whole of `projects` (`None` searches every project). The
+    /// expression runs as given: the document-frequency selection above reads
+    /// words, and a quoted phrase must stay whole.
+    pub(crate) fn recall_phrase(
+        &self,
+        expr: &str,
+        limit: usize,
+        projects: Option<&[&str]>,
+    ) -> Result<Vec<Hit>> {
+        self.with_connection(|conn| {
+            let Some(projects) = projects else {
+                return queries::fts5_search_matched(conn, expr, limit, None, None);
+            };
+            let windows =
+                queries::search_projects_matched(conn, Some(expr.to_owned()), limit, projects)?;
+            let mut rows: Vec<Hit> = windows.into_iter().flatten().collect();
+            rows.sort_by(|left, right| {
+                left.2
+                    .total_cmp(&right.2)
+                    .then_with(|| left.0.id.cmp(&right.0.id))
+            });
+            rows.truncate(limit);
+            Ok(rows)
+        })
     }
 }
 

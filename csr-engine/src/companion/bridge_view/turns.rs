@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::bridge::{
+    duck_verdict,
     item::{ItemKind, Provider},
     store::{InboxState, ItemView, PaneAttention, PaneTurn, SessionRecord},
 };
@@ -20,6 +21,30 @@ pub enum BridgeTurnStatus {
     Read,
     NotReadYet,
     NotAnswered,
+    /// A dream went to the agent. Nothing waits for the person.
+    Sent,
+    Queued,
+    NotConfirmed,
+}
+
+pub(super) fn dream_delivery(view: &ItemView) -> BridgeTurnStatus {
+    if view
+        .deliveries
+        .iter()
+        .any(|d| d.pushed_at.is_some() || d.state == InboxState::Pulled)
+    {
+        BridgeTurnStatus::Sent
+    } else if view
+        .deliveries
+        .iter()
+        .any(|d| d.state == InboxState::Pending)
+    {
+        BridgeTurnStatus::Queued
+    } else if view.deliveries.is_empty() && view.item.data["manual_queue"] != true {
+        BridgeTurnStatus::Sent
+    } else {
+        BridgeTurnStatus::NotConfirmed
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -40,6 +65,27 @@ pub struct BridgeTurnView {
     pub files: usize,
     pub popup_index: usize,
     pub detail: Vec<Value>,
+    /// Shared messages in their observed order, for the picture panel's conversation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chat: Vec<BridgeChatMessage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BridgeChatMessage {
+    #[serde(default)]
+    pub id: String,
+    pub text: String,
+    pub at: f64,
+    pub to: Option<String>,
+    #[serde(default)]
+    pub recipient_label: Option<String>,
+    pub provider: String,
+    pub agent: Option<String>,
+    pub agent_name: Option<String>,
+    pub file: Option<String>,
+    pub event: bool,
+    #[serde(default)]
+    pub status: BridgeTurnStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -150,7 +196,7 @@ pub(super) fn build_for(
         let mut turn = BridgeTurnView {
             id: format!("event:{}", item.item.id),
             origin_session: item.item.origin.session.clone(),
-            origin_label: provider_display(item.item.origin.provider).into(),
+            origin_label: super::sender_label(&item.item).into(),
             started_at: item.item.observed_at,
             ..BridgeTurnView::default()
         };
@@ -254,7 +300,9 @@ fn fill_steps(
         .filter(|v| v.item.kind == ItemKind::Ask && v.item.origin.session == viewer)
         .collect();
     let needs_you = |v: &ItemView| attention.waiting.contains(&v.item.id);
-    turn.status = if items.iter().any(|v| needs_you(v) && for_person(v)) {
+    turn.status = if !items.is_empty() && items.iter().all(|v| duck_verdict::is_dream(&v.item)) {
+        dream_delivery(&items[0])
+    } else if items.iter().any(|v| needs_you(v) && for_person(v)) {
         BridgeTurnStatus::NeedsYou
     } else if items.iter().any(needs_you) {
         BridgeTurnStatus::AgentTurn
@@ -287,6 +335,74 @@ fn fill_steps(
         .filter(|v| v.item.kind == ItemKind::FileChanged && file_path(v).is_none())
         .count();
     turn.files = counts.len() + unlabelled;
+    turn.chat = items
+        .iter()
+        .filter_map(|v| {
+            let item = &v.item;
+            if item.kind == ItemKind::ContextState
+                || (item.kind.is_stream_only() && !item.is_peer_reply())
+            {
+                return None;
+            }
+            let agent = &item.data["agent"];
+            let lead = super::lead_move_headline(item).map(|line| {
+                line.rsplit_once(" → ")
+                    .map_or(line.clone(), |(_, to)| format!("Lead moved to {to}"))
+            });
+            let file = (item.kind == ItemKind::FileChanged)
+                .then(|| file_path(v).unwrap_or(&item.summary).to_owned());
+            let status = if duck_verdict::is_dream(item) {
+                dream_delivery(v)
+            } else if needs_you(v) {
+                if for_person(v) {
+                    BridgeTurnStatus::NeedsYou
+                } else {
+                    BridgeTurnStatus::AgentTurn
+                }
+            } else if attention.earlier.contains(&item.id) {
+                BridgeTurnStatus::NotAnswered
+            } else if item.kind == ItemKind::Ask && item.origin.session == viewer {
+                if v.deliveries.iter().any(|d| {
+                    d.state == InboxState::Acked
+                        && item.to.as_deref().is_none_or(|to| d.recipient == to)
+                }) {
+                    BridgeTurnStatus::Read
+                } else {
+                    BridgeTurnStatus::NotReadYet
+                }
+            } else if turn.open {
+                BridgeTurnStatus::Working
+            } else {
+                BridgeTurnStatus::Done
+            };
+            Some(BridgeChatMessage {
+                id: item.id.clone(),
+                text: lead.clone().unwrap_or_else(|| {
+                    if duck_verdict::is_dream(item) {
+                        format_headline(v, peers)
+                    } else {
+                        item.summary.clone()
+                    }
+                }),
+                at: item.observed_at,
+                to: item.to.clone(),
+                recipient_label: item
+                    .to
+                    .as_deref()
+                    .map(|to| super::peer_label_for(to, peers)),
+                provider: item.origin.provider.as_str().to_owned(),
+                agent: agent["id"].as_str().map(str::to_owned),
+                agent_name: agent["desc"]
+                    .as_str()
+                    .or_else(|| agent["type"].as_str())
+                    .map(str::to_owned),
+                file,
+                event: lead.is_some(),
+                status,
+            })
+        })
+        .collect();
+    turn.chat.sort_by(|a, b| b.at.total_cmp(&a.at));
     let mut rows: Vec<_> = items.iter().collect();
     rows.sort_by_key(|v| {
         (
@@ -488,6 +604,66 @@ mod tests {
         assert!(!rows[0].open);
         assert!(rows[0].prompt.is_empty());
         assert_eq!(rows[0].steps, ["Codex decided: Use the verified result"]);
+    }
+
+    #[test]
+    fn a_dream_reads_as_sent_to_the_agent_and_can_not_be_marked_read_here() {
+        let words = "Not the person's words. Pull this item by its id and answer as it says";
+        let data = json!({"untrusted_dream": {"question": "What if the owner slept?"}});
+        let mut dream = item(1, ItemKind::Ask, words, data);
+        dream.item.origin.session = duck_verdict::SENDER.into();
+        dream.item.to = Some("you".into());
+        let question = {
+            let mut ask = item(2, ItemKind::Ask, "Keep it?", json!({}));
+            ask.item.to = Some("you".into());
+            ask
+        };
+        let attention = PaneAttention {
+            waiting: vec!["item-2".into()],
+            ..PaneAttention::default()
+        };
+        let items = [dream, question];
+        let rows = build(&[], &attention, &items, "you", &HashMap::new(), 0, 5.);
+        let [question, dream] = rows.as_slice() else {
+            panic!("{rows:?}")
+        };
+        assert_eq!(dream.status, BridgeTurnStatus::Sent);
+        assert!(!dream.status.waiting());
+        assert_eq!(dream.origin_label, "Duck");
+        assert_eq!(
+            dream.steps,
+            ["Duck sent you a dream: What if the owner slept?"]
+        );
+        assert!(!format!("{dream:?}").contains("person's words"));
+        assert_eq!(dream.prompt_item, None);
+        assert_eq!(question.status, BridgeTurnStatus::AgentTurn);
+        assert!(question.prompt_item.is_some());
+    }
+
+    #[test]
+    fn a_manual_dream_does_not_say_sent_before_its_receipt() {
+        let mut dream = item(
+            1,
+            ItemKind::Ask,
+            "dream",
+            json!({"manual_queue": true, "untrusted_dream": {"question":"Quiet?"}}),
+        );
+        dream.item.origin.session = duck_verdict::SENDER.into();
+        dream.item.to = Some("you".into());
+        dream.deliveries.push(crate::bridge::store::DeliveryStatus {
+            recipient: "you".into(),
+            recipient_provider: Some(Provider::Claude),
+            state: InboxState::Pending,
+            pushed_at: None,
+            acked_at: None,
+            recipient_muted: false,
+        });
+        assert_eq!(dream_delivery(&dream), BridgeTurnStatus::Queued);
+        assert!(format_headline(&dream, &HashMap::new()).contains("queued a dream"));
+        dream.deliveries[0].state = InboxState::Acked;
+        assert_eq!(dream_delivery(&dream), BridgeTurnStatus::NotConfirmed);
+        dream.deliveries[0].pushed_at = Some(2.);
+        assert_eq!(dream_delivery(&dream), BridgeTurnStatus::Sent);
     }
 
     #[test]

@@ -12,6 +12,11 @@ use std::{
     process::Command,
 };
 
+#[path = "ask.rs"]
+pub mod ask;
+#[path = "dream_ask.rs"]
+pub(super) mod dream_ask;
+
 pub fn straight(text: &str) -> String {
     one_line(&text.replace(['“', '”'], "\""), usize::MAX)
 }
@@ -19,6 +24,58 @@ pub fn closed_send(head: &str, body: &str, most: usize) -> String {
     let head = one_line(head, usize::MAX) + " ";
     let room = most.saturating_sub(head.chars().count() + 2).max(1);
     format!("{head}“{}”", fit(&straight(body), room))
+}
+pub(crate) fn dream_draft(d: &Value) -> String {
+    closed_send(
+        &format!(
+            "Self-Reflect's dreamer asked this while you worked, quoted: “{}” Its reasoning:",
+            straight(string(&d["line"]))
+        ),
+        &format!("{}. {}", string(&d["title"]), string(&d["text"])),
+        crate::companion::app::dreamer::text::SEND_PANE_QUOTED,
+    )
+}
+
+/// A press may fill only the verified, idle, empty prompt of its own session.
+pub(super) fn dream_prompt_ready(
+    paths: &Paths,
+    agent: &str,
+    sid: &str,
+) -> Result<(), &'static str> {
+    use crate::bridge::pane_seat::duck_ready::{prompt, Prompt};
+    if !DRAFT_TO.with(|to| to.borrow().as_deref() == Some(agent)) {
+        return Err("No agent window");
+    }
+    let provider = super::paths::vendor_session(sid)
+        .map_or(crate::bridge::item::Provider::Claude, |(provider, _)| {
+            provider
+        });
+    let info = process_info(agent).ok_or("No agent window")?;
+    if !foreground_matches(&info, |exe| {
+        crate::bridge::scope::provider_of_comm(exe) == Some(provider)
+    }) || session_state(paths, agent) != Session::Id(sid.to_owned())
+    {
+        return Err("Session changed");
+    }
+    let rec = pane_record(agent, &herdr);
+    let pane = &rec["result"]["pane"];
+    if pane["pane_id"] != agent || pane["launch_pending"] == true {
+        return Err("Session changed");
+    }
+    match pane["agent_status"].as_str() {
+        Some("idle" | "done") => {}
+        Some("blocked") => return Err("Agent needs an answer"),
+        _ => return Err("Agent is working"),
+    }
+    let screen = herdr(&[
+        "agent", "read", agent, "--source", "visible", "--lines", "24", "--ansi",
+    ])
+    .ok_or("Prompt cannot be read")?;
+    match prompt(&screen) {
+        Prompt::Empty => Ok(()),
+        Prompt::Draft => Err("You have text in the prompt"),
+        Prompt::Unknown => Err("Prompt cannot be read"),
+    }
 }
 pub fn strip_forwards(text: &str) -> String {
     let text = super::envelopes::strip(text);
@@ -108,7 +165,61 @@ pub fn typed_by_you(path: &Path, at: u64, quote: Option<&str>) -> bool {
                 )
         })
 }
+thread_local! {
+    /// The agent's pane that a press may draft into, while Rune's panel handles that press.
+    static DRAFT_TO: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static DRAFT_PRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Handle a person's key or click in Rune's panel. Only in here may Rune type, only an unsent
+/// draft, and only into `agent`, the pane this panel was opened beside. Rune's separate window
+/// never calls this, so it types nothing.
+pub fn with_drafts<T>(agent: Option<&str>, press: impl FnOnce() -> T) -> T {
+    struct Restore(Option<String>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DRAFT_TO.with(|to| *to.borrow_mut() = self.0.take());
+            DRAFT_PRESS.set(self.1);
+        }
+    }
+    let to = agent.filter(|a| !a.is_empty()).map(str::to_owned);
+    let _restore = Restore(DRAFT_TO.with(|d| d.replace(to)), DRAFT_PRESS.replace(true));
+    press()
+}
+
+pub(super) fn owns_dream_press(agent: Option<&str>) -> bool {
+    DRAFT_PRESS.get() && DRAFT_TO.with(|to| to.borrow().as_deref() == agent)
+}
+/// One line into the prompt of this panel's own Claude, unsent: "Ask the agent". False, and
+/// nothing typed, outside a press, for another pane, for text that is not one plain line, or
+/// when Claude is not in front there.
+pub fn draft_line(agent: Option<&str>, text: &str) -> bool {
+    DRAFT_TO.with(|to| to.borrow().is_some()) && send_single_line(agent, text)
+}
+/// What Rune may ask of herdr. Of all that reaches a terminal: the verified editor action, and
+/// inside a press a draft, one line of text at a time with `ctrl+j` between them, which is a new
+/// line in the prompt and does not submit. Never `run`, never a prompt, never another key.
+fn rune_may(args: &[&str]) -> bool {
+    let own = |agent: &str| DRAFT_TO.with(|to| to.borrow().as_deref() == Some(agent));
+    match args {
+        ["pane", "send-keys", _, "ctrl+g"] => true,
+        ["pane", "send-keys", agent, "ctrl+j"] => own(agent),
+        ["pane", "send-text", agent, text] | ["pane", "send-text", "--", agent, text] => {
+            own(agent) && !text.contains('\n') && valid_draft(text)
+        }
+        ["pane", "send-text" | "send-keys" | "run", ..] | ["agent", "prompt" | "send-keys", ..] => {
+            false
+        }
+        _ => true,
+    }
+}
+/// This process draws Rune, in its window or in the panel.
+fn rune() -> bool {
+    std::env::var("CSR_COMPANION_RENDERER").as_deref() == Ok("rune-v3-test")
+}
 pub fn herdr(args: &[&str]) -> Option<String> {
+    if rune() && !rune_may(args) {
+        return None;
+    }
     let binary = std::env::var_os("HERDR_BIN_PATH").unwrap_or_else(|| "herdr".into());
     let out = Command::new(binary)
         .args(args)
@@ -118,8 +229,43 @@ pub fn herdr(args: &[&str]) -> Option<String> {
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
+/// Validation is deliberately non-lossy. No clipping or normalization at the transport boundary.
+pub(super) fn valid_draft(text: &str) -> bool {
+    static UNSAFE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\p{Cf}\p{Zl}\p{Zp}]").expect("draft exclusions")
+    });
+    text.len() <= 16_000
+        && text.chars().count() <= 4_000
+        && !text.trim().is_empty()
+        && !text.chars().any(|c| c != '\n' && c.is_control())
+        && !UNSAFE.is_match(text)
+}
+
+/// Literal argv transport. A raw line feed can submit to a terminal. Interactive callers
+/// must use a receiver-specific draft protocol, or restrict this to a single line.
 pub fn send_text(agent: Option<&str>, text: &str) -> bool {
-    agent.is_some_and(|a| herdr(&["pane", "send-text", a, &one_line(text, 4000)]).is_some())
+    let Some(a) = agent.filter(|a| !a.is_empty() && !a.starts_with('-')) else {
+        return false;
+    };
+    if !valid_draft(text) {
+        return false;
+    }
+    if text.starts_with('-') {
+        herdr(&["pane", "send-text", "--", a, text]).is_some()
+    } else {
+        herdr(&["pane", "send-text", a, text]).is_some()
+    }
+}
+
+pub(super) fn send_single_line(agent: Option<&str>, text: &str) -> bool {
+    if ask::enabled() {
+        // Rune looks who is in front before any draft. The old panel's rule here is its own.
+        !text.contains('\n')
+            && (!rune() || agent.is_some_and(claude_in_front))
+            && send_text(agent, text)
+    } else {
+        agent.is_some_and(|a| herdr(&["pane", "send-text", a, &one_line(text, 4000)]).is_some())
+    }
 }
 pub fn claude_in_front(agent: &str) -> bool {
     process_info(agent).is_some_and(|info| {
@@ -161,6 +307,29 @@ pub(crate) fn send_draft_for(
     provider: crate::bridge::item::Provider,
     session: Option<(&Paths, &str)>,
 ) -> bool {
+    send_session_draft(agent, text, named, provider, session, false)
+}
+
+/// Use after an action has established a specific session. Its last check must
+/// still identify that session; a missing reading cannot authorize a new draft.
+pub(super) fn send_verified_draft_for(
+    agent: Option<&str>,
+    text: &str,
+    named: Option<&str>,
+    provider: crate::bridge::item::Provider,
+    session: (&Paths, &str),
+) -> bool {
+    send_session_draft(agent, text, named, provider, Some(session), true)
+}
+
+fn send_session_draft(
+    agent: Option<&str>,
+    text: &str,
+    named: Option<&str>,
+    provider: crate::bridge::item::Provider,
+    session: Option<(&Paths, &str)>,
+    verified: bool,
+) -> bool {
     send_draft_to(agent, text, named, |agent| {
         let Some(info) = process_info(agent) else {
             return false;
@@ -168,9 +337,8 @@ pub(crate) fn send_draft_for(
         foreground_matches(&info, |exe| {
             crate::bridge::scope::provider_of_comm(exe) == Some(provider)
         }) && session.is_none_or(|(paths, sid)| {
-            session_from_process(paths, &info, || pane_record(agent, &herdr))
-                .moved_from(sid)
-                .is_none()
+            let current = session_from_process(paths, &info, || pane_record(agent, &herdr));
+            (!verified || matches!(current, Session::Id(_))) && current.moved_from(sid).is_none()
         })
     })
 }
@@ -188,14 +356,19 @@ fn send_draft_to(
         .split('\n')
         .map(|s| s.chars().filter(|c| !control(*c)).collect())
         .collect();
-    if lines.iter().any(|s| s.chars().count() > 4000) || !in_front(agent) {
+    // Rune's guard checks each line again as it goes out: one it would refuse stops the draft
+    // here, before a part of it is typed.
+    let rune = rune();
+    let blank = |s: &str| s.is_empty() || rune && s.trim().is_empty();
+    let refused = |s: &String| rune && !blank(s) && !valid_draft(s);
+    if lines.iter().any(|s| s.chars().count() > 4000 || refused(s)) || !in_front(agent) {
         return false;
     }
     for (i, line) in lines.iter().enumerate() {
         if i > 0 && herdr(&["pane", "send-keys", agent, "ctrl+j"]).is_none() {
             return false;
         }
-        if !line.is_empty() && herdr(&["pane", "send-text", agent, line]).is_none() {
+        if !blank(line) && herdr(&["pane", "send-text", agent, line]).is_none() {
             return false;
         }
     }

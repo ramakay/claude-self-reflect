@@ -26,20 +26,20 @@ use anyhow::Result;
 
 use crate::companion::relay::emit::{self, VIEW_LINES};
 use crate::engine::Engine;
-use crate::hooks;
 use crate::import;
 
 #[path = "setup_busy.rs"]
 mod busy;
 #[path = "setup_codex.rs"]
 mod codex_import;
+#[path = "setup_hosts.rs"]
+mod hosts;
 #[path = "setup_install.rs"]
 pub(crate) mod install;
-
-/// One line in the setup output: what calls `claude -p`, under whose account,
-/// and the switch that stops it. The README and the docs-site installation page
-/// carry the full text; keep the three in step.
-const CLAUDE_P_NOTICE: &str = "  Note: session briefings, narratives, ratification and dreams run `claude -p` on your own Claude account (your plan's usage). CSR_NO_AI_NARRATIVES=1 turns them all off; CSR_NO_DREAMING=1 stops dreams only.";
+pub use hosts::{codex_only, SetupArgs};
+#[cfg(test)]
+use hosts::{hook_install_step, incomplete_error, incomplete_report};
+use hosts::{mcp_launch_args, ClaudeRegistration, CLAUDE_P_NOTICE};
 
 /// Run the full setup flow.
 pub async fn handle(
@@ -59,6 +59,7 @@ pub async fn handle(
     install::backup(&crate::companion::private::default_root())?;
     crate::private_files::create_data_dir(csr_dir)?;
     eprintln!("[1/8] Database directory ready: {}", csr_dir.display());
+    crate::parts::notice::say_download(csr_dir);
     // Before the engine writes its first index or model file, so the skip is already in place.
     eprint!("{}", time_machine_step(csr_dir));
     let eng = Engine::new(db_path, projects_dir)?;
@@ -67,22 +68,11 @@ pub async fn handle(
 
     // Step 2: Register as MCP server
     eprintln!("[2/8] Registering MCP server...");
-    // A registration failure must not cost the user hooks and import, but it
-    // must not be reported as success either: note it here, finish the rest,
-    // and print the details once at the end. The returned error is deliberately
-    // one line so the caller's own rendering does not repeat the remedy.
-    let mcp_error = register_mcp_server().err();
-    if mcp_error.is_some() {
-        eprintln!("  MCP registration failed; details at the end of setup.");
-    }
-    // The same server for Codex, when its CLI is installed. Never fails setup.
-    eprint!("{}", codex_step());
+    let mut hosts = hosts::SetupHosts::register();
 
     // Step 3: Install hooks
     eprintln!("[3/8] Installing hooks...");
-    // Like the MCP step: a failure does not cost the user the import, but it
-    // is carried to the summary instead of being dropped after this warning.
-    let hook_error = hook_install_step(|| hooks::install::handle(true));
+    hosts.install_hooks();
 
     // Step 4: Import conversations
     eprintln!("[4/8] Importing conversations...");
@@ -94,7 +84,9 @@ pub async fn handle(
     // The daemon starts in step 8, after the foreground imports finish.
     if crate::daemon::codex_import_disabled() {
         eprintln!("  Codex rollout import skipped (CSR_NO_CODEX_IMPORT is set)");
-    } else if let Some(codex_root) = dirs::home_dir().map(|home| home.join(".codex/sessions")) {
+    } else if let Some(codex_root) =
+        dirs::home_dir().map(|home| crate::hooks::install_codex::codex_home(&home).join("sessions"))
+    {
         codex_import::run(
             &eng,
             &codex_root,
@@ -134,7 +126,7 @@ pub async fn handle(
     // gated on the same hook check as the daemon: step 3 just installed the
     // hooks, but if that failed the replay waits rather than mark itself done
     // while the live hook still skips Bash.
-    {
+    if hosts.has_claude() {
         use crate::import::coedit_backfill::BashReplay;
         let storage = eng.storage().clone();
         let projects_root = projects_dir.to_path_buf();
@@ -185,7 +177,9 @@ pub async fn handle(
     } else {
         crate::companion::api_setup::no_key_note();
     }
-    eprintln!("{CLAUDE_P_NOTICE}");
+    if hosts.has_claude() {
+        eprintln!("{CLAUDE_P_NOTICE}");
+    }
 
     // Step 7: Dreaming consent (Journal v4 P5, locked decision 15). Presented
     // ON by default, with a per-night token estimate computed from the corpus
@@ -209,59 +203,31 @@ pub async fn handle(
     let reflections = eng.storage().count_reflection_embeddings().unwrap_or(0);
     let projects = eng.storage().count_projects().unwrap_or(0);
 
-    if mcp_error.is_some() || hook_error.is_some() {
+    if let Err(error) = hosts.complete() {
         eprintln!("\n=== Setup Incomplete ===\n");
         eprintln!("  Conversations: {}", conversations);
         eprintln!("  Reflections:   {}", reflections);
         eprintln!("  Projects:      {}", projects);
+        eprintln!("  MCP hosts confirmed: {}", hosts.verified_count());
         eprintln!();
-        eprint!(
-            "{}",
-            incomplete_report(mcp_error.as_ref(), hook_error.as_deref())
-        );
+        eprint!("{}", hosts.incomplete_details());
         eprintln!();
         // Short on purpose: the detail above is the only copy the user reads.
-        return Err(anyhow::anyhow!(incomplete_error(
-            mcp_error.is_some(),
-            hook_error.is_some()
-        )));
+        return Err(error);
     }
 
     // The engine steps all succeeded: now the companion. Not part of the numbered
     // steps above because it is the one that can fail without failing setup.
-    let report = tokio::task::spawn_blocking(move || {
-        let home = dirs::home_dir().unwrap_or_default();
-        let engine = std::env::current_exe().unwrap_or_default();
-        companion_step(
-            companion,
-            Path::new("claude"),
-            &home,
-            &engine,
-            COMPANION_TIMEOUT,
-        )
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Some(RelayReport {
-            outcome: CompanionOutcome::Failed {
-                reason: format!("the install task did not finish: {e}"),
-            },
-            changed: false,
-            steps: Vec::new(),
-        })
-    });
+    let report = hosts.install_companion(companion).await;
 
-    let done = if daemon_failed {
-        "Setup Complete, except the daemon (see step 8)"
-    } else {
-        "Setup Complete"
-    };
+    let done = hosts.completion_headline(daemon_failed);
     eprintln!("\n=== {done} ===\n");
     eprintln!("  Conversations: {}", conversations);
     eprintln!("  Reflections:   {}", reflections);
     eprintln!("  Projects:      {}", projects);
+    eprintln!("  MCP hosts confirmed: {}", hosts.verified_count());
     eprint!("\n{}", crate::stale_report::section().trim_start());
-    eprint!("{}", next_steps(report.as_ref()));
+    hosts.print_next_steps(report.as_ref());
     // The installers print "Done" on exit 0; a daemon that is not running is not done.
     anyhow::ensure!(
         !daemon_failed,
@@ -415,52 +381,6 @@ fn time_machine_step(csr_dir: &Path) -> String {
         tm_exclude_opted_out(),
         &mut real_tmutil,
     )
-}
-
-/// Run the hook install and keep its failure for the summary. The error is
-/// flattened to one line; the remedy is printed once, by `incomplete_report`.
-fn hook_install_step(install: impl FnOnce() -> Result<()>) -> Option<String> {
-    match install() {
-        Ok(()) => None,
-        Err(e) => {
-            eprintln!("  Warning: hook installation failed: {e}");
-            Some(e.to_string())
-        }
-    }
-}
-
-/// The body of the "Setup Incomplete" summary: what failed, what still works,
-/// and the commands that fix it. At least one of the two must have failed.
-fn incomplete_report(mcp: Option<&McpFailure>, hook_error: Option<&str>) -> String {
-    let mut out = String::new();
-    if let Some(error) = hook_error {
-        out.push_str(&format!(
-            "  Hook install failed: {error}\n  Hooks from an earlier install, if any, are unchanged. Run: csr-engine hook install --apply\n"
-        ));
-    }
-    if let Some(failure) = mcp {
-        let done = if hook_error.is_some() {
-            "The import is done."
-        } else {
-            "Hooks and import are done."
-        };
-        out.push_str(&format!(
-            "  {done} {}\n  {}\n",
-            failure.summary, failure.detail
-        ));
-    } else {
-        out.push_str("  The import and the MCP registration are done.\n");
-    }
-    out
-}
-
-/// The short error `handle` returns for an incomplete setup (non-zero exit).
-fn incomplete_error(mcp_failed: bool, hooks_failed: bool) -> &'static str {
-    match (mcp_failed, hooks_failed) {
-        (true, true) => "MCP server not registered and hook install failed",
-        (true, false) => "MCP server not registered",
-        _ => "hook install failed",
-    }
 }
 
 /// Hard stop for each `claude plugin` call. Only that child is killed.
@@ -1297,7 +1217,7 @@ fn mcp_registration_error(binary_str: &str, stderr: &str, prior: &PriorEntry) ->
     McpFailure { summary, detail }
 }
 
-/// The whole `mcpServers["claude-self-reflect"]` object from `~/.claude.json`.
+/// The whole `mcpServers["claude-self-reflect"]` object from Claude's user config.
 ///
 /// Read directly rather than through `claude mcp get` so a broken CLI cannot
 /// hide it, and kept whole so a restore can replay `args` and `env` rather than
@@ -1311,7 +1231,11 @@ fn current_mcp_entry() -> Option<serde_json::Value> {
 
     const MAX_CONFIG_BYTES: u64 = 32 * 1024 * 1024;
 
-    let path = dirs::home_dir()?.join(".claude.json");
+    let path = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::home_dir)?
+        .join(".claude.json");
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -1341,6 +1265,50 @@ fn entry_command(entry: &serde_json::Value) -> Option<String> {
     entry.get("command")?.as_str().map(|s| s.to_string())
 }
 
+fn is_engine_command(command: &str) -> bool {
+    Path::new(command)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| matches!(name, "csr-engine" | "csr-engine.exe"))
+}
+
+fn claude_entry_points_at(entry: &serde_json::Value, binary: &str) -> bool {
+    entry.get("type").is_none_or(|kind| kind == "stdio")
+        && entry["command"] == binary
+        && entry.get("enabled").is_none_or(|enabled| enabled == true)
+        && mcp_launch_args(&entry["args"])
+}
+
+fn confirm_claude_registration(binary: &str) -> Result<ClaudeRegistration, McpFailure> {
+    if current_mcp_entry().is_some_and(|entry| claude_entry_points_at(&entry, binary)) {
+        eprintln!("  Claude Code: registered via `claude mcp add` and confirmed");
+        Ok(ClaudeRegistration::Verified)
+    } else {
+        Err(McpFailure {
+            summary: "Claude Code MCP registration could not be confirmed.".to_string(),
+            detail: format!("Check the user entry with `claude mcp get {MCP_SERVER_NAME}`."),
+        })
+    }
+}
+
+fn claude_entry_can_repoint(entry: &serde_json::Value, command: Option<&str>) -> bool {
+    command.is_some_and(|command| {
+        is_engine_command(command)
+            && claude_entry_points_at(entry, command)
+            && entry.as_object().is_some_and(|fields| {
+                fields.iter().all(|(key, value)| match key.as_str() {
+                    "type" | "command" => true,
+                    "enabled" => value == true,
+                    "args" => value.is_null() || value.as_array().is_some_and(Vec::is_empty),
+                    "env" => {
+                        value.is_null() || value.as_object().is_some_and(serde_json::Map::is_empty)
+                    }
+                    _ => false,
+                })
+            })
+    })
+}
+
 /// Register csr-engine as an MCP server with Claude Code.
 ///
 /// An upgrade installs a new binary at a new absolute path while the user-scope
@@ -1349,7 +1317,7 @@ fn entry_command(entry: &serde_json::Value) -> Option<String> {
 /// Complete" while Claude Code kept launching the binary that was just
 /// replaced. So: snapshot the old entry, remove, add once, and put the snapshot
 /// back if that fails. Without a snapshot we do not remove at all.
-fn register_mcp_server() -> Result<(), McpFailure> {
+fn register_mcp_server() -> Result<ClaudeRegistration, McpFailure> {
     let binary_path = std::env::current_exe().map_err(|e| {
         mcp_registration_error(
             "csr-engine",
@@ -1375,8 +1343,7 @@ fn register_mcp_server() -> Result<(), McpFailure> {
     };
 
     if output.status.success() {
-        eprintln!("  Registered via `claude mcp add`");
-        return Ok(());
+        return confirm_claude_registration(&binary_str);
     }
 
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -1394,11 +1361,28 @@ fn register_mcp_server() -> Result<(), McpFailure> {
     let Some(previous) = current_mcp_entry() else {
         return Err(mcp_registration_error(
             &binary_str,
-            "a registration already exists but ~/.claude.json could not be read, so it was left alone rather than removed",
+            "a registration already exists but the Claude Code user config could not be read, so it was left alone rather than removed",
             &PriorEntry::Intact(None),
         ));
     };
     let previous_command = entry_command(&previous);
+    if previous.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) {
+        eprintln!("  Claude Code: MCP server disabled in Claude Code config, skipped");
+        return Ok(ClaudeRegistration::Disabled);
+    }
+    if claude_entry_points_at(&previous, &binary_str) {
+        eprintln!("  Claude Code: existing user registration confirmed");
+        return Ok(ClaudeRegistration::Verified);
+    }
+    if !claude_entry_can_repoint(&previous, previous_command.as_deref()) {
+        return Err(McpFailure {
+            summary: "Claude Code MCP registration is held by a foreign or customized entry."
+                .to_string(),
+            detail: format!(
+                "Review the existing user entry with `claude mcp get {MCP_SERVER_NAME}`."
+            ),
+        });
+    }
     eprintln!("  Existing registration found — repointing it at {binary_str}");
 
     match mcp_remove() {
@@ -1425,10 +1409,7 @@ fn register_mcp_server() -> Result<(), McpFailure> {
 
     // Exactly one retry: a second failure is a real problem, not a race.
     let retry_stderr = match mcp_add(&binary_str) {
-        Ok(retry) if retry.status.success() => {
-            eprintln!("  Registered via `claude mcp add`");
-            return Ok(());
-        }
+        Ok(retry) if retry.status.success() => return confirm_claude_registration(&binary_str),
         Ok(retry) => String::from_utf8_lossy(&retry.stderr).into_owned(),
         Err(e) => format!("could not run `claude mcp add`: {e}"),
     };
@@ -1657,24 +1638,6 @@ impl DaemonAgentSpec {
 
     fn data_dir(&self) -> std::path::PathBuf {
         self.home.join(".claude-self-reflect")
-    }
-
-    /// PATH for the daemon: where `claude` is, where this binary is, then the
-    /// usual places. Setup owns PATH; every other key comes from `env`.
-    fn path_env(&self) -> String {
-        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-        dirs.extend(self.claude_dir.clone());
-        dirs.extend(self.engine.parent().map(Path::to_path_buf));
-        dirs.push(self.home.join(".local/bin"));
-        for fixed in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
-            dirs.push(fixed.into());
-        }
-        let mut seen = std::collections::HashSet::new();
-        dirs.retain(|d| seen.insert(d.clone()));
-        dirs.iter()
-            .map(|d| d.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(":")
     }
 }
 
@@ -2052,15 +2015,29 @@ pub(crate) fn daemon_lock_holder(home: &Path) -> Option<u32> {
 /// own configuration and must never be written back into a plist.
 const LAUNCHD_INJECTED_ENV: [&str; 2] = ["XPC_SERVICE_NAME", "OSLogRateLimit"];
 
-/// The `CSR_*` choices of the setup process that the daemon should keep.
+/// The setup process choices that the daemon should keep.
 fn carried_process_env(
     vars: impl IntoIterator<Item = (String, String)>,
 ) -> std::collections::BTreeMap<String, String> {
     vars.into_iter()
-        .filter(|(key, _)| {
-            key.starts_with("CSR_")
-                && !consent::SETUP_ONLY_ENV.contains(&key.as_str())
-                && !key.starts_with("CSR_BUILD_")
+        .filter(|(key, value)| {
+            if key == "CODEX_HOME" {
+                !value.is_empty()
+            } else {
+                key.starts_with("CSR_")
+                    && !consent::SETUP_ONLY_ENV.contains(&key.as_str())
+                    && !key.starts_with("CSR_BUILD_")
+            }
+        })
+        .map(|(key, value)| {
+            if key == "CODEX_HOME" {
+                (
+                    key,
+                    absolute(Path::new(&value)).to_string_lossy().into_owned(),
+                )
+            } else {
+                (key, value)
+            }
         })
         .collect()
 }
@@ -2656,7 +2633,7 @@ use daemon_start::{
 /// Hard stop for each `codex mcp` call. Only that child is killed.
 const CODEX_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What the Codex step did. None of these fails setup.
+/// The result of native Codex registration and read-back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CodexMcpOutcome {
     /// Added, or repointed from an older binary path. `backup` is the copy of the config
@@ -2667,6 +2644,8 @@ pub(crate) enum CodexMcpOutcome {
     },
     /// Already points at this binary; nothing was written.
     AlreadyCurrent,
+    /// The server is explicitly disabled in Codex.
+    Disabled,
     /// An entry exists that setup must not rewrite. `command` is the manual fix.
     LeftAlone { reason: String, command: String },
     /// The add ran but the read-back did not confirm it. The config may already be
@@ -2695,11 +2674,11 @@ fn codex_add_command(binary: &str) -> String {
 
 /// The stdio command of a `codex mcp get --json` entry.
 fn codex_entry_command(entry: &serde_json::Value) -> Option<String> {
-    entry
-        .get("transport")?
-        .get("command")?
-        .as_str()
-        .map(str::to_string)
+    let transport = entry.get("transport")?;
+    if transport["type"] != "stdio" {
+        return None;
+    }
+    transport.get("command")?.as_str().map(str::to_string)
 }
 
 /// First non-empty line of a `codex` call's output, for an error message.
@@ -2722,7 +2701,7 @@ fn codex_detail(run: &ClaudeRun) -> String {
 fn codex_config_path() -> Option<std::path::PathBuf> {
     match std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
         Some(home) => Some(std::path::PathBuf::from(home).join("config.toml")),
-        None => dirs::home_dir().map(|h| h.join(".codex/config.toml")),
+        None => dirs::home_dir().map(|home| home.join(".codex/config.toml")),
     }
 }
 
@@ -2749,18 +2728,24 @@ pub(crate) fn register_codex_mcp(
         Err(reason) => return failed(reason),
     };
     let (entry, repointed_from) = if get.success {
-        let Some(entry) = first_json(&get.stdout, |v| v.is_object()) else {
-            return failed("`codex mcp get` returned no JSON entry".to_string());
+        let Some(entry) = first_json(&get.stdout, |v| v["name"] == MCP_SERVER_NAME) else {
+            return failed("`codex mcp get` returned no matching JSON entry".to_string());
         };
         let current = codex_entry_command(&entry);
-        if entry.get("enabled").and_then(|e| e.as_bool()) == Some(false) {
-            return CodexMcpOutcome::LeftAlone {
-                reason: "it is disabled in Codex's config".to_string(),
-                command,
-            };
+        match entry["enabled"].as_bool() {
+            Some(false) => return CodexMcpOutcome::Disabled,
+            Some(true) => {}
+            None => return failed("`codex mcp get` returned no enabled state".to_string()),
         }
         if current.as_deref() == Some(binary) {
-            return CodexMcpOutcome::AlreadyCurrent;
+            return if mcp_launch_args(&entry["transport"]["args"]) {
+                CodexMcpOutcome::AlreadyCurrent
+            } else {
+                CodexMcpOutcome::LeftAlone {
+                    reason: "the configured arguments do not start the MCP server".to_string(),
+                    command,
+                }
+            };
         }
         (Some(entry), current)
     } else {
@@ -2788,6 +2773,16 @@ pub(crate) fn register_codex_mcp(
             .unwrap_or_default();
         return CodexMcpOutcome::LeftAlone {
             reason: format!("it{at} has settings that `codex mcp add` would drop"),
+            command,
+        };
+    }
+    if entry.is_some()
+        && repointed_from
+            .as_deref()
+            .is_none_or(|path| !is_engine_command(path))
+    {
+        return CodexMcpOutcome::LeftAlone {
+            reason: "the name is held by a different MCP server".to_string(),
             command,
         };
     }
@@ -2823,13 +2818,17 @@ pub(crate) fn register_codex_mcp(
         }
         Err(reason) => return unverified(reason),
     };
-    let kept =
-        first_json(&check.stdout, |v| v.is_object()).and_then(|entry| codex_entry_command(&entry));
-    if kept.as_deref() != Some(binary) {
-        return unverified(format!(
-            "Codex's config names {} after the add, not this binary",
-            kept.unwrap_or_else(|| "no command".to_string())
-        ));
+    let confirmed =
+        first_json(&check.stdout, |v| v["name"] == MCP_SERVER_NAME).is_some_and(|entry| {
+            entry["enabled"] == true
+                && codex_entry_command(&entry).as_deref() == Some(binary)
+                && mcp_launch_args(&entry["transport"]["args"])
+        });
+    if !confirmed {
+        return unverified(
+            "Codex did not report an enabled stdio invocation for this binary after the add"
+                .to_string(),
+        );
     }
     CodexMcpOutcome::Registered {
         repointed_from,
@@ -2855,6 +2854,9 @@ fn codex_step_text(outcome: &CodexMcpOutcome) -> String {
             format!("  Codex: registered via `codex mcp add`{was}{kept}\n")
         }
         CodexMcpOutcome::AlreadyCurrent => "  Codex: already registered\n".to_string(),
+        CodexMcpOutcome::Disabled => {
+            "  Codex: MCP server disabled in Codex config, skipped\n".to_string()
+        }
         CodexMcpOutcome::LeftAlone { reason, command } => {
             format!("  Codex: existing entry left alone; {reason}. To repoint it:\n    {command}\n")
         }
@@ -2875,67 +2877,6 @@ fn codex_step_text(outcome: &CodexMcpOutcome) -> String {
             format!("  Codex: not registered ({reason}). Run it yourself:\n    {command}\n")
         }
     }
-}
-
-/// `csr-engine setup --codex-only`: the Codex step alone, for an install that is already set up.
-/// Exits non-zero only when Codex is installed and the entry does not name this binary.
-pub fn codex_only() -> Result<()> {
-    install::backup(&crate::companion::private::default_root())?;
-    let (text, ok) = codex_step_checked();
-    eprint!("{text}");
-    if ok {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("Codex MCP server not registered"))
-    }
-}
-
-/// Setup's Codex step text. Never fails setup.
-fn codex_step() -> String {
-    codex_step_checked().0
-}
-
-/// The Codex step: its text, and false when Codex is installed but not pointed at this
-/// binary. Switched off or no Codex on `PATH` count as fine.
-fn codex_step_checked() -> (String, bool) {
-    if codex_mcp_disabled() {
-        return (
-            "  Codex: skipped (CSR_NO_CODEX_MCP is set)\n".to_string(),
-            true,
-        );
-    }
-    let Some(codex) = find_on_path("codex") else {
-        return ("  Codex: not installed, skipped\n".to_string(), true);
-    };
-    // The stable name (a symlink an upgrade repoints), as the daemon step stores it.
-    let binary = match std::env::current_exe() {
-        Ok(exe) => stable_engine_path(
-            std::env::args_os().next().as_deref(),
-            &std::env::current_dir().unwrap_or_default(),
-            std::env::var_os("PATH").as_deref(),
-            &exe,
-        )
-        .to_string_lossy()
-        .into_owned(),
-        Err(e) => {
-            return (
-                format!("  Codex: not registered (cannot determine our own path: {e})\n"),
-                false,
-            )
-        }
-    };
-    let outcome = setup_codex_approvals::register_for_setup(
-        &codex,
-        codex_config_path().as_deref(),
-        &binary,
-        CODEX_TIMEOUT,
-        &crate::companion::private::default_root(),
-    );
-    let ok = matches!(
-        outcome,
-        CodexMcpOutcome::Registered { .. } | CodexMcpOutcome::AlreadyCurrent
-    );
-    (codex_step_text(&outcome), ok)
 }
 
 #[cfg(test)]
@@ -3103,6 +3044,22 @@ esac
     }
 
     #[test]
+    fn codex_same_binary_with_non_server_arguments_is_not_confirmed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let codex = fake_codex(tmp.path());
+        let entry = codex_entry(NEW_BIN, "").replace(r#""args":[]"#, r#""args":["--version"]"#);
+        let config = tmp.path().join("entry.json");
+        std::fs::write(&config, &entry).unwrap();
+        let outcome = register_codex_mcp(&codex, None, NEW_BIN, Duration::from_secs(10));
+        assert!(
+            matches!(outcome, CodexMcpOutcome::LeftAlone { ref reason, .. } if reason.contains("arguments")),
+            "{outcome:?}"
+        );
+        assert_eq!(adds(tmp.path()), 0);
+        assert_eq!(std::fs::read_to_string(config).unwrap(), entry);
+    }
+
+    #[test]
     fn codex_bare_entry_at_old_path_is_repointed() {
         let tmp = tempfile::tempdir().unwrap();
         let codex = fake_codex(tmp.path());
@@ -3120,6 +3077,21 @@ esac
             }
         );
         assert!(codex_step_text(&outcome).contains("(was /old/csr-engine)"));
+    }
+
+    #[test]
+    fn codex_foreign_entry_with_csr_name_is_preserved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let codex = fake_codex(tmp.path());
+        let entry = codex_entry("/bin/echo", "");
+        std::fs::write(tmp.path().join("entry.json"), &entry).unwrap();
+        let outcome = register_codex_mcp(&codex, None, NEW_BIN, Duration::from_secs(10));
+        assert!(matches!(outcome, CodexMcpOutcome::LeftAlone { .. }));
+        assert_eq!(adds(tmp.path()), 0);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("entry.json")).unwrap(),
+            entry
+        );
     }
 
     #[test]
@@ -3153,10 +3125,7 @@ esac
             codex_entry("/old/csr-engine", "").replace(r#""enabled":true"#, r#""enabled":false"#);
         std::fs::write(tmp.path().join("entry.json"), disabled).unwrap();
         let outcome = register_codex_mcp(&codex, None, NEW_BIN, Duration::from_secs(10));
-        assert!(
-            matches!(&outcome, CodexMcpOutcome::LeftAlone { reason, .. } if reason.contains("disabled")),
-            "{outcome:?}"
-        );
+        assert_eq!(outcome, CodexMcpOutcome::Disabled);
         assert_eq!(adds(tmp.path()), 0);
     }
 
@@ -5045,6 +5014,7 @@ esac
         );
         let manual = daemon_report(&run_of(DaemonOutcome::Manual), Path::new("/x/csr-engine"));
         assert!(manual.contains("/x/csr-engine daemon"), "{manual}");
+        assert!(manual.contains("no nightly backups"), "{manual}");
     }
 
     #[test]
@@ -5156,6 +5126,7 @@ esac
                 ("CSR_NO_AI_NARRATIVES", "1"),
                 ("CSR_NARRATIVE_MODEL", "haiku"),
                 ("CSR_DREAM_INTERVAL_SECS", "7200"),
+                ("CODEX_HOME", "/tmp/codex home"),
             ]
             .map(|(k, v)| (k.to_owned(), v.to_owned())),
         );
@@ -5167,6 +5138,7 @@ esac
         assert_eq!(facts.env["CSR_NO_AI_NARRATIVES"], "1");
         assert_eq!(facts.env["CSR_NARRATIVE_MODEL"], "haiku");
         assert_eq!(facts.env["CSR_DREAM_INTERVAL_SECS"], "7200");
+        assert_eq!(facts.env["CODEX_HOME"], "/tmp/codex home");
         let said = run.notes.join("\n");
         assert!(said.contains("CSR_NO_DREAMING=1 (from this run)"), "{said}");
         // an accepted consent does not outrank a kill switch, and the user is told

@@ -123,3 +123,43 @@ fn reworded_observation_keeps_the_open_draft() {
         "copy keeps the original draft"
     );
 }
+
+#[test]
+fn team_sheet_drops_pinned_invitation_when_live_item_disappears() {
+    let (_home, mut pane) = tests::quiet_pane();
+    let mut c = card();
+    c.bridge_items = vec![json!({
+        "id":bridge_view::TEAM_ID, "kind":"team", "team":[],
+        "copy":"old room invitation",
+        "invitation":{"room":"old","folder":"/fixture","name":"old","contact":"sess-x"}
+    })];
+    pane.popup_frame(&c);
+    assert!(pane.open_observation(ObsCard::Bridge, 0));
+    pane.popup_frame(&c);
+    assert!(pane.popup_copy.is_some());
+    c.bridge_items.clear();
+    assert!(pane.popup_frame(&c).1.is_none());
+    assert!(pane.popup.is_none());
+    assert!(pane.popup_copy.is_none());
+    assert!(pane.pinned_items.is_empty());
+}
+
+#[test]
+fn team_copy_rechecks_live_invitation_before_next_frame() {
+    let (_home, mut pane) = tests::quiet_pane();
+    let mut c = card();
+    c.bridge_items = vec![json!({
+        "id":bridge_view::TEAM_ID, "kind":"team", "team":[],
+        "copy":"old room invitation",
+        "invitation":{"room":"old","folder":"/fixture","name":"old","contact":"sess-x"}
+    })];
+    pane.popup_frame(&c);
+    assert!(pane.open_observation(ObsCard::Bridge, 0));
+    pane.popup_frame(&c);
+    assert!(pane.popup_copy.is_some());
+    // The actual bridge is disabled in this isolated pane; the previous frame
+    // alone is insufficient authority to copy the invitation.
+    assert!(pane.popup_key("c"));
+    assert!(pane.take_copy().is_none());
+    assert!(pane.popup.is_none());
+}

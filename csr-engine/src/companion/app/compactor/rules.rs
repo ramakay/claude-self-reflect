@@ -569,6 +569,31 @@ pub fn force_at(native_window: Option<f64>) -> f64 {
         .max(BAND_LOW)
 }
 
+/// Where the rules act, in tokens of context. Claude Code's are one person's habit; a Codex
+/// thread has its own window, so its lines are worked out from that (`codex_compact::plan`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Edges {
+    /// Under this nothing is planned.
+    pub low: f64,
+    /// At a turn end at or past this, act with or without a seam.
+    pub force: f64,
+    /// At or past this, act at once.
+    pub ceiling: f64,
+    /// After a cancel: this much more context.
+    pub rearm: f64,
+}
+
+impl Edges {
+    pub fn claude(native_window: Option<f64>) -> Self {
+        Self {
+            low: BAND_LOW,
+            force: force_at(native_window),
+            ceiling: CEILING,
+            rearm: REARM_TOKENS,
+        }
+    }
+}
+
 /// The payback in turns; unmeasured, each request taken as a turn (the cautious reading).
 pub fn payback_turns(payback: &Payback) -> f64 {
     match payback.per_turn {
@@ -590,12 +615,17 @@ pub fn payback_turns(payback: &Payback) -> f64 {
 ///  - after a cancel: the next seam and 20k more context.
 ///  - act: suggest offers a press; attended counts down 20 s with a cancel; unattended now.
 pub fn decide(ask: &Ask) -> Verdict {
-    let forced = ask.ctx >= force_at(ask.native_window);
+    decide_at(ask, &Edges::claude(ask.native_window))
+}
+
+/// [`decide`] with the lines given: the same rules for another agent's window.
+pub fn decide_at(ask: &Ask, edges: &Edges) -> Verdict {
+    let forced = ask.ctx >= edges.force;
     let said = |act, wait: Option<String>, forced| Verdict { act, wait, forced };
-    if ask.setting == Setting::Off || ask.ctx < BAND_LOW {
+    if ask.setting == Setting::Off || ask.ctx < edges.low {
         return said(Act::None, None, false);
     }
-    if ask.ctx >= CEILING {
+    if ask.ctx >= edges.ceiling {
         let act = if ask.setting == Setting::Suggest {
             Act::Offer
         } else {
@@ -615,8 +645,8 @@ pub fn decide(ask: &Ask) -> Verdict {
         return said(Act::Plan, ask.seam.wait.clone(), forced);
     }
     if let Some(cancelled) = ask.cancelled_at {
-        if ask.ctx < cancelled + REARM_TOKENS {
-            let wait = format!("cancelled · waits for {}", k(cancelled + REARM_TOKENS));
+        if ask.ctx < cancelled + edges.rearm {
+            let wait = format!("cancelled · waits for {}", k(cancelled + edges.rearm));
             return said(Act::Plan, Some(wait), forced);
         }
     }

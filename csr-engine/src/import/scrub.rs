@@ -8,6 +8,8 @@
 //! [`SCRUB_REFUSAL`]. The agent-transcript purge is a deletion too, and refuses
 //! the same way.
 
+pub mod skill_rows;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};

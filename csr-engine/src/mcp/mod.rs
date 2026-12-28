@@ -1,10 +1,16 @@
+#[cfg(test)]
+mod answer_window;
 pub mod bridge;
 pub mod completions;
 pub mod elicitation;
+pub mod late;
+mod multiquery;
 pub mod opener_guard;
 mod query_validation;
 #[cfg(test)]
 mod recall_bench;
+#[cfg(test)]
+mod redaction_tests;
 pub mod resources;
 pub mod session_learnings;
 pub mod stage_probe;
@@ -35,17 +41,9 @@ use crate::storage::Storage;
 
 // ─── Parameter structs ───
 
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct ReflectOnPastParams {
-    /// The search query to find semantically similar conversations
-    pub query: String,
-    /// Maximum number of results to return (default: 5)
-    pub limit: Option<usize>,
-    /// Minimum similarity score 0-1 (default: 0.3)
-    pub min_score: Option<f32>,
-    /// Search specific project only, or 'all' for cross-project
-    pub project: Option<String>,
-}
+pub use multiquery::{QuickCheckParams, ReflectOnPastParams};
+
+const CHUNK_RECALL_DEFAULT_LIMIT: usize = 5;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct StoreReflectionParams {
@@ -66,16 +64,6 @@ pub struct HookPromptParams {
     pub prompt_id: Option<String>,
     /// Absolute working directory of the session
     pub cwd: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct QuickCheckParams {
-    /// The search query to find semantically similar conversations
-    pub query: String,
-    /// Minimum similarity score 0-1 (default: 0.3)
-    pub min_score: Option<f32>,
-    /// Search specific project only, or 'all' for cross-project
-    pub project: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -154,7 +142,7 @@ pub struct SearchByConceptParams {
 pub struct GetMoreResultsParams {
     /// The original search query
     pub query: String,
-    /// Number of results to skip for pagination (default: 3)
+    /// Number of results to skip (default: what a first page of the default size showed, up to 8 for message parts or the configured page size; 5 for the earlier search). Set explicitly after a custom limit.
     pub offset: Option<usize>,
     /// Number of additional results to return (default: 3)
     pub limit: Option<usize>,
@@ -420,7 +408,7 @@ impl CsrServer {
 
     #[tool(
         name = "csr_reflect_on_past",
-        description = "Search past Claude conversations semantically to find relevant context. Use this tool when you need to recall previous discussions, find solutions to problems encountered before, or understand project history.",
+        description = "Search past Claude conversations for prior discussions, solutions, and project history. Copy the user's original words into query verbatim. Put rephrasings or keywords only in alternates (up to 3). Add exact strings you remember (up to 5) and an approximate when if known. To browse ranked passages skipped during conversation grouping, supply passage_offset=0 with the same query and hints (requires usable alternates or exact) and same limit, then increment passage_offset by limit for each additional page. Set include_evidence=true to request bounded secondary historical excerpts alongside the unchanged primary search page (requires usable alternates or exact, mutually exclusive with passage_offset).",
         annotations(
             title = "Reflect on Past",
             read_only_hint = true,
@@ -435,15 +423,18 @@ impl CsrServer {
         let started = std::time::Instant::now();
         let p = params.0;
         query_validation::validate(&p.query, "query")?;
-        let limit = p.limit.unwrap_or(5);
-        tools::validate_page(0, limit)
-            .map_err(|e| rmcp::ErrorData::invalid_params(e.to_string(), None))?;
+        let limit = p.limit.unwrap_or(CHUNK_RECALL_DEFAULT_LIMIT);
         let min_score = p.min_score.unwrap_or(0.3);
 
         // The header's PERFORMANCE is the whole call, from entry to the built page.
-        let run = tools::stamp_whole_call(
-            started,
-            tools::reflect_on_past(
+        let hints = multiquery::Hints::new(&p.query, p.alternates, p.exact, p.when.as_deref())
+            .with_caller_limit(p.limit)
+            .with_daemon(self.proxy.is_some())
+            .with_passage_offset(p.passage_offset, limit)
+            .and_then(|hints| hints.with_inline_evidence(p.include_evidence.unwrap_or(false)))
+            .map_err(|e| rmcp::ErrorData::invalid_params(e.to_string(), None))?;
+        let run = tools::stamp_whole_call(started, async {
+            tools::reflect_with_hints(
                 &self.storage,
                 &self.embeddings,
                 &self.search,
@@ -451,19 +442,23 @@ impl CsrServer {
                 limit,
                 min_score,
                 p.project.as_deref(),
-            ),
-        );
-        self.vector_backed(
-            run,
-            tools::keyword_fallback(
+                &hints,
+            )
+            .await
+            .map(|answer| hints.advise(answer))
+        });
+        self.vector_backed(run, async {
+            tools::keyword_recall(
                 &self.storage,
                 &self.search,
                 &p.query,
                 limit,
                 p.project.as_deref(),
-                tools::KeywordTool::Recall,
-            ),
-        )
+                &hints,
+            )
+            .await
+            .map(|answer| hints.advise(answer))
+        })
         .await
     }
 
@@ -535,7 +530,7 @@ impl CsrServer {
 
     #[tool(
         name = "csr_quick_check",
-        description = "Quick check if a topic was discussed before. Returns count and top match only. Much faster than full search - use for existence checks. Answers negatively: when nothing scores above the relevance floor it returns <found>false</found> with no preview. A positive answer carries conversation_id and chunk_id. When the query holds an exact identifier (a long number or an id such as ABC-12345), found=true means the identifier is in the returned text; otherwise found=false with exact=false. Matches in the weak band carry a margin-aware calibration caveat: absolute cosine is weakly calibrated in that band, but a result that clearly beats the field is not called spurious just for landing there.",
+        description = "Quick check if a topic was discussed before. Returns count and top match only. Copy the user's original words into query verbatim. Put rephrasings or keywords only in alternates (up to 3). Add exact strings you remember (up to 5) and an approximate when if known. A positive exact match carries the literal evidence and its conversation_id and chunk_id.",
         annotations(
             title = "Quick Check",
             read_only_hint = true,
@@ -551,25 +546,31 @@ impl CsrServer {
         query_validation::validate(&p.query, "query")?;
         let min_score = p.min_score.unwrap_or(0.3);
 
-        let run = tools::quick_check(
-            &self.storage,
-            &self.embeddings,
-            &self.search,
-            &p.query,
-            min_score,
-            p.project.as_deref(),
-        );
-        self.vector_backed(
-            run,
-            tools::keyword_fallback(
+        let hints = multiquery::Hints::new(&p.query, p.alternates, p.exact, p.when.as_deref());
+        let run = async {
+            tools::quick_check_with_hints(
+                &self.storage,
+                &self.embeddings,
+                &self.search,
+                &p.query,
+                min_score,
+                p.project.as_deref(),
+                &hints,
+            )
+            .await
+            .map(|answer| hints.advise(answer))
+        };
+        self.vector_backed(run, async {
+            tools::quick_keyword(
                 &self.storage,
                 &self.search,
                 &p.query,
-                2,
                 p.project.as_deref(),
-                tools::KeywordTool::Quick,
-            ),
-        )
+                &hints,
+            )
+            .await
+            .map(|answer| hints.advise(answer))
+        })
         .await
     }
 
@@ -789,7 +790,7 @@ impl CsrServer {
 
     #[tool(
         name = "csr_get_more",
-        description = "Get additional search results for paginated exploration. Use after initial search when more context is needed.",
+        description = "Get additional search results for paginated exploration. Use after initial search when more context is needed. Repeat the same query and project, and set offset to the number of results you already have.",
         annotations(
             title = "Get More Results",
             read_only_hint = true,
@@ -803,7 +804,7 @@ impl CsrServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let p = params.0;
         query_validation::validate(&p.query, "query")?;
-        let offset = p.offset.unwrap_or(3);
+        let offset = p.offset.unwrap_or(CHUNK_RECALL_DEFAULT_LIMIT);
         tools::validate_page(offset, p.limit.unwrap_or(3))
             .map_err(|e| rmcp::ErrorData::invalid_params(e.to_string(), None))?;
         let limit = p.limit.unwrap_or(3);
@@ -811,16 +812,27 @@ impl CsrServer {
             .map_err(|e| rmcp::ErrorData::invalid_params(e.to_string(), None))?;
         let min_score = p.min_score.unwrap_or(0.3);
 
-        let run = tools::get_more_results(
-            &self.storage,
-            &self.embeddings,
-            &self.search,
-            &p.query,
-            offset,
-            limit,
-            min_score,
-            p.project.as_deref(),
-        );
+        // The page continues the search that gave the first one.
+        let run = async {
+            let (storage, project) = (&self.storage, p.project.as_deref());
+            let behind = self.proxy.is_some();
+            let page =
+                tools::more_from_parts(storage, &p.query, p.offset, limit, project, behind).await;
+            if let Some(page) = page {
+                return Ok(page);
+            }
+            tools::get_more_results(
+                storage,
+                &self.embeddings,
+                &self.search,
+                &p.query,
+                offset,
+                limit,
+                min_score,
+                project,
+            )
+            .await
+        };
         self.vector_backed(
             run,
             tools::keyword_fallback(
@@ -1206,8 +1218,15 @@ impl CsrServer {
 
     /// [`Self::router_with`] for the current environment.
     fn active_tool_router(&self) -> rmcp::handler::server::router::tool::ToolRouter<Self> {
+        Self::router_for(&self.bridge_keep_dir())
+    }
+
+    /// The same, before there is a server: only the folder of the bridge decides.
+    fn router_for(
+        bridge: &std::path::Path,
+    ) -> rmcp::handler::server::router::tool::ToolRouter<Self> {
         let mut router = Self::router_with(hook_tool_enabled());
-        if crate::bridge::scope::is_enabled(&self.bridge_keep_dir()) {
+        if crate::bridge::scope::is_enabled(bridge) {
             router += Self::bridge_tool_router();
         }
         router
@@ -1227,15 +1246,28 @@ impl CsrServer {
         R: tokio::io::AsyncRead + Send + Unpin + 'static,
         W: tokio::io::AsyncWrite + Send + Unpin + 'static,
     {
-        use rmcp::ServiceExt;
-
-        let supported = ServerHandler::supported_protocol_versions(&self);
-        let transport = opener_guard::LegacyOpenerGuard::new(
-            rmcp::transport::async_rw::AsyncRwTransport::new_server(read, write),
-            supported,
-        );
-        Ok(self.serve(transport).await?)
+        late::serve_io(self, read, write).await
     }
+}
+
+fn server_resources() -> ListResourcesResult {
+    let health = Resource::new("status://system-health", "System Health")
+        .with_description("Current system health: index stats, cache status, version")
+        .with_mime_type("application/json");
+    ListResourcesResult::with_all_items(vec![health])
+}
+
+fn server_info() -> ServerInfo {
+    ServerInfo::new(
+        ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .enable_completions()
+            .enable_tasks()
+            .build(),
+    )
+    .with_instructions(SERVER_INSTRUCTIONS)
+    .with_server_info(Implementation::new("csr-engine", env!("CARGO_PKG_VERSION")))
 }
 
 /// Protocol revisions this server may agree to during `initialize`.
@@ -1275,16 +1307,7 @@ impl ServerHandler for CsrServer {
     }
 
     fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_resources()
-                .enable_completions()
-                .enable_tasks()
-                .build(),
-        )
-        .with_instructions(SERVER_INSTRUCTIONS)
-        .with_server_info(Implementation::new("csr-engine", env!("CARGO_PKG_VERSION")))
+        server_info()
     }
 
     async fn complete(
@@ -1399,11 +1422,7 @@ impl ServerHandler for CsrServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, rmcp::ErrorData> {
-        let health = Resource::new("status://system-health", "System Health")
-            .with_description("Current system health: index stats, cache status, version")
-            .with_mime_type("application/json");
-
-        Ok(ListResourcesResult::with_all_items(vec![health]))
+        Ok(server_resources())
     }
 
     async fn read_resource(
@@ -1449,7 +1468,7 @@ mod tool_boundary_tests;
 mod tests {
 
     #[cfg(unix)]
-    fn text(result: Result<CallToolResult, rmcp::ErrorData>) -> String {
+    pub(super) fn text(result: Result<CallToolResult, rmcp::ErrorData>) -> String {
         result
             .unwrap()
             .content
@@ -1492,6 +1511,7 @@ mod tests {
             limit: Some(5),
             min_score: Some(0.0),
             project: Some("all".into()),
+            ..Default::default()
         };
 
         // Daemon down: keyword (FTS) results under the note.
@@ -1508,6 +1528,7 @@ mod tests {
                     query: "socket handshake".into(),
                     min_score: None,
                     project: Some("all".into()),
+                    ..Default::default()
                 }))
                 .await,
         );
@@ -1785,6 +1806,15 @@ mod tests {
         assert!(CsrServer::find_tool("csr_transcript").is_some());
         assert!(CsrServer::find_tool("not_a_real_tool").is_none());
     }
+    #[test]
+    fn more_offset_help_describes_the_two_first_pages() {
+        let schema = schemars::schema_for!(GetMoreResultsParams);
+        let text = serde_json::to_string(&schema).unwrap();
+        assert!(
+            text.contains("up to 8 for message parts") && text.contains("5 for the earlier search"),
+            "{text}"
+        );
+    }
     #[tokio::test]
     async fn r3_tool_boundaries_reject_unbounded_pages_with_and_without_a_proxy() {
         for proxied in [false, true] {
@@ -1830,6 +1860,7 @@ mod tests {
                     limit: Some(usize::MAX),
                     min_score: None,
                     project: Some("all".into()),
+                    ..Default::default()
                 }))
                 .await;
             assert!(reply.is_err());
@@ -1878,6 +1909,7 @@ mod tests {
                     query: "needle".into(),
                     min_score: None,
                     project: Some("all".into()),
+                    ..Default::default()
                 }))
                 .await,
         );
@@ -1906,91 +1938,5 @@ mod tests {
             assert!(reply.starts_with(KEYWORD_ONLY_NOTE), "{reply}");
             assert!(reply.contains(marker), "{reply}");
         }
-    }
-    /// A chunk stored before the redactor knew a key shape (inserted raw,
-    /// bypassing import) still comes out of every tool result redacted.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn f1b_secret_mcp_output_redacts_stored_chunk() {
-        use crate::search::vector_ipc::{ProxyTimings, VectorClient, VectorProxy};
-        let key = format!("phx_{}", "D".repeat(43));
-        let dir = tempfile::tempdir().unwrap();
-        let storage = Arc::new(Storage::open_memory().unwrap());
-        storage
-            .insert_chunk(
-                &crate::import::ConversationChunk {
-                    id: "chunk-raw".into(),
-                    conversation_id: "conv-raw".into(),
-                    project_name: "alpha".into(),
-                    timestamp: "2026-10-14T10:00:00Z".into(),
-                    content: format!("the needle dashboard uses the key {key} for reel events"),
-                    message_count: 2,
-                    summary: None,
-                    author: crate::provenance::Speaker::User,
-                    seq: 0,
-                    is_sidechain: false,
-                },
-                &[0.0; 384],
-            )
-            .unwrap();
-        let proxy = Arc::new(VectorProxy::new(
-            VectorClient::for_database(&dir.path().join("csr-engine.db")).unwrap(),
-            storage.clone(),
-        ));
-        proxy.set_timings(ProxyTimings {
-            backoff_first: std::time::Duration::from_millis(1),
-            backoff_total: std::time::Duration::from_millis(2),
-            down_window: std::time::Duration::from_secs(30),
-        });
-        let server = CsrServer::new(
-            storage,
-            Arc::new(EmbeddingEngine::disabled()),
-            Arc::new(RwLock::new(SearchEngine::proxied(proxy))),
-            dir.path().to_path_buf(),
-            dir.path().join("index-v3"),
-            None,
-            None,
-        );
-        let reflect = text(
-            server
-                .reflect_on_past(Parameters(ReflectOnPastParams {
-                    query: "needle dashboard".into(),
-                    limit: Some(5),
-                    min_score: Some(0.0),
-                    project: Some("all".into()),
-                }))
-                .await,
-        );
-        assert!(
-            reflect.contains("needle"),
-            "the chunk must be found: {reflect}"
-        );
-        assert!(!reflect.contains(&key), "a key reached the MCP result");
-        assert!(
-            reflect.contains("[secret redacted: posthog_key]"),
-            "{reflect}"
-        );
-        let quick = text(
-            server
-                .quick_check(Parameters(QuickCheckParams {
-                    query: "needle dashboard".into(),
-                    min_score: None,
-                    project: Some("all".into()),
-                }))
-                .await,
-        );
-        assert!(
-            !quick.contains(&key),
-            "a key reached the quick_check result"
-        );
-    }
-
-    #[test]
-    fn f1b_secret_redact_out_is_idempotent_and_leaves_clean_text() {
-        let key = format!("phx_{}", "E".repeat(43));
-        let once = redact_out(format!("a {key} b"));
-        assert_eq!(once, "a [secret redacted: posthog_key] b");
-        assert_eq!(redact_out(once.clone()), once);
-        assert_eq!(redact_out("plain text".to_string()), "plain text");
     }
 }

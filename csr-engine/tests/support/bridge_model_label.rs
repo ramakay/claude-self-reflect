@@ -109,7 +109,7 @@ fn model_words_and_the_neon_reader_are_drawn_on_home_and_bridge_pages() {
     let labels: Vec<_> = bridge.card.nodes.iter().map(words).collect();
     assert_eq!(bridge.card.agent_count, 6, "{labels:?}");
     assert!(
-        labels.iter().any(|l| l == "AGY (Neon) · dreamer"),
+        labels.iter().any(|l| l == "agy (Neon) · dreamer"),
         "{labels:?}"
     );
     for want in ["Claude Code (Fable)", "Claude Code (Opus)", "Claude Code"] {

@@ -16,7 +16,7 @@
 //! into a scroll.
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
-use std::sync::Mutex;
+use std::{collections::VecDeque, io, sync::Mutex};
 
 /// Where the resting pane puts the bytes for the exec back.
 pub const VARIABLE: &str = "CSR_PANE_WAKE_INPUT";
@@ -252,6 +252,38 @@ pub fn scroll_step(kind: MouseEventKind) -> isize {
     }
 }
 
+/// Hand `scroll` the wheel report `first` and then, in their order, each one that already waits
+/// behind it: in `replay`, then in the terminal (`waiting`, which never blocks). One page then
+/// shows them all. A page for each was drawn for as long as the queue lasted, so the panel went on
+/// scrolling after the wheel had stopped. A move of the pointer among them does not end the run:
+/// the cell of the last one is returned. Any other event ends it and stays next in `replay`.
+pub(super) fn wheel_run(
+    first: MouseEvent,
+    replay: &mut VecDeque<Event>,
+    mut waiting: impl FnMut() -> io::Result<Option<Event>>,
+    mut scroll: impl FnMut(MouseEvent),
+) -> io::Result<Option<(u16, u16)>> {
+    let mut pointer = None;
+    scroll(first);
+    loop {
+        let next = match replay.pop_front() {
+            Some(event) => Some(event),
+            None => waiting()?,
+        };
+        match next {
+            Some(Event::Mouse(m)) if scroll_step(m.kind) != 0 => scroll(m),
+            Some(Event::Mouse(m)) if m.kind == MouseEventKind::Moved => {
+                pointer = Some((m.column, m.row));
+            }
+            Some(other) => {
+                replay.push_front(other);
+                return Ok(pointer);
+            }
+            None => return Ok(pointer),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,6 +391,39 @@ mod tests {
         }
         // A string that never ends takes what follows it, and replays none of it.
         assert!(parse(b"\x1b_abc\x1b[<65;1;1M").is_empty());
+    }
+
+    #[test]
+    fn a_run_of_wheel_reports_ends_at_the_first_key_or_press_and_keeps_the_order() {
+        let mouse = |bytes: &[u8]| match parse(bytes).remove(0) {
+            Event::Mouse(m) => m,
+            other => panic!("{other:?}"),
+        };
+        let (down, up) = (mouse(b"\x1b[<65;3;4M"), mouse(b"\x1b[<64;3;4M"));
+        let moved = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 7,
+            ..down
+        };
+        let key = key(KeyCode::Char('j'), KeyModifiers::NONE);
+        // Two wait already, the rest is still in the terminal.
+        let mut replay = VecDeque::from([Event::Mouse(down), Event::Mouse(moved)]);
+        let mut terminal =
+            VecDeque::from([Event::Mouse(up), key.clone(), Event::Mouse(down)].map(Some));
+        let mut took = vec![];
+        let pointer = wheel_run(
+            down,
+            &mut replay,
+            || Ok(terminal.pop_front().flatten()),
+            |m| took.push(m.kind),
+        )
+        .unwrap();
+        use MouseEventKind::{ScrollDown, ScrollUp};
+        assert_eq!(took, [ScrollDown, ScrollDown, ScrollUp]);
+        assert_eq!(pointer, Some((7, 3)));
+        // The key is next, and the report behind it is not read past it.
+        assert_eq!(replay, [key]);
+        assert_eq!(terminal, [Some(Event::Mouse(down))]);
     }
 
     #[test]

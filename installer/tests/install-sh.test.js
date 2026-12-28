@@ -94,7 +94,7 @@ function buildRelease({ setupWrites, setupRecordsEnv, handoffState, bridgePrompt
     '  [ ! -f "$HOME/preflight-fails" ] || exit 1\n  echo fixture.plist\n  exit 0\nfi\n' +
     'case "$1" in\n  --version) echo "csr-engine 10.1.0" ;;\n';
   if (handoffState || setupRecordsEnv) {
-    if (handoffState) assert.match(handoffState, /^(off|on)$/);
+    if (handoffState) assert.match(handoffState, /^(off|on|error)$/);
     const prompt = bridgePrompt ??
       'initial|claude\n  Live bridge: on by default. Your Claude Code, Codex and agy sessions in one repo share notes: summaries, diffs, file contents, transcript excerpts and tool output, secrets scrubbed first.\n  It writes CSR hooks and a marked csr:bridge block into: /home/x/.codex/hooks.json, /home/x/.claude/CLAUDE.md.\n  Turn it off with `csr-engine companion bridge off` (or CSR_NO_BRIDGE=1).';
     assert.doesNotMatch(prompt, /'/);
@@ -105,7 +105,9 @@ function buildRelease({ setupWrites, setupRecordsEnv, handoffState, bridgePrompt
       '      setup-consent-prompt)\n' +
       (bridgePrompt ? '' : '        test ! -e "$HOME/.claude-self-reflect/csr-companion/bridge.json" || exit 0\n') +
       `        printf '%s\\n' '${prompt}' ;;\n` +
-      `      setup-handoff-state) printf '%s\\n' '${handoffState ?? ''}' ;;\n` +
+      (handoffState === 'error'
+        ? '      setup-handoff-state) exit 2 ;;\n'
+        : `      setup-handoff-state) printf '%s\\n' '${handoffState ?? ''}' ;;\n`) +
       '      *) exit 2 ;;\n' +
       '    esac ;;\n';
   }
@@ -1119,18 +1121,22 @@ describe('install.sh: consent pass-through to setup', { skip: !HAVE_SH && 'no /b
     });
   }
 
-  for (const [answer, want] of [['y', 'yes'], ['n', 'no']]) {
-    test(`live bridge setup forwards auto hand-off ${want}`, () => {
-      const { dirs } = buildRelease({ setupRecordsEnv: true, handoffState: 'off' });
-      const tty = answerFile(DARWIN ? `y\nn\ny\n${answer}\n` : `y\ny\n${answer}\n`);
+  for (const [state, defaultAnswer, choices] of [['on', 'yes', 'Y/n'], ['off', 'no', 'y/N']]) {
+    for (const [answer, want] of [['y', 'yes'], ['n', 'no'], ['', defaultAnswer], ['invalid', defaultAnswer]]) {
+      test(`live bridge setup forwards auto hand-off ${want} with current ${state} and answer "${answer}"`, () => {
+        const { dirs } = buildRelease({ setupRecordsEnv: true, handoffState: state });
+        const tty = answerFile(DARWIN ? `y\nn\ny\n${answer}\n` : `y\ny\n${answer}\n`);
 
-      const result = runInstall({ dirs, extraEnv: { CSR_TTY: tty } });
+        const result = runInstall({ dirs, extraEnv: { CSR_TTY: tty } });
 
-      assert.equal(result.status, 0, result.stderr + result.stdout);
-      assert.match(readFileSync(tty, 'utf8'), /Move the lead to another agent when the lead's weekly allowance runs low\? \(off by default\)/);
-      assert.equal(bridgeConsent(dirs), 'bridge=yes');
-      assert.equal(readFileSync(join(dirs.home, 'setup-handoff.txt'), 'utf8').trim(), `handoff=${want}`);
-    });
+        assert.equal(result.status, 0, result.stderr + result.stdout);
+        const prompt = readFileSync(tty, 'utf8');
+        assert.match(prompt, /Move the lead to another agent automatically, for example when weekly allowance runs low or the lead is unavailable\? \(on by default\)/);
+        assert.ok(prompt.includes(`Current setting: ${state}. [${choices}]`), prompt);
+        assert.equal(bridgeConsent(dirs), 'bridge=yes');
+        assert.equal(readFileSync(join(dirs.home, 'setup-handoff.txt'), 'utf8').trim(), `handoff=${want}`);
+      });
+    }
   }
 
   test('live bridge setup shows the current hand-off choice and keeps on by default', () => {
@@ -1147,5 +1153,17 @@ describe('install.sh: consent pass-through to setup', { skip: !HAVE_SH && 'no /b
     assert.doesNotMatch(prompt, /Keep the live bridge on/);
     assert.match(prompt, /Current setting: on/);
     assert.equal(readFileSync(join(dirs.home, 'setup-handoff.txt'), 'utf8').trim(), 'handoff=yes');
+  });
+
+  test('an unreadable hand-off setting does not produce a setup answer', () => {
+    const { dirs } = buildRelease({ setupRecordsEnv: true, handoffState: 'error' });
+    const tty = answerFile(DARWIN ? 'y\nn\ny\n' : 'y\ny\n');
+
+    const result = runInstall({ dirs, extraEnv: { CSR_TTY: tty } });
+
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.doesNotMatch(readFileSync(tty, 'utf8'), /Move the lead to another agent/);
+    assert.equal(bridgeConsent(dirs), 'bridge=yes');
+    assert.equal(readFileSync(join(dirs.home, 'setup-handoff.txt'), 'utf8').trim(), 'handoff=<unset>');
   });
 });

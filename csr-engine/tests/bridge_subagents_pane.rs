@@ -376,6 +376,8 @@ fn t8_children_never_change_the_drawn_nodes() {
             })
             // The masthead's worker counts (row 2) count the subagents on purpose.
             .filter(|s| !(s.starts_with("Claude ") && s.contains(" · Codex ")))
+            // The helper tally counts observed subagents independently of node placement.
+            .filter(|s| !s.starts_with("Today: "))
             .collect()
     };
     let before = nodes(fx.now);
@@ -395,6 +397,25 @@ fn t8_children_never_change_the_drawn_nodes() {
     // Row 2 counts this session's subagents that have not ended: 3 of the 4 (one is Done).
     assert!(home4.iter().any(|s| s.starts_with("Claude 3 · Codex 0")));
     assert!(home0.iter().any(|s| s.starts_with("Claude 0 · Codex 0")));
+    assert!(bridge0
+        .iter()
+        .any(|s| s == "Today: no recorded helper starts"));
+    // Just after midnight some of the four started yesterday, and "Today" must not count them.
+    let day = |at: f64| {
+        chrono::DateTime::from_timestamp(at as i64, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .date_naive()
+    };
+    let started = [WORKING, WORKING, QUIET, DONE]
+        .iter()
+        .filter(|age| day(fx.now - age.0) == day(fx.now))
+        .count();
+    let tally = match started {
+        0 => "Today: no recorded helper starts".to_owned(),
+        n => format!("Today: {n} helpers, {n} Opus."),
+    };
+    assert!(bridge4.contains(&tally), "{tally}: {bridge4:?}");
     assert!(
         bridge4.iter().any(|s| s.ends_with("lead · 4 sub")),
         "the Bridge map's lead line carries the count: {bridge4:?}"
@@ -857,15 +878,10 @@ fn milestone_t1_3_nodes_group_under_their_open_task_and_its_lead() {
 fn milestone_t1_4_load_balancer_in_words_on_the_bridge_page() {
     let fx = Fx::new(&[("peer-codex", Provider::Codex)]);
     codex_lead(&fx, false);
-    // Setup's auto hand-off on: the words `bridge status` prints.
+    // Auto hand-off on by default: the words `bridge status` prints.
     let config = fx.keep().join("bridge.toml");
     let text = fs::read_to_string(&config).unwrap();
-    assert!(text.contains("auto_handoff = false"), "{text}");
-    fs::write(
-        &config,
-        text.replace("auto_handoff = false", "auto_handoff = true"),
-    )
-    .unwrap();
+    assert!(text.contains("auto_handoff = true"), "{text}");
     for theme in [Theme::Dark, Theme::Light] {
         let (_, bridge) = pages(&fx, theme, "balancer");
         for want in [
@@ -877,7 +893,11 @@ fn milestone_t1_4_load_balancer_in_words_on_the_bridge_page() {
         }
     }
     // Off says how to turn it on.
-    fs::write(&config, text).unwrap();
+    fs::write(
+        &config,
+        text.replace("auto_handoff = true", "auto_handoff = false"),
+    )
+    .unwrap();
     let (_, bridge) = pages(&fx, Theme::Dark, "balancer-off");
     assert!(
         bridge
@@ -1731,7 +1751,7 @@ fn s4_four_peer_branch_fits_long_custom_model_cjk_and_zwj_within_column() {
                 .expect("claude-e06a peer caption");
             let col_w = map
                 .iter()
-                .filter(|r| r.4 == "Codex" || r.4 == "AGY")
+                .filter(|r| r.4 == "Codex" || r.4 == "agy")
                 .map(|r| ((r.0 + r.2) * 0.5 - peer_x).abs())
                 .reduce(f32::min)
                 .expect("adjacent peer center");

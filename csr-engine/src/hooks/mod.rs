@@ -10,6 +10,8 @@ pub mod bash_writes;
 pub mod deadline;
 pub mod dream_match;
 pub mod exposure;
+pub(crate) mod host_memory_settings;
+mod host_scope;
 pub mod install;
 pub mod install_codex;
 pub mod intent;
@@ -41,6 +43,7 @@ pub mod statusline_retire;
 pub mod stop;
 pub mod stop_dream_verdict;
 pub mod stop_work;
+pub mod store_open;
 pub mod turn_marks;
 
 use std::io::Read;
@@ -52,9 +55,17 @@ use serde::Deserialize;
 use crate::engine::Engine;
 use crate::search::cross_project::resolve_project_from_cwd;
 
+pub(crate) fn host_memory_disabled() -> bool {
+    std::env::var("CSR_NO_HOST_MEMORY")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
 /// Input received from Claude Code via stdin JSON.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, Default)]
 pub struct HookInput {
+    /// Automatic memory on another host is restricted to the hook's project.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_memory: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(alias = "sessionId")]
@@ -505,7 +516,13 @@ pub async fn import_current_transcript(input: &HookInput, engine: &Engine, cwd: 
     let Some(canonical) = validated_transcript_path(input) else {
         return;
     };
-    let project = hook_project_name(cwd);
+    // The watcher names a session by its folder. Take the same name here: with
+    // the repository's, the two would rename every row back and forth.
+    let folder = crate::import::derive_conversation_attribution(engine.projects_dir(), &canonical);
+    let project = match folder.project_name.as_str() {
+        "unknown" => hook_project_name(cwd), // a transcript kept somewhere else
+        _ => folder.project_name,
+    };
 
     match engine.import_file(&canonical, &project).await {
         Ok(0) => {} // no new content, silent

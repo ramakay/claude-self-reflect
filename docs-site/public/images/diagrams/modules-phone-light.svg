@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 1458" width="360" height="1458" role="img" aria-labelledby="t d">
+<title id="t">Source folders by job</title>
+<desc id="d">The 29 source folders of csr-engine, grouped by the job they do.</desc>
+<defs><filter id="raise" filterUnits="userSpaceOnUse" x="0" y="0" width="360" height="1458" color-interpolation-filters="sRGB"><feDropShadow in="SourceGraphic" dx="4" dy="4" stdDeviation="5" flood-color="#A29D94" flood-opacity="0.42" result="a"/><feDropShadow in="SourceGraphic" dx="-4" dy="-4" stdDeviation="4" flood-color="#FFFFFF" flood-opacity="0.9" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="a"/><feMergeNode in="SourceGraphic"/></feMerge></filter><filter id="sink" filterUnits="userSpaceOnUse" x="0" y="0" width="360" height="1458" color-interpolation-filters="sRGB"><feFlood flood-color="#A29D94" flood-opacity="0.52"/><feComposite in2="SourceAlpha" operator="out"/><feOffset dx="4" dy="4"/><feGaussianBlur stdDeviation="4"/><feComposite in2="SourceAlpha" operator="in" result="a"/><feFlood flood-color="#FFFFFF" flood-opacity="0.9"/><feComposite in2="SourceAlpha" operator="out"/><feOffset dx="-4" dy="-4"/><feGaussianBlur stdDeviation="4"/><feComposite in2="SourceAlpha" operator="in" result="b"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="a"/><feMergeNode in="b"/></feMerge></filter><linearGradient id="lit" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FF9060"/><stop offset="1" stop-color="#FE6E3E"/></linearGradient></defs>
+<rect x="40" y="18" width="280" height="72" rx="20" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="16" y="116" width="328" height="158" rx="20" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="32" y="188" width="78.4" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="119.4" y="188" width="118.7" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="32" y="228" width="98.5" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="16" y="288" width="328" height="158" rx="20" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="32" y="360" width="68.3" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="109.3" y="360" width="78.4" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="196.7" y="360" width="118.7" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="32" y="400" width="108.6" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="149.6" y="400" width="98.5" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="16" y="460" width="328" height="158" rx="20" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="32" y="532" width="88.5" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="129.5" y="532" width="78.4" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="32" y="572" width="118.7" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="16" y="632" width="328" height="118" rx="20" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="32" y="704" width="68.3" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="109.3" y="704" width="88.5" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="16" y="764" width="328" height="158" rx="20" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="32" y="836" width="48.2" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="89.2" y="836" width="68.3" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="166.5" y="836" width="108.6" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="32" y="876" width="98.5" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="139.5" y="876" width="78.4" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="16" y="936" width="328" height="158" rx="20" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="32" y="1008" width="108.6" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="149.6" y="1008" width="88.5" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="32" y="1048" width="108.6" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="16" y="1108" width="328" height="118" rx="20" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="32" y="1180" width="78.4" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="16" y="1240" width="328" height="198" rx="20" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="32" y="1312" width="78.4" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="119.4" y="1312" width="78.4" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="206.8" y="1312" width="78.4" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="32" y="1352" width="108.6" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="149.6" y="1352" width="158.9" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="32" y="1392" width="58.3" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="99.3" y="1392" width="48.2" height="34" rx="18" fill="#E1DFDA" filter="url(#sink)"/>
+<text x="180" y="48.6" font-family='ui-monospace, Menlo, monospace' font-size="17" font-weight="640" fill="#1B231F" text-anchor="middle">csr-engine/src</text>
+<text x="180" y="70" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="middle">29 folders, one binary</text>
+<text x="32" y="146.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="640" fill="#1B231F" text-anchor="start">Take in</text>
+<text x="32" y="172" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">reads transcripts and plans</text>
+<text x="71.2" y="208" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">import</text>
+<text x="178.7" y="208" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">extraction</text>
+<text x="81.3" y="248" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">episodes</text>
+<text x="32" y="318.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="640" fill="#1B231F" text-anchor="start">Find</text>
+<text x="32" y="344" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">both search indexes and ranking</text>
+<text x="66.2" y="380" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">parts</text>
+<text x="148.5" y="380" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">search</text>
+<text x="256" y="380" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">embeddings</text>
+<text x="86.3" y="420" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">index_gen</text>
+<text x="198.8" y="420" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">temporal</text>
+<text x="32" y="490.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="640" fill="#1B231F" text-anchor="start">Keep</text>
+<text x="32" y="516" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">local store and transcript reading</text>
+<text x="76.2" y="552" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">storage</text>
+<text x="168.6" y="552" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">ledger</text>
+<text x="91.3" y="592" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">transcript</text>
+<text x="32" y="662.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="640" fill="#1B231F" text-anchor="start">Check</text>
+<text x="32" y="688" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">compares memory with your code</text>
+<text x="66.2" y="724" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">dream</text>
+<text x="153.6" y="724" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">codemap</text>
+<text x="32" y="794.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="640" fill="#1B231F" text-anchor="start">Answer</text>
+<text x="32" y="820" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">tools and hooks for agents</text>
+<text x="56.1" y="856" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">mcp</text>
+<text x="123.4" y="856" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">hooks</text>
+<text x="220.8" y="856" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">injection</text>
+<text x="81.3" y="896" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">governor</text>
+<text x="178.7" y="896" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">format</text>
+<text x="32" y="966.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="640" fill="#1B231F" text-anchor="start">Show</text>
+<text x="32" y="992" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">side panel and journal</text>
+<text x="86.3" y="1028" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">companion</text>
+<text x="193.8" y="1028" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">journal</text>
+<text x="86.3" y="1068" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">story_map</text>
+<text x="32" y="1138.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="640" fill="#1B231F" text-anchor="start">Team</text>
+<text x="32" y="1164" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">notes and lead between agents</text>
+<text x="71.2" y="1200" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">bridge</text>
+<text x="32" y="1270.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="640" fill="#1B231F" text-anchor="start">Run</text>
+<text x="32" y="1296" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="15" font-weight="400" fill="#4C4F4A" text-anchor="start">background work, health, batch calls</text>
+<text x="71.2" y="1332" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">daemon</text>
+<text x="158.6" y="1332" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">status</text>
+<text x="246" y="1332" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">health</text>
+<text x="86.3" y="1372" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">telemetry</text>
+<text x="229" y="1372" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">nightly_backup</text>
+<text x="61.1" y="1412" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">eval</text>
+<text x="123.4" y="1412" font-family='ui-monospace, Menlo, monospace' font-size="15" font-weight="400" fill="#1B231F" text-anchor="middle">api</text>
+</svg>

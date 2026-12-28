@@ -1,0 +1,44 @@
+/* tokens: the same block stands in docs-site/src/tokens.css; check-docs.mjs compares them */
+:root {
+  color-scheme: light;
+  --ground: #f0efeb;
+  --well: #e1dfda;
+  --halo: #ffffff;
+  --shade: #a29d94;
+  --ink: #1b231f;
+  --muted: #4c4f4a;
+  --accent: #fe6e3e;
+  --accent-lit: #ff9060;
+  --accent-text: #9a3a12;
+  --on-accent: #1b231f;
+  --peg: #e9e7e2;
+  --mark: rgb(254 110 62 / .24);
+
+  --raise: -9px -9px 20px rgb(255 255 255 / .9), 10px 14px 30px rgb(162 157 148 / .38);
+  --raise-sm: -4px -4px 9px rgb(255 255 255 / .9), 4px 6px 13px rgb(162 157 148 / .4);
+  --press: inset 4px 5px 10px rgb(162 157 148 / .42), inset -4px -4px 9px rgb(255 255 255 / .75);
+  --press-sm: inset 2px 3px 6px rgb(162 157 148 / .45), inset -2px -2px 5px rgb(255 255 255 / .75);
+
+  --display: Georgia, "Times New Roman", serif;
+  --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ground: #262421;
+  --well: #1b1a18;
+  --halo: #4a4640;
+  --shade: #0d0c0b;
+  --ink: #f0efeb;
+  --muted: #c3bfb7;
+  --accent-text: #ff9060;
+  --peg: #35322e;
+  --mark: rgb(254 110 62 / .36);
+
+  --raise: -8px -8px 19px rgb(92 87 80 / .3), 10px 14px 30px rgb(8 7 6 / .68);
+  --raise-sm: -3px -3px 8px rgb(92 87 80 / .42), 4px 6px 13px rgb(8 7 6 / .68);
+  --press: inset 4px 5px 11px rgb(8 7 6 / .62), inset -3px -3px 8px rgb(92 87 80 / .32);
+  --press-sm: inset 2px 3px 6px rgb(8 7 6 / .62), inset -2px -2px 5px rgb(92 87 80 / .34);
+}
+/* /tokens */

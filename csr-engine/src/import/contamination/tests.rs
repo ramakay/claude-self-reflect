@@ -620,6 +620,19 @@ fn memory_feedback_labels_a_component_only_from_its_first_bytes() {
 }
 
 #[test]
+fn the_manifest_is_found_with_either_first_line() {
+    use crate::hooks::session_start::{HOST_MANIFEST_LINE, MEMORY_MANIFEST};
+    let (_, reflex) = MEMORY_MANIFEST.split_once('\n').unwrap();
+    for text in [
+        MEMORY_MANIFEST.to_owned(),
+        format!("{HOST_MANIFEST_LINE}\n{reflex}"),
+    ] {
+        assert_eq!(reasons(&text), [ContaminationReason::MemoryManifest]);
+    }
+    assert_unlabeled(HOST_MANIFEST_LINE);
+}
+
+#[test]
 fn blocks_that_follow_one_another_are_each_found_and_prose_between_is_not() {
     let text = format!("{DEGRADED}\n{RECAP}\nmy own line\nCSR: 3 chunks, 1 reflections indexed. No recent sessions for this project.\n");
     assert_eq!(

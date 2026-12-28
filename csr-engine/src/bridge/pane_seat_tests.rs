@@ -52,6 +52,7 @@ struct Fake {
     sockets: Vec<PathBuf>,
     panes: HashMap<PathBuf, Vec<Value>>,
     asked: Mutex<Vec<String>>,
+    stopped: bool,
 }
 
 impl Fake {
@@ -67,6 +68,14 @@ impl Fake {
 }
 
 impl Herdr for Fake {
+    fn run_checked(&self, socket: &Path, args: &[&str], _: std::time::Duration) -> HerdrOutput {
+        if self.stopped {
+            HerdrOutput::ServerNotRunning
+        } else {
+            self.run(socket, args)
+                .map_or(HerdrOutput::Failed, HerdrOutput::Ok)
+        }
+    }
     fn env(&self, name: &str) -> Option<String> {
         self.env.get(name).cloned()
     }
@@ -107,6 +116,139 @@ impl Herdr for Fake {
 }
 
 const CWD: &str = "/Users/dev/projects/repo";
+
+#[test]
+fn live_agent_survives_attachment_close_and_another_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    let keep = home.path();
+    let db = BridgeStore::open(&crate::bridge::store::default_path(keep)).unwrap();
+    let proc = crate::bridge::scope::proc_info(std::process::id()).unwrap();
+    let origin = crate::bridge::item::Origin {
+        provider: Provider::Claude,
+        session: "attached".into(),
+        worktree: CWD.into(),
+    };
+    let bound = pane(
+        "w1:p2",
+        "w1:t1",
+        Some(("claude", Some("attached"))),
+        CWD,
+        None,
+    );
+    assert!(!confirmed_gone(
+        keep,
+        &db,
+        &origin,
+        &Fake::default().with("one", vec![bound])
+    ));
+    crate::bridge::store::explicit_join(
+        &db,
+        "room",
+        &origin,
+        Some((proc.pid, proc.started_at_us)),
+        10.,
+    )
+    .unwrap();
+    assert!(!confirmed_gone(
+        keep,
+        &db,
+        &origin,
+        &Fake::default().with("one", vec![])
+    ));
+    let elsewhere = pane("w2:p4", "w2:t2", None, CWD, None);
+    assert!(!confirmed_gone(
+        keep,
+        &db,
+        &origin,
+        &Fake::default().with("one", vec![elsewhere])
+    ));
+}
+
+#[test]
+fn a_stopped_server_needs_a_second_poll_before_releasing_the_seat() {
+    let home = tempfile::tempdir().unwrap();
+    let keep = home.path();
+    let db = BridgeStore::open(&crate::bridge::store::default_path(keep)).unwrap();
+    let origin = crate::bridge::item::Origin {
+        provider: Provider::Agy,
+        session: "restart".into(),
+        worktree: CWD.into(),
+    };
+    let known = agy_pane("w1:p2", "w1:t1", Some("restart"), CWD);
+    assert!(!confirmed_gone(
+        keep,
+        &db,
+        &origin,
+        &Fake::default().with("one", vec![known.clone()])
+    ));
+    let stopped = Fake {
+        stopped: true,
+        ..Fake::default().with("one", vec![])
+    };
+    assert!(!confirmed_gone_at(keep, &db, &origin, &stopped, 100.));
+    assert!(!confirmed_gone_at(keep, &db, &origin, &stopped, 129.));
+    assert!(!confirmed_gone_at(
+        keep,
+        &db,
+        &origin,
+        &Fake::default().with("one", vec![known]),
+        130.
+    ));
+    assert!(!confirmed_gone_at(keep, &db, &origin, &stopped, 160.));
+    assert!(!confirmed_gone_at(keep, &db, &origin, &stopped, 189.));
+    assert!(confirmed_gone_at(keep, &db, &origin, &stopped, 190.));
+}
+
+#[test]
+fn a_verified_lead_pane_can_move_but_its_disappearance_survives_restart() {
+    use crate::bridge::{item::Origin, store};
+    let home = tempfile::tempdir().unwrap();
+    let keep = home.path();
+    let db = BridgeStore::open(&store::default_path(keep)).unwrap();
+    let origin = Origin {
+        provider: Provider::Agy,
+        session: "term-71".into(),
+        worktree: CWD.into(),
+    };
+    let known = agy_pane("w1:p2", "w1:t1", Some("term-71"), CWD);
+    assert!(!confirmed_gone(
+        keep,
+        &db,
+        &origin,
+        &Fake::default().with("one", vec![known.clone()])
+    ));
+    let mut temporarily_unidentified = known.clone();
+    temporarily_unidentified
+        .as_object_mut()
+        .unwrap()
+        .remove("agent_session");
+    assert!(!confirmed_gone(
+        keep,
+        &db,
+        &origin,
+        &Fake::default().with("one", vec![temporarily_unidentified])
+    ));
+    assert!(!confirmed_gone(keep, &db, &origin, &Fake::default()));
+    let mut moved = known.clone();
+    moved["pane_id"] = json!("w2:p3");
+    moved["terminal_id"] = json!("new-terminal");
+    assert!(!confirmed_gone(
+        keep,
+        &db,
+        &origin,
+        &Fake::default().with("one", vec![moved])
+    ));
+    // A new reader has the old verified binding on disk; successful absence
+    // is different from the unresponsive server above.
+    drop(db);
+    let reopened = BridgeStore::open(&store::default_path(keep)).unwrap();
+    assert!(confirmed_gone(
+        keep,
+        &reopened,
+        &origin,
+        &Fake::default().with("one", vec![])
+    ));
+}
 
 #[test]
 fn addressed_wake_needs_one_native_idle_session_and_submits_only_the_item_pointer_once() {
@@ -349,6 +491,7 @@ fn native_wake_keeps_owner_and_human_prompt_attribution_in_both_hooks() {
             "CSR bridge item b1_0000000000000001 is pending. Pull it by ID.",
             101.,
         );
+        assert_eq!(db.verified_human_window(&room).unwrap(), None);
         assert_eq!(db.human_window(&room).unwrap(), Some(("peer".into(), 101.)));
         db.note_presence("owner", store::Mode::Interactive, true, 102.)
             .unwrap();
@@ -455,6 +598,7 @@ fn native_wake_keeps_owner_and_human_prompt_attribution_in_both_hooks() {
         };
         submit(typed_key, &prompt, 105.);
         assert_eq!(db.human_window(&room).unwrap(), Some(("peer".into(), 105.)));
+        assert_eq!(db.verified_human_window(&room).unwrap(), None);
     }
 }
 
@@ -754,8 +898,12 @@ fn agy_pre_invocation_keeps_owner_attribution_on_herdr_wake_and_hands_over_item(
     let (wrote_first, _) = run_pre("ordinary prompt", 0, 101.);
     assert!(wrote_first);
     assert!(
-        db.human_window(&room).unwrap() == Some(("agy-peer".into(), 101.)),
+        db.verified_human_window(&room).unwrap().is_none(),
         "pane wake session state"
+    );
+    assert_eq!(
+        db.human_window(&room).unwrap(),
+        Some(("agy-peer".into(), 101.))
     );
 
     db.note_presence("owner", store::Mode::Interactive, true, 102.)
@@ -831,6 +979,7 @@ fn agy_pre_invocation_keeps_owner_attribution_on_herdr_wake_and_hands_over_item(
         db.human_window(&room).unwrap() == Some(("agy-peer".into(), 105.)),
         "pane wake session state"
     );
+    assert!(db.verified_human_window(&room).unwrap().is_none());
 }
 
 // ---- T18: the seat finder ------------------------------------------------------------------

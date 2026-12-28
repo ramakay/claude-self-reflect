@@ -59,9 +59,26 @@ pub enum VindexAction {
     /// Build the next generation straight from the database into <db parent>/index-v3,
     /// verify it, write the watermark last and prune old generations. This is what the
     /// daemon runs as a child process; it prints the manifest as its only stdout line.
+    /// Run by hand it also builds the message-part index, to the end.
     Regen {
         #[arg(long, default_value_t = 4)]
         threads: usize,
+    },
+    /// Build the message-part index beside the database, to the end.
+    Parts {
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+        /// Only say which embedding model this store would get and the share
+        /// of its prompts that are not English. Builds and changes nothing.
+        #[arg(long)]
+        choose_model: bool,
+    },
+    /// Write every stage of the message-part search for a file of questions.
+    PartsTrace {
+        #[arg(long)]
+        questions: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Copy a built generation into <db parent>/index-v3, verify, write the watermark last.
     Activate {
@@ -141,7 +158,21 @@ pub fn run(db_path: &Path, action: &VindexAction) -> Result<()> {
             generation,
             threads,
         } => build_cmd(vec_dir, out, *generation, *threads),
-        VindexAction::Regen { threads } => super::regen::child_main(db_path, *threads),
+        VindexAction::Regen { threads } => {
+            let by_hand = std::env::var_os(super::regen::PARENT_PID_ENV).is_none();
+            super::regen::child_main(db_path, *threads)?;
+            if by_hand && crate::parts::enabled() {
+                crate::parts::cli::build_by_hand(db_path, *threads)?;
+            }
+            Ok(())
+        }
+        VindexAction::Parts {
+            choose_model: true, ..
+        } => crate::parts::cli::choose_model(db_path),
+        VindexAction::Parts { threads, .. } => crate::parts::cli::build_by_hand(db_path, *threads),
+        VindexAction::PartsTrace { questions, out } => {
+            crate::parts::cli::trace(db_path, questions, out)
+        }
         VindexAction::Activate {
             gen_dir,
             generation,
@@ -646,8 +677,7 @@ fn recall(
                 )
             })?;
             let generation = Arc::new(Generation::open(&index_dir, &manifest)?);
-            let present: Arc<HashSet<String>> =
-                Arc::new(generation.ids().iter().cloned().collect());
+            let present: Arc<HashSet<String>> = Arc::new(generation.ids().iter().collect());
             let g = generation.clone();
             (
                 Box::new(move |q| g.search(q, k + 1).into_iter().map(|(id, _)| id).collect()),

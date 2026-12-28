@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 790" width="960" height="790" role="img" aria-labelledby="t d">
+<title id="t">Hooks in one session</title>
+<desc id="d">The seven events of a Claude Code session in time order and the eight hooks on them. Two events put memory in front of the agent. Codex and agy get three of these by default.</desc>
+<defs><filter id="raise" filterUnits="userSpaceOnUse" x="0" y="0" width="960" height="790" color-interpolation-filters="sRGB"><feDropShadow in="SourceGraphic" dx="5" dy="5" stdDeviation="6" flood-color="#A29D94" flood-opacity="0.42" result="a"/><feDropShadow in="SourceGraphic" dx="-5" dy="-5" stdDeviation="5" flood-color="#FFFFFF" flood-opacity="0.9" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="a"/><feMergeNode in="SourceGraphic"/></feMerge></filter><filter id="sink" filterUnits="userSpaceOnUse" x="0" y="0" width="960" height="790" color-interpolation-filters="sRGB"><feFlood flood-color="#A29D94" flood-opacity="0.52"/><feComposite in2="SourceAlpha" operator="out"/><feOffset dx="4" dy="4"/><feGaussianBlur stdDeviation="4"/><feComposite in2="SourceAlpha" operator="in" result="a"/><feFlood flood-color="#FFFFFF" flood-opacity="0.9"/><feComposite in2="SourceAlpha" operator="out"/><feOffset dx="-4" dy="-4"/><feGaussianBlur stdDeviation="4"/><feComposite in2="SourceAlpha" operator="in" result="b"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="a"/><feMergeNode in="b"/></feMerge></filter><linearGradient id="lit" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FF9060"/><stop offset="1" stop-color="#FE6E3E"/></linearGradient></defs>
+<rect x="744" y="78" width="184" height="656" rx="24" fill="#E1DFDA" filter="url(#sink)"/>
+<rect x="70" y="82" width="650" height="66" rx="18" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="70" y="164" width="650" height="66" rx="18" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="70" y="246" width="650" height="66" rx="18" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="70" y="328" width="650" height="66" rx="18" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="70" y="410" width="650" height="66" rx="18" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="70" y="492" width="650" height="66" rx="18" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="70" y="574" width="650" height="66" rx="18" fill="#F0EFEB" filter="url(#raise)"/>
+<rect x="70" y="656" width="650" height="66" rx="18" fill="#F0EFEB" filter="url(#raise)"/>
+<path d="M38 93L38 719" fill="none" stroke="#8B877F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M32 713L38 719L44 713" fill="none" stroke="#8B877F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="802" y="34.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="640" fill="#1B231F" text-anchor="middle">Codex</text>
+<text x="888" y="34.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="640" fill="#1B231F" text-anchor="middle">agy</text>
+<text x="845" y="62.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="middle">default</text>
+<text x="92" y="111" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#1B231F" text-anchor="start">SessionStart</text>
+<text x="92" y="135.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">session-start</text>
+<text x="344" y="120.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Shows the opening recap</text>
+<circle cx="38" cy="119" r="9" fill="#FE6E3E"/>
+<circle cx="802" cy="115" r="7" fill="#4C4F4A"/>
+<circle cx="888" cy="115" r="7" fill="#4C4F4A"/>
+<text x="92" y="202.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">session-briefing</text>
+<text x="344" y="202.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Writes a briefing for next time</text>
+<circle cx="38" cy="201" r="6" fill="#F0EFEB" stroke="#8B877F" stroke-width="2"/>
+<text x="92" y="275" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#1B231F" text-anchor="start">UserPromptSubmit</text>
+<text x="92" y="299.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">prompt-submit</text>
+<text x="344" y="284.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Recalls related past work</text>
+<circle cx="38" cy="283" r="9" fill="#FE6E3E"/>
+<circle cx="802" cy="279" r="7" fill="#4C4F4A"/>
+<circle cx="888" cy="279" r="7" fill="#4C4F4A"/>
+<text x="92" y="357" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#1B231F" text-anchor="start">PostToolUse</text>
+<text x="92" y="381.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">post-tool-use</text>
+<text x="344" y="366.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Records edited files</text>
+<circle cx="38" cy="365" r="6" fill="#F0EFEB" stroke="#8B877F" stroke-width="2"/>
+<circle cx="802" cy="361" r="7" fill="#4C4F4A"/>
+<circle cx="888" cy="361" r="7" fill="#4C4F4A"/>
+<text x="92" y="439" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#1B231F" text-anchor="start">Stop</text>
+<text x="92" y="463.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">stop</text>
+<text x="344" y="448.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Imports the turn, writes a summary</text>
+<circle cx="38" cy="447" r="6" fill="#F0EFEB" stroke="#8B877F" stroke-width="2"/>
+<text x="92" y="521" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#1B231F" text-anchor="start">PreCompact</text>
+<text x="92" y="545.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">precompact</text>
+<text x="344" y="530.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Saves an anchor before compaction</text>
+<circle cx="38" cy="529" r="6" fill="#F0EFEB" stroke="#8B877F" stroke-width="2"/>
+<text x="92" y="603" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#1B231F" text-anchor="start">PostCompact</text>
+<text x="92" y="627.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">post-compact</text>
+<text x="344" y="612.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Stores the compaction summary</text>
+<circle cx="38" cy="611" r="6" fill="#F0EFEB" stroke="#8B877F" stroke-width="2"/>
+<text x="92" y="685" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="20" font-weight="640" fill="#1B231F" text-anchor="start">SessionEnd</text>
+<text x="92" y="709.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">session-end</text>
+<text x="344" y="694.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Final import and session story</text>
+<circle cx="38" cy="693" r="6" fill="#F0EFEB" stroke="#8B877F" stroke-width="2"/>
+<circle cx="82" cy="762" r="9" fill="#FE6E3E"/>
+<text x="102" y="767.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">puts memory in front of the agent</text>
+<circle cx="470" cy="762" r="7" fill="#4C4F4A"/>
+<text x="488" y="767.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">setup --host-memory off to disable</text>
+</svg>

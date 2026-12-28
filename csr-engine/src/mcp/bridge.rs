@@ -14,6 +14,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::bridge::duck_verdict;
 use crate::bridge::item::{BodyKind, ItemKind, Trust};
 use crate::bridge::scope::{self, BindResult, BoundCaller};
 use crate::bridge::store::{self, BridgeStore, PublishRequest, PullOptions};
@@ -27,7 +28,10 @@ pub struct BridgePublishParams {
     pub kind: String,
     /// Single-line summary (at most 240 UTF-8 bytes; secrets are redacted fail-closed)
     pub summary: String,
-    /// Optional structured JSON object payload (default: {}). To address one subagent of a peer, set `to` to that peer's session and `to_agent` here to the subagent id shown as `agent.id` on its items.
+    /// Optional structured JSON. A room-wide decision can declare its summary as a shared goal with
+    /// {"goal":{"v":1,"op":"declare","scope":"project"}}. Use "convert" with a "source" item id
+    /// to promote a room decision, task or ask. To address a subagent, set `to` to its peer session
+    /// and `to_agent` here to the subagent id shown as `agent.id` on its items.
     pub data: Option<Value>,
     /// Optional target session id to address a specific peer directly
     pub to: Option<String>,
@@ -48,6 +52,8 @@ pub struct BridgePublishParams {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BridgePullParams {
+    /// Read the current shared goals, eight at a time. Start at zero, then use the last goal id.
+    pub goals_after: Option<i64>,
     /// Omit to list recent summaries. Pass an item id to read its metadata and optional body page.
     pub id: Option<String>,
     /// Byte offset for body paging when `id` is set (default: 0)
@@ -231,7 +237,22 @@ impl CsrServer {
         &self,
         params: Parameters<BridgePullParams>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let (_keep, store, caller) = self.open_bound_bridge()?;
+        let (keep, store, caller) = self.open_bound_bridge()?;
+        if let Some(after) = params.0.goals_after {
+            let goals = if scope::is_provider_enabled(&keep, caller.origin.provider) {
+                store
+                    .shared_goal_page(
+                        &caller.room,
+                        &caller.origin.session,
+                        after,
+                        store::now_secs(),
+                    )
+                    .map_err(|e| rmcp::ErrorData::internal_error(store::safe_err(&e), None))?
+            } else {
+                Vec::new()
+            };
+            return tool_result(Ok(json!({"room": caller.room, "goals": goals}).to_string()));
+        }
         tool_result(Ok(pull(&store, &caller, params.0)?))
     }
 
@@ -316,6 +337,15 @@ pub(crate) fn publish_with_tool_use(
     p: BridgePublishParams,
     tool_use_id: Option<&str>,
 ) -> Result<String, rmcp::ErrorData> {
+    // The answer to a dream goes to the dream log, not to the room.
+    if let Some(data) = p.data.as_ref() {
+        if duck_verdict::is_verdict(&p.kind, Some(data)) {
+            let now = store::now_secs();
+            return duck_verdict::answer(keep, store, &caller, p.caused_by.as_deref(), data, now)
+                .map(|kept| kept.to_string())
+                .map_err(|e| rmcp::ErrorData::invalid_params(e, None));
+        }
+    }
     let Some(kind) = ItemKind::parse(&p.kind) else {
         return Err(rmcp::ErrorData::invalid_params(
             format!("unknown bridge item kind: {}", p.kind),
@@ -502,6 +532,10 @@ pub(crate) fn pull(
         },
         before: p.before,
         thread: p.thread.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        defer_replays: !open_task_window
+            && p.since.is_none()
+            && p.before.is_none()
+            && p.thread.is_none(),
     };
     let seq_ordered =
         (options.since.is_none() && options.before.is_none() && options.thread.is_none())
@@ -590,6 +624,30 @@ pub(crate) fn pull(
         used_bytes += entry_bytes;
         last_seq = Some(item_seq);
         kept.push(entry);
+    }
+    if options.defer_replays && !kept.is_empty() {
+        let ids: Vec<_> = kept
+            .iter()
+            .filter_map(|entry| entry["item"]["id"].as_str())
+            .collect();
+        let settled = store
+            .settle_replay_page(&caller.origin.session, &caller.room, &ids, now)
+            .map_err(|e| rmcp::ErrorData::internal_error(store::safe_err(&e), None))?;
+        kept.retain_mut(|entry| {
+            let Some(settled) = entry["item"]["id"].as_str().and_then(|id| settled.get(id)) else {
+                return true;
+            };
+            if *settled {
+                if let Some(deliveries) = entry["deliveries"].as_array_mut() {
+                    if let Some(delivery) = deliveries.iter_mut().find(|delivery| {
+                        delivery["recipient"].as_str() == Some(caller.origin.session.as_str())
+                    }) {
+                        delivery["state"] = json!("pulled");
+                    }
+                }
+            }
+            *settled
+        });
     }
     base["items"] = Value::Array(kept);
     if page_full || budget_trimmed {
@@ -713,6 +771,108 @@ mod tests {
         assert!(!slice.is_empty() && text.starts_with(slice) && slice.len() < text.len());
         assert_eq!(read["next_offset"], 123 + slice.len());
         assert_eq!(read["data"]["note"].as_str().unwrap().len(), 6000);
+    }
+
+    #[test]
+    fn default_pull_leaves_offline_notes_omitted_by_byte_cap_pending() {
+        use crate::bridge::{
+            item::{room_id, ItemKind, Origin, Provider, Trust},
+            scope::BoundCaller,
+            store::{self, BridgeStore, PublishRequest, PIDLESS_IDLE_SECS},
+            PUSH_WINDOW_SECS,
+        };
+        use crate::mcp::tool_guards::TEXT_CAP_BYTES;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = BridgeStore::open(&store::default_path(&tmp.path().join("keep"))).unwrap();
+        let room = room_id("/repo/.git");
+        let sender = Origin {
+            provider: Provider::Claude,
+            session: "sender".into(),
+            worktree: "/repo".into(),
+        };
+        let recipient = Origin {
+            provider: Provider::Codex,
+            session: "recipient".into(),
+            worktree: "/repo".into(),
+        };
+        let now = store::now_secs();
+        let sent_at = now - PUSH_WINDOW_SECS - 60.;
+        store::explicit_join(&db, &room, &sender, None, sent_at).unwrap();
+        store::explicit_join(
+            &db,
+            &room,
+            &recipient,
+            None,
+            sent_at - PIDLESS_IDLE_SECS - 1.,
+        )
+        .unwrap();
+
+        let padding = "x".repeat(TEXT_CAP_BYTES / 3);
+        let ids: Vec<_> = (0..3)
+            .map(|idx| {
+                let result = db
+                    .publish(
+                        PublishRequest {
+                            room: room.clone(),
+                            origin: sender.clone(),
+                            kind: ItemKind::Decision,
+                            summary: format!("Decision {idx}"),
+                            data: json!({"padding": &padding}),
+                            to: Some(recipient.session.clone()),
+                            body: None,
+                            enforce_body_cap: true,
+                            trust: Trust::Observed,
+                            event_key: format!("offline-{idx}"),
+                            caused_by: None,
+                            observed_at: sent_at,
+                            ttl_secs: None,
+                        },
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(result.recipients, 0);
+                result.item.id
+            })
+            .collect();
+        assert!(store::ensure_enrolled(&db, &room, &recipient, None, now).unwrap());
+        let caller = BoundCaller {
+            room,
+            origin: recipient,
+        };
+        let pull = || {
+            let raw = super::pull(&db, &caller, super::BridgePullParams::default()).unwrap();
+            let result = super::super::tool_result(Ok(raw)).unwrap();
+            let text = result.content[0].as_text().unwrap().text.as_str();
+            assert!(text.len() <= TEXT_CAP_BYTES);
+            serde_json::from_str::<serde_json::Value>(text).unwrap()
+        };
+
+        let first = pull();
+        assert_eq!(first["more"], true);
+        let first_items = first["items"].as_array().unwrap();
+        assert_eq!(first_items.len(), 2);
+        assert_eq!(first_items[0]["item"]["id"].as_str(), Some(ids[0].as_str()));
+        assert_eq!(first_items[1]["item"]["id"].as_str(), Some(ids[1].as_str()));
+        assert!(first_items
+            .iter()
+            .all(|item| item["deliveries"][0]["state"] == "pulled"));
+        assert!(db
+            .has_pending_addressed(&caller.origin.session, now)
+            .unwrap());
+
+        let second = pull();
+        let second_items = second["items"].as_array().unwrap();
+        assert_eq!(second_items.len(), 1);
+        assert_eq!(
+            second_items[0]["item"]["id"].as_str(),
+            Some(ids[2].as_str())
+        );
+        assert_eq!(second_items[0]["deliveries"][0]["state"], "pulled");
+        assert!(!db
+            .has_pending_addressed(&caller.origin.session, now)
+            .unwrap());
+        assert!(pull()["items"].as_array().unwrap().is_empty());
     }
 
     #[test]

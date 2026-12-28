@@ -1,102 +1,166 @@
-# Diagnose a missing result or an incomplete setup
+# Troubleshooting
 
-Check registration, search coverage, unexpected charges or the steps left after removal.
-
-**Works in** Claude Code, Codex and agy. Hook trust, pane support and readings depend on the host.
+Find your symptom, then its cause and fix.
 
 ## Why did setup fail?
 
+### "no MCP host verified"
+
+- Setup could not verify an MCP registration for Claude Code, Codex or agy.
+- Install Claude Code, Codex or agy and run `csr-engine setup`. For agy hooks alone, run `csr-engine setup --host-memory agy`.
+
 ### "spawn ENOENT"
-Check `PATH` and the executable path recorded in the host’s MCP configuration. Verify the file exists.
+
+- **Cause:** the program path in the agent's MCP configuration does not exist.
+- **Fix:** check the path, install again if needed, and run setup.
+
 ```bash
 which csr-engine || curl -fsSL https://raw.githubusercontent.com/ramakay/claude-self-reflect/main/scripts/install.sh | sh
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
 ```
 
-### Intel Mac
-No ONNX binaries. Use Linux VM, WSL2, or Apple Silicon.
+### Setup fails with no network
 
-### Windows paths
+- **Cause:** the first run downloads a search model.
+- **Fix:** connect once, or fill the model cache first.
+
+### Intel Mac
+
+- **Cause:** there is no build for Intel Macs.
+- **Fix:** use an Apple silicon Mac, Linux or WSL2.
+
+### Windows paths in WSL2
+
+- **Cause:** your transcripts are on the Windows side.
+- **Fix:** link them into your Linux home.
+
 ```bash
 ln -s /mnt/c/Users/<windows-user>/.claude ~/.claude
 ```
 
 ## Why are my tools missing?
 
-### Tools not available
-```bash
-claude mcp list
-# If the registration is missing or stale:
-csr-engine setup
-# Restart Claude Code
-```
+- **Cause:** the registration is missing or stale, or the session started before it.
+- **Fix:** run `claude mcp list`, then `csr-engine setup`, then restart Claude Code.
 
-## Why are Bridge notes missing?
+## Why are Bridge or local memory notes missing?
 
-### Codex never shows notes
-Codex skips a hook it does not trust, with no message. Start `codex` in a terminal once and accept the CSR hook. Check with `csr-engine companion bridge status`.
+### Codex shows nothing
 
-### An agy session does not enroll
-agy reads its hooks when it starts. Restart the session, or run `csr-engine companion bridge join --provider agy --session <id> --cwd <repo>`.
+- **Cause:** Codex skips hooks it does not trust, without a message.
+- **Fix:** start `codex` in a terminal and approve the hooks with `/hooks`. Check `csr-engine companion bridge status`.
 
-### The bridge tools are missing in Claude Code
-The server lists Bridge tools according to the current setting. Refresh or restart a client that cached an earlier tool list.
+### agy does not join or recall
 
-### CSR_NO_BRIDGE is set but the daemon still checks leads
-The daemon keeps the environment that setup gave it. Run `csr-engine setup` again with the variable set, or use `csr-engine companion bridge off`.
+- **Cause:** agy reads its hooks only when it starts.
+- For recall, unset `CSR_NO_HOST_MEMORY` and run `csr-engine setup --host-memory agy`. To join a room, turn the Bridge on. Start a new agy session to load the hooks. To join a running one, use `csr-engine companion bridge join --provider agy --session <id> --cwd <repo>`.
 
-## Why is search empty?
+### Bridge tools are missing
+
+- **Cause:** the client cached an old tool list, or the Bridge is off.
+- **Fix:** check `csr-engine companion bridge status`, then restart the client.
+
+### The daemon ignores `CSR_NO_BRIDGE`
+
+- **Cause:** a running daemon keeps the environment it started with.
+- **Fix:** on macOS, run `csr-engine setup` with the variable set. If you run the daemon yourself, restart it with the variable. Or use `csr-engine companion bridge off`.
+
+## Why is search empty or weak?
 
 ### No results
+
 ```bash
-csr-engine status    # Check counts
-csr-engine --import  # Re-import
-csr-engine eval      # Diagnostics
+csr-engine status    # check the counts
+csr-engine --import  # import again
+csr-engine eval      # diagnostics
 ```
+
+### Results look like the old search
+
+- **Cause:** the message index is not ready. The earlier search answers until then.
+- **Fix:** check `csr-engine status`, or run `csr-engine vindex parts`. The first build waits while on battery. `CSR_MESSAGE_PARTS=0` keeps the index off.
+
+### Answers say they used words only
+
+- **Cause:** the daemon is set up but not answering.
+- **Fix:** on macOS, run `csr-engine setup`. If you run it yourself, start `csr-engine daemon`.
+
+### Codex or agy sessions are missing on Linux
+
+- **Cause:** setup starts no daemon there. Search builds its index without one, but the daemon brings in new Codex and agy sessions, runs the overnight checks and makes nightly backups.
+- **Fix:** keep `csr-engine daemon` running.
 
 ## Why is the first request slow?
 
-### Slow first startup
-A first slow request can come from downloading the embedding model, rebuilding the index, or bypassing a cold daemon.
+- **Cause:** a first download of the small embedding model, an index rebuild, a daemon that has just started, or a first search after idle. On one large store, 5 of 16 first searches after idle took longer than six seconds.
+- **Fix:** wait, then ask again. See [what the first run downloads](#/docs/installation#what-the-first-run-downloads).
 
-### Inspecting the DB with system sqlite3 (macOS)
-Run `csr-engine status --deep` to request a fresh integrity check using the engine’s SQLite connection.
+For a database check on macOS, use `csr-engine status --deep`, not the system `sqlite3`.
 
 ## Which caller charged my account?
 
-### Unexpected charges
-Check host credentials, Batch, API workers, probes and the selected companion reader. See [Privacy & Security](#/docs/privacy) for payloads, payers and switches.
+- **Cause:** a model call used a key or login in that process's environment.
+- **Fix:** find the caller in [Privacy](#/docs/privacy), with its payer and off switch.
 
-Unsetting a variable in one shell does not reach a process that is already running. A running MCP server and a running daemon keep the key they started with, and a launchd daemon takes its environment from its plist, not from your shell. To stop the charges:
+A running MCP server or daemon keeps the key it started with. To stop API charges:
 
-1. Remove `ANTHROPIC_API_KEY` from every place that supplies it: your shell profile, the `EnvironmentVariables` block of the daemon's plist if you run `scripts/launchd/com.ramakay.csr-engine.daemon.plist`, an `env` block for the MCP server in Claude Code's config, and an `env` block or `apiKeyHelper` in your Claude Code `settings.json`. If you passed `--anthropic-key` to `csr-engine setup`, also delete the line from `~/.claude-self-reflect/.env`.
-2. Reload the managed launch agent with setup after changing its environment:
-```bash
-csr-engine setup
-```
-For a daemon you started by hand, stop it and start `csr-engine daemon` again from a shell that no longer has the key. To run a daemon with the Batch API narrator off whatever the environment holds, start it with `csr-engine daemon --no-ai`.
-3. Restart your coding agent sessions so their MCP servers start without the old key.
+1. Remove `ANTHROPIC_API_KEY` everywhere: your shell profile, the daemon's plist `EnvironmentVariables`, the `env` block of the MCP server, and `env` or `apiKeyHelper` in Claude Code's `settings.json`. If you used `--anthropic-key`, also delete the line in `~/.claude-self-reflect/.env`.
+2. On macOS, run `csr-engine setup` to reload the daemon. If you run it yourself, restart it from a shell without the key. `csr-engine daemon --no-ai` turns off the Batch narrator.
+3. Restart your agent sessions.
 
-`CSR_NO_AI_NARRATIVES=1` stops the briefing, the story calls, ratification and the model calls of the dream commands. Their local stages still run. It does not stop the Batch API narrator. Companion Dreams is a separate switch: turn off Dreams in `/config`, or set `CSR_NO_DREAMING=1` in the environment Claude Code runs in.
+`CSR_NO_AI_NARRATIVES=1` stops briefings, stories, ratification and dream command calls. It does not stop the Batch narrator. Companion dreams have their own switch: **Dreams** in `/config`, or `CSR_NO_DREAMING=1`.
 
 ## Why is the panel missing?
 
-### No CSR panel in a plain terminal
-Type `/csr` in Claude Code to request the panel. In herdr, check the pane binding and the session’s terminal. See [Choose your view](#/docs/companion#choose-a-view).
+- **Cause:** a plain terminal has no side pane.
+- **Fix:** type `/csr` in Claude Code. In herdr, check the pane and its session. See [Choose your view](#/docs/companion-views).
+
+### The pane shows the old cards
+
+- **Cause:** the picture panel needs a terminal that shows pictures, and a GPU. If it cannot start, or three pictures in a row fail, the classic cards take over.
+- **Fix:** read the last line of `~/.claude-self-reflect/csr-companion/pane-errors.log`. It names the reason. The pane tries again by itself after 1, 5 and 30 minutes, then every hour. To try now, press `q` and open the pane again. Check that `CSR_COMPANION_RENDERER` is not `classic` and `CSR_COMPANION_PIXELS` is not `0`.
+
+### You want the old cards back
+
+- **Fix:** set `CSR_COMPANION_RENDERER=classic` where herdr's panes start, for example in `~/.zshrc`. Then start a new herdr session.
+
+## Why can Self-Reflect not compact a Codex session?
+
+- **Cause:** Ask and manual requests need the Codex terminal's shared server. A terminal started with `--no-daemon` or `-c` runs its own, and so does the desktop app.
+- **Fix:** type `/compact` there instead.
+
+For offers, choose Ask and check `/hooks` in Codex. Approve the full Stop hook that comes with the [Bridge](#/docs/bridge). It still works after you turn the Bridge off. `stop-what-if` alone cannot make an offer. [Compaction](#/docs/compaction) explains when to expect one.
+
+## Why did a dream go to my agent?
+
+- **Cause:** it is on by default since 10.1.6. A dream goes five seconds after it appears, or with your next message.
+- **Fix:** press **Cancel** during the countdown. To turn it off, run `csr-engine setup --dreams-to-agent off`. See [Dreams that go to your agent](#/docs/companion#dreams-that-go-to-your-agent).
 
 ## Why is a context or quota reading missing?
 
-Claude Code supplies native context readings. Codex CLI can show a context warning at 75% or higher when there is a room peer. agy has no native context percentage. An unknown reading can appear as `ctx --`. For account limits, check the host login and the relevant [quota setting](#/docs/privacy).
+- **Cause:** not every agent reports it. Claude Code does. Codex CLI can show a warning at 75% or higher. agy reports no context percentage. An unknown reading shows as `ctx --`.
+- **Fix:** for account limits, check your login and the [quota setting](#/docs/privacy).
+
+### Gemini says "signed out" or "agy is too old"
+
+- **Cause:** agy has no valid login, or it is older than 1.5.22. Self-Reflect asks agy only in a way that cannot open a browser page.
+- **Fix:** run `agy` and sign in, or run `agy update`. The meter can take a few minutes to notice, and up to 6 hours if agy leaves no trace of the sign-in.
+
+### Google sign-in pages open by themselves
+
+- **Cause:** a fault in versions before 10.1.6, when agy was installed but signed out.
+- **Fix:** upgrade, run setup and restart your agents.
 
 ## Why did removal stop partway?
 
-Read the final `not finished:` line. If the daemon is still running, the uninstaller retains the package, binary and data. Review the paths and run `csr-engine uninstall --dry-run` before applying any remaining step. See [preview removal](#/docs/installation#preview-removal) for the difference between purging the index and purging the transcript mirror.
+- **Cause:** the daemon is still running, so the uninstaller keeps the package, program and data.
+- **Fix:** read the last `not finished:` line, stop the daemon, and run `csr-engine uninstall --dry-run` again. See [preview removal](#/docs/installation#preview-removal).
 
 ## Where can I report a problem?
 
-- `csr-engine eval --full` prints 25 results plus a census line at this release tip.
-- [GitHub Issues](https://github.com/ramakay/claude-self-reflect/issues)
+- Run `csr-engine eval --full` for a longer report. Read it before you share it.
+- Open a [GitHub issue](https://github.com/ramakay/claude-self-reflect/issues).
 
 ## Where to go next
 
-- [Verify a first result](#/docs/quickstart) to read a known turn after the repair.
+- [Verify a first result](#/docs/quickstart) after the repair.

@@ -73,6 +73,13 @@ fn evidence_preview(content: &str, id: &str) -> String {
 /// `found=true` unless the identifier is in the evidence; see
 /// [`format_quick_check_exact`] and [`format_quick_check_exact_miss`].
 pub fn format_quick_check(results: &[EnrichedResult], _query: &str) -> String {
+    quick_check_with_margin(results, true)
+}
+
+pub(crate) fn quick_check_with_margin(
+    results: &[EnrichedResult],
+    margin_calibrated: bool,
+) -> String {
     let mut out = String::new();
 
     out.push_str("<quick_search>\n");
@@ -107,7 +114,12 @@ pub fn format_quick_check(results: &[EnrichedResult], _query: &str) -> String {
     // lands in the weakly-calibrated band. `results` is assumed sorted
     // descending by score (same assumption `dedupe_results` documents), so
     // `results[1]` is the runner-up whenever it exists.
-    let margin = results.get(1).map(|second| top.score - second.score);
+    let runner_up = if margin_calibrated {
+        results.get(1)
+    } else {
+        None
+    };
+    let margin = runner_up.map(|second| top.score - second.score);
     // `quick_check_with_vec` only ever populates results from the vector
     // index (`search_chunks`/`search_chunks_filtered`) — no FTS fallback, so
     // `synthetic_top` is always false here; still passed explicitly so this
@@ -116,8 +128,13 @@ pub fn format_quick_check(results: &[EnrichedResult], _query: &str) -> String {
     // `margin_validated_for_path: true` — this margin is exact-cosine top1-
     // top2 over a single, uniform vector-index page, exactly the scale
     // `WEAK_BAND_DECISIVE_MARGIN` was measured against.
-    let assessment =
-        relevance_assessment(top.score, results.get(1).map(|r| r.score), 1, false, true);
+    let assessment = relevance_assessment(
+        top.score,
+        runner_up.map(|r| r.score),
+        1,
+        false,
+        margin_calibrated,
+    );
 
     out.push_str("  <found>true</found>\n");
     // The runner-up is fetched only to calculate the margin. Keep the public

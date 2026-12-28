@@ -1,4 +1,4 @@
-use super::bridge_view::refresh_setup_notice;
+use super::bridge_view::{attach_team_for_view, refresh_setup_notice};
 use super::pane_keys::{enable_dreams_in_home, observe_key};
 pub use super::pane_keys::{legend, legend_parts, Layout};
 use super::render::observation::{self, ObsCard, PopupAt};
@@ -9,12 +9,16 @@ use super::{
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "pane_goals.rs"]
+mod pane_goals;
 #[path = "pane_usage.rs"]
 mod pane_usage;
 
 /// What the last instrument frame drew, kept under the key of everything it drew from. The same
 /// key means the same pixels, placements, hit rows and metrics, so none is rebuilt.
 struct Instrument {
+    #[cfg(feature = "rune-native")]
+    surface: Option<NativeSurface>,
     key: u64,
     rows: Vec<String>,
     placed: Vec<super::render::kitty::Placement>,
@@ -35,6 +39,8 @@ struct Popup {
     note: Option<observation::Note>,
     /// The first row a scrolling popup shows.
     scroll: usize,
+    /// Extra turns in a folded run of edits in the picture panel.
+    group: Vec<String>,
 }
 
 /// Whether the maintainer's road trial shows on the CSR performance card. Off unless
@@ -52,8 +58,51 @@ fn road_on(settings: &Value, env: Option<&str>) -> bool {
             })
 }
 
+#[cfg(feature = "rune-native")]
+#[path = "pane_edition.rs"]
+mod pane_edition;
+#[cfg(feature = "rune-native")]
+pub use pane_edition::{EditionFrame, EditionPage};
+
+#[cfg(feature = "rune-native")]
+#[path = "duck_index.rs"]
+mod duck_index;
+#[cfg(feature = "rune-native")]
+#[path = "pane_duck.rs"]
+mod pane_duck;
 pub struct Pane {
+    #[cfg(feature = "rune-native")]
+    duck: pane_duck::Feed,
+    #[cfg(feature = "rune-native")]
+    pub edition: EditionFrame,
+    #[cfg(feature = "rune-native")]
+    native: bool,
+    #[cfg(feature = "rune-native")]
+    native_navigation: Option<(
+        String,
+        std::path::PathBuf,
+        (usize, usize),
+        super::render::instrument::Composition,
+    )>,
+    #[cfg(feature = "rune-native")]
+    pub surface: Option<NativeSurface>,
     paths: Paths,
+    goal_ui: super::render::goals::Screen,
+    goal_list: Vec<crate::bridge::goals::store::Goal>,
+    goal_room: Option<String>,
+    #[cfg(feature = "rune-native")]
+    goal_data_ready: bool,
+    #[cfg(feature = "rune-native")]
+    watch_goals: bool,
+    #[cfg(feature = "rune-native")]
+    pub native_route: Option<String>,
+    #[cfg(feature = "rune-native")]
+    pub native_leader: Option<crate::bridge::team::LeadReceipt>,
+    #[cfg(feature = "rune-native")]
+    pub native_weekly: [Option<super::bridge_view::BridgeGauge>; 3],
+    #[cfg(feature = "rune-native")]
+    goal_scope: Option<String>,
+    open_goals: bool,
     persist: bool,
     exporting: bool,
     pub(super) db: Option<Db>,
@@ -110,6 +159,7 @@ pub struct Pane {
     codex_look: std::cell::Cell<Option<(f64, u64)>>,
     /// The bridge store's fingerprint and when it was taken.
     bridge_look: std::cell::Cell<Option<(f64, u64)>>,
+    bridge_runs: super::bridge_view::PaneReads,
     /// Transient confirmation notice from a bridge pane action (`w`/`u`/`h`), with expiry.
     bridge_notice: Option<(String, f64)>,
     /// Active fresh meter handoff offer from the last main frame, ready for `h`.
@@ -141,6 +191,8 @@ pub struct Pane {
     drawn_items: [Vec<Value>; 6],
     /// The last full card backing the open popup, including its place and hydrated content.
     pinned_items: Vec<Value>,
+    /// How far the wall clock ran ahead of the last frame's `now`: a key press carries no time.
+    clock_ahead: f64,
     /// The rows the last frame drew with a trailing "…", each `{title, line}` in full: what a click
     /// on such a row opens.
     more: Vec<Value>,
@@ -197,6 +249,10 @@ const BRIDGE_STATE: &str = "bridge state";
 use super::bridge_view::attach_running_tool;
 
 impl Pane {
+    pub(super) fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     pub fn new(paths: Paths, args: &PaneArgs) -> Self {
         let sid = args.sid.clone().unwrap_or_default();
         let persist = !args.frame && !args.json && args.png.is_none();
@@ -223,6 +279,24 @@ impl Pane {
         let codex = super::codex_runs::CodexRolloutIndex::new(&paths.home);
         Self {
             paths,
+            goal_ui: Default::default(),
+            goal_list: Vec::new(),
+            goal_room: None,
+            #[cfg(feature = "rune-native")]
+            goal_data_ready: false,
+            #[cfg(feature = "rune-native")]
+            watch_goals: false,
+            #[cfg(feature = "rune-native")]
+            native_route: None,
+            #[cfg(feature = "rune-native")]
+            native_leader: None,
+            #[cfg(feature = "rune-native")]
+            native_weekly: [None; 3],
+            #[cfg(feature = "rune-native")]
+            edition: EditionFrame::default(),
+            #[cfg(feature = "rune-native")]
+            goal_scope: None,
+            open_goals: args.page == "goals",
             persist,
             exporting: args.png.is_some(),
             db,
@@ -231,7 +305,7 @@ impl Pane {
             session: (!sid.is_empty()).then(|| Session::new(&sid).keeping_rows(persist)),
             sid,
             agent: args.agent.clone(),
-            view: if matches!(args.page.as_str(), "usage" | "bridge") {
+            view: if matches!(args.page.as_str(), "usage" | "bridge" | "goals") {
                 "main".into()
             } else {
                 args.page.clone()
@@ -266,6 +340,14 @@ impl Pane {
             cards: false,
             rings: std::env::var("CSR_PANE_RINGS").is_ok_and(|v| v == "1"),
             pill: None,
+            #[cfg(feature = "rune-native")]
+            native: false,
+            #[cfg(feature = "rune-native")]
+            native_navigation: None,
+            #[cfg(feature = "rune-native")]
+            duck: Default::default(),
+            #[cfg(feature = "rune-native")]
+            surface: None,
             placed: vec![],
             picture_cache,
             session_picture: None,
@@ -276,6 +358,7 @@ impl Pane {
             codex,
             codex_look: std::cell::Cell::new(None),
             bridge_look: std::cell::Cell::new(None),
+            bridge_runs: Default::default(),
             bridge_notice: None,
             bridge_offer: None,
             waiting: None,
@@ -296,6 +379,7 @@ impl Pane {
             obs_lines: Default::default(),
             drawn_items: Default::default(),
             pinned_items: Vec::new(),
+            clock_ahead: 0.,
             more: vec![],
             lost_items: vec![],
             text_popup_max: 0,
@@ -327,6 +411,7 @@ impl Pane {
     /// Draw the page. Everything the frame reads is read now; what it read, and what it left
     /// running, is kept for `due`.
     pub fn frame(&mut self, cols: usize, rows: usize, now: f64) -> Vec<String> {
+        self.clock_ahead = crate::bridge::store::now_secs() - now;
         // Codex removed since the last scan: its scan state goes too, or the gate would find the
         // files (none) different from the scan's (the old ones) at every check.
         if !self.codex.present() {
@@ -335,10 +420,23 @@ impl Pane {
         // A conversation read that finished, or that nothing waits for any more, is taken whether
         // or not its popup is drawn: a closed popup must not leave the pane busy.
         self.poll_handoff();
+        if !crate::bridge::scope::is_enabled(&self.paths.keep) {
+            self.bridge_runs = Default::default();
+        }
         // Looked at first, so a change made while the frame reads is seen by the next check.
         let mut snapshot = self.look(now);
         let found = self.session.as_ref().and_then(|s| s.path.clone());
         let out = self.build_arrival_frame(cols, rows, now);
+        #[cfg(feature = "rune-native")]
+        if self.native
+            && self.surface.is_none()
+            && self.placed.first().is_some_and(|p| p.png.is_empty())
+        {
+            self.surface = self
+                .instrument_kept
+                .as_ref()
+                .and_then(|x| x.surface.clone());
+        }
         // What the frame holds of Codex is what its last scan read, which can be older than the
         // files now (a scan waits two seconds): the gate keeps asking until a scan catches up.
         snapshot = snapshot.including(CODEX_ROLLOUTS, self.codex.scanned());
@@ -408,27 +506,30 @@ impl Pane {
     }
     /// The first moment the drawing changes by itself: what the instrument frame named, the
     /// six-second windows of a sent or answered row, the Shift Map's fold, and the minute the
-    /// week's own sources are read again.
+    /// week's own sources are read again (those together: `gate::together`).
     fn deadline(&self) -> Option<f64> {
-        [
-            self.next_change,
-            self.usage
-                .next_fault_refresh()
-                .filter(|_| self.view == "main"),
+        let kept = [
+            (self.usage.next_fault_refresh()).filter(|_| self.view == "main"),
+            // The session's database rows, kept past a commit, are read again when they expire.
+            self.rows_due,
+            // What the week shows from sources the gate does not watch: the narrative's query,
+            // and the listing of the transcripts the spend adds up.
+            self.narrative.as_ref().map(|n| n.1 + value::WEEK_EVERY),
+            self.spend.as_ref().and_then(value::Spend::next_listing),
+        ];
+        let label = (self.next_change).map(|at| self.gate.label(at));
+        let kept = kept.into_iter().flatten().map(super::gate::together);
+        let own = [
+            label,
             self.sent[2].as_f64().map(|at| at + 6.),
             self.answered.as_ref().map(|a| a.2 + 6.),
             self.map.due,
-            // The session's database rows, kept past a commit, are read again when they expire.
-            self.rows_due,
-            // What the week shows from sources the gate does not watch is read again this
-            // often, as it was when every second drew: the narrative's query, and the listing of
-            // the transcripts the spend adds up.
-            self.narrative.as_ref().map(|n| n.1 + value::WEEK_EVERY),
-            self.spend.as_ref().and_then(value::Spend::next_listing),
-        ]
-        .into_iter()
-        .flatten()
-        .min_by(f64::total_cmp)
+        ];
+        kept.chain(own.into_iter().flatten()).min_by(f64::total_cmp)
+    }
+    /// Nobody has touched the pane for a while.
+    pub(super) fn calm(&mut self, calm: bool) {
+        self.gate.calm = calm;
     }
     /// Whether a frame at `now` would read or draw anything the last one did not: Gate 1. The
     /// watch loop asks every pass and draws when this is true, a key or click changed the page,
@@ -464,13 +565,21 @@ impl Pane {
                 &self.folds,
                 (self.top, self.threads_top, self.summary_top, self.tall),
                 (self.phone.zoomed, self.hold.is_some(), self.loaded),
-                (&self.offer_notice, &self.bridge_notice),
+                (&self.offer_notice, &self.bridge_notice, &self.goal_ui),
             )
         )
     }
     pub(super) fn build_frame(&mut self, cols: usize, rows: usize, now: f64) -> Vec<String> {
         self.data_builds += 1;
+        #[cfg(feature = "rune-native")]
+        {
+            self.native_navigation = None;
+        }
         self.placed.clear();
+        #[cfg(feature = "rune-native")]
+        {
+            self.surface = None;
+        }
         self.hits.clear();
         let cols = cols.max(1);
         let rows = rows.max(1);
@@ -528,16 +637,17 @@ impl Pane {
         let records = &self.dreams.records;
         let root = self.root.to_string_lossy().into_owned();
         let claude_session = super::paths::vendor_session(&self.sid).is_none();
-        let kept = if claude_session {
+        let mut kept = if claude_session {
             masthead::kept_status(&self.paths, &self.sid, now)
         } else {
             Value::Null
         };
-        let (limits, limits_at) = super::sources::account_limits_with_age(&self.paths, now);
+        let (mut limits, limits_at) = super::sources::account_limits_with_age(&self.paths, now);
         let vp = super::vendor_copy::session_provider(&self.sid);
         let kp = &self.paths.keep;
+        super::claude_quota::newest_week(&self.paths, &mut kept, &mut limits, limits_at, now);
         let forecast = super::forecast::pane_outlook(kp, &kept, &limits, now, self.persist, vp);
-        let reader = super::neon::pane_reader(&self.paths, &self.sid, records);
+        let reader = super::neon::pane_reader(&self.paths, &self.root, &self.sid, records);
         let story =
             super::story::pane_story(self.db.as_ref(), &self.paths, &self.sid, records, &reader);
         // settings.json, read once per frame: whether dreams are on, and the window Claude Code's
@@ -550,12 +660,14 @@ impl Pane {
                 .as_deref(),
             std::env::var_os("DISABLE_AUTO_COMPACT").is_some(),
         );
+        let codex_compact = super::codex_compact::view(&self.paths, &self.sid, now);
         let native_warn = if claude_session {
             self.native_warn(&settings, now)
         } else {
-            Value::Null
+            self.compact_notice(&codex_compact, now)
         };
         let mut data = json!({
+            "codex_compact": codex_compact,
             "native_window": claude_session.then_some(native_window),
             "native_warn": native_warn,
             "story_map": self.map.shown,
@@ -567,13 +679,14 @@ impl Pane {
             "repo": root,
             "shifts": self.shifts,
             "total": self.total,
-            "dreams": self.dreams.dreams(&root),
+            "dreams": self.dreams.shown(&root),
             "chapter": dreams::last_chapter(records, &root, &self.sid),
             "look": dreams::last_look(records, &root),
+            "session_look": dreams::last_session_look(records, &root, &self.sid),
             "reader": reader,
             "dream_records": records,
             "look_stamps": self.dreams.look_stamps(),
-            "dreams_on": dreams::dreams_on_in(&settings),
+            "dreams_on": dreams::dreams_on_for(&self.paths, &self.sid, &settings),
             "story": story,
             "claude_fields": kept["fields"],
             "claude_at": kept["at"],
@@ -610,6 +723,7 @@ impl Pane {
             .map(|left| now + left.as_secs_f64() + 1.);
         let project = self.carry_step();
         let dismissed = self.dismissed_keys();
+        let observe_bridge = self.should_observe_bridge();
         let s = self
             .session
             .as_mut()
@@ -633,7 +747,11 @@ impl Pane {
         } else {
             carry::lost_of(&self.paths, s, project.as_deref(), self.carry.threads())
         };
-        let every = if self.instrument_open.threads || self.view == "threads" {
+        #[cfg(feature = "rune-native")]
+        let prepare_threads = self.native;
+        #[cfg(not(feature = "rune-native"))]
+        let prepare_threads = false;
+        let every = if prepare_threads || self.instrument_open.threads || self.view == "threads" {
             array(&s["lost"]).to_vec()
         } else {
             vec![]
@@ -734,8 +852,15 @@ impl Pane {
             }
             let mut composition = super::render::instrument::Composition::build(&data, s, now);
             composition.fault_lines = fault_lines;
-            let mut bridge =
-                super::bridge_view::load_snapshot(&self.paths.keep, &self.root, &self.sid, now);
+            let mut runs = super::bridge_view::FrameRuns::new(&mut self.bridge_runs);
+            let mut bridge = super::bridge_view::load_for_pane(
+                &self.paths.keep,
+                &self.root,
+                super::bridge_view::pane_viewer(&self.sid, s),
+                now,
+                observe_bridge,
+                &mut runs,
+            );
             let offer = if bridge.enabled && super::vendor_copy::is_claude_sid(&self.sid) {
                 super::bridge_view::evaluate_pane_offer(&composition, now)
             } else {
@@ -750,23 +875,33 @@ impl Pane {
                 bridge.action_notice = Some(msg.clone());
             }
             composition.notice = composition.notice.or_else(|| bridge.offer_summary.clone());
-            bridge = bridge.with_card(
+            bridge = bridge.with_card_using_runs(
                 &self.paths,
                 &self.root,
                 &self.sid,
                 &data,
                 &composition.figure,
                 now,
+                &mut runs,
             );
             super::vendor_copy::attach_observed_age(&mut bridge, &composition, now);
             attach_running_tool(&mut bridge, &self.sid, &s["active_tool"]);
             composition.bridge_items = super::bridge_view::popup_items_stub_for(&bridge);
             composition.bridge = bridge;
             super::vendor_copy::apply_bridge_activity(&mut composition, &self.sid);
-            super::bridge_view::attach_team(&mut composition, &self.paths, &self.sid, s);
+            attach_team_for_view(&mut composition, &self.paths, &self.sid, s, observe_bridge);
             if self.composing {
                 self.composition = Some(composition);
                 return vec![];
+            }
+            #[cfg(feature = "rune-native")]
+            if self.native {
+                self.native_navigation = Some((
+                    self.sid.clone(),
+                    self.root.clone(),
+                    (cols, rows),
+                    composition.clone(),
+                ));
             }
             return self.bridge_frame(&composition, offer, cols, rows);
         }
@@ -1014,11 +1149,13 @@ impl Pane {
         cols: usize,
         rows: usize,
     ) -> Vec<String> {
-        use super::render::{instrument, raster, text, text_cards};
+        use super::render::{instrument, text, text_cards};
         self.instrument_metrics = None;
         self.set_bridge_keys(&composition.bridge);
         let (popup_composition, popup_at) = self.popup_frame(composition);
         let composition = popup_composition.as_ref();
+        #[cfg(feature = "rune-native")]
+        self.keep_edition(composition, popup_at);
         // A page with nothing to show is not opened: `l` needs a change, `t` a row of the
         // monologue. A page that runs dry while open closes.
         if composition.shifts.is_empty() {
@@ -1029,6 +1166,8 @@ impl Pane {
         }
         let mut open = self.instrument_open;
         open.popup = popup_at;
+        let native_usage =
+            open.usage && open.popup.is_none() && super::render::resample::page_unseen();
         let cell = super::render::kitty::cell_size();
         self.next_change = composition.next_change_at(open);
         // Everything below is a function of this key. Raw `now` is not in it.
@@ -1037,6 +1176,7 @@ impl Pane {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             composition.draw_key(open).hash(&mut h);
             (cols, rows, cell, self.pixels, self.cards, self.phone.zoomed).hash(&mut h);
+            native_usage.hash(&mut h);
             format!("{:?}{:?}", self.theme, open).hash(&mut h);
             h.finish()
         };
@@ -1044,6 +1184,10 @@ impl Pane {
             self.acts = kept.acts.clone();
             self.hits = kept.hits.clone();
             self.placed = kept.placed.clone();
+            #[cfg(feature = "rune-native")]
+            {
+                self.surface = kept.surface.clone();
+            }
             self.instrument_metrics = kept.metrics.clone();
             if open.popup.is_none() {
                 self.more = kept.more.clone();
@@ -1064,7 +1208,7 @@ impl Pane {
             self.reused += 1;
             return kept.rows.clone();
         }
-        let strip = if self.pixels && self.cards && cols < 32 && open.usage {
+        let strip = if !native_usage && self.pixels && self.cards && cols < 32 && open.usage {
             instrument::strip(composition, cols as u32 * cell.0, self.theme, open.figure)
         } else {
             None
@@ -1085,6 +1229,8 @@ impl Pane {
                 self.acts.insert(actual, act);
             }
         }
+        // The pixel controls also need the answer template when no text answer line fits.
+        let answer = self.acts.values().find(|a| a["dream"].is_string()).cloned();
         pane_click::register_text_masthead(&mut self.acts, composition, open, cols, semantic.len());
         self.pill = None;
         // Every wrapped row of an observation opens it, not only its first.
@@ -1259,9 +1405,8 @@ impl Pane {
         }
         let mut out = semantic;
         if let Some(strip) = strip {
-            self.encodes += 1;
-            if let Ok(png) = raster::png(&strip) {
-                let count = strip.height().div_ceil(cell.1) as usize;
+            let count = strip.height().div_ceil(cell.1) as usize;
+            if let Ok(png) = self.present_image(strip, false) {
                 let row = out.len().min(rows.saturating_sub(1 + count));
                 out.truncate(row);
                 self.placed = vec![super::render::kitty::Placement {
@@ -1276,7 +1421,7 @@ impl Pane {
                     self.acts.insert(r, json!({"key":"instrument:figure"}));
                 }
             }
-        } else if self.pixels && self.cards && cols >= 32 {
+        } else if !native_usage && self.pixels && self.cards && cols >= 32 {
             let cell = super::render::kitty::cell_size();
             if let Some((pm, metrics)) = instrument::draw(
                 composition,
@@ -1287,9 +1432,8 @@ impl Pane {
                 false,
             ) {
                 self.rasters += 1;
-                self.encodes += 1;
                 let picture_h = pm.height();
-                if let Ok(png) = raster::png_owned(pm) {
+                if let Ok(png) = self.present_image(pm, true) {
                     self.instrument_metrics = Some(metrics.clone());
                     let picture_rows = picture_h.div_ceil(cell.1) as usize;
                     self.placed = vec![super::render::kitty::Placement {
@@ -1305,7 +1449,6 @@ impl Pane {
                             .floor()
                             .max(0.) as usize
                     };
-                    let answer = self.acts.values().find(|a| a["dream"].is_string()).cloned();
                     self.acts.clear();
                     if metrics.dream > 0. && composition.dream.state == instrument::Batch::Ready {
                         if let Some(hero) = metrics.cards.iter().find(|c| c.title == "hero") {
@@ -1601,7 +1744,7 @@ impl Pane {
             );
         }
         let zoom = self.phone.zoomed;
-        let mut keys = vec![];
+        let mut keys = self.compact_keys();
         if zoom {
             keys.push(("z", "split"));
         }
@@ -1708,6 +1851,8 @@ impl Pane {
             text::OFF
         ));
         self.instrument_kept = Some(Instrument {
+            #[cfg(feature = "rune-native")]
+            surface: self.surface.clone(),
             key,
             rows: out.clone(),
             placed: self.placed.clone(),
@@ -1775,18 +1920,6 @@ impl Pane {
                 .kept_file("compacting", &self.sid)
                 .is_none_or(|marker| !marker.exists())
     }
-    /// One press enables dreams in this HOME's settings.json. Never calls the live host config API.
-    fn press_dreams_offer(&mut self) -> bool {
-        match enable_dreams_in_home(&self.paths.home) {
-            Ok(()) => {
-                self.offer_notice = None;
-            }
-            Err(notice) => {
-                self.offer_notice = Some(notice);
-            }
-        }
-        true
-    }
     /// The keys of the observation items dismissed in this session: those in the likes log with
     /// a no, and those dismissed here and perhaps not yet written.
     /// The warning that Claude Code's own auto-compact window beat CSR, as the pane's notice:
@@ -1844,100 +1977,16 @@ impl Pane {
             .map(|s| s.kinds.clone())
             .unwrap_or_default()
     }
-    fn map_key(&mut self) {
-        if self.view != "main" || !self.map.shown.is_object() {
-            return;
-        }
-        if super::shiftmap::map_open(&self.open) {
-            self.open = Value::Null;
-            self.sent = Value::Null;
-        } else {
-            self.open = json!("shifts");
-            self.sent = Value::Null;
-            self.tall = true;
-        }
-    }
     /// (seconds for the watch loop's wait, whether to draw a frame now): a frame once the Shift
     /// Map's hold is up and it folds.
     pub fn map_wait(&self, now: f64) -> (f64, bool) {
         self.map.wait(now)
     }
-    pub fn scroll(&mut self, step: isize) {
-        if self.view == "main"
-            && (self.instrument_open.agents
-                || self.instrument_open.changes
-                || self.instrument_open.threads
-                || self.instrument_open.dreams
-                || self.instrument_open.bridge)
-        {
-            self.instrument_open.scroll = self.instrument_open.scroll.saturating_add_signed(step);
-            return;
-        }
-        let top = match self.view.as_str() {
-            "main" => &mut self.top,
-            "summary" => &mut self.summary_top,
-            "threads" => &mut self.threads_top,
-            _ => return,
-        };
-        *top = top.saturating_add_signed(step);
-    }
-    /// A click on a thread's answers: drop and later are kept in the log; the two asks are typed
-    /// into Claude's prompt, unsent, and kept as sent.
-    fn lost_click(&mut self, act: &Value, col: usize, now: f64) {
-        let pick = array(&act["spans"])
-            .iter()
-            .find(|s| num(&s[0]) <= col as f64 && (col as f64) < num(&s[1]))
-            .map(|s| string(&s[2]).to_owned());
-        let project = threads::project_of(self.session.as_ref());
-        match pick.as_deref() {
-            Some(pick @ ("drop" | "later")) => threads::keep_lost(
-                &self.paths,
-                string(&act["lost"]),
-                pick,
-                now,
-                project.as_deref(),
-                json!({}),
-            ),
-            // the full handoff: the same popup the Monologue opens, with copy draft and enter in
-            // Claude Code
-            Some("open") => self.open_handoff(&act["thread"]),
-            Some(pick @ ("side" | "sub")) => {
-                let agent = send::agent_pane(self.agent.as_deref());
-                let ask = string(&act["asks"][pick]).to_owned();
-                let handoff = (pick == "sub")
-                    .then(|| threads::new_handoff(&self.paths, &self.sid, string(&act["lost"])))
-                    .flatten();
-                let went = match &handoff {
-                    Some((_, envelope)) => send::send_draft_for(
-                        agent.as_deref(),
-                        &format!("{ask}\n{envelope}"),
-                        self.agent.as_deref(),
-                        super::vendor_copy::session_provider(&self.sid),
-                        None,
-                    ),
-                    None => send::send_text(agent.as_deref(), &ask),
-                };
-                self.sent = json!([act["item"], went, now]);
-                if went {
-                    let more = match &handoff {
-                        Some((request, _)) => json!({"how": pick, "request": request}),
-                        None => json!({"how": pick}),
-                    };
-                    threads::keep_lost(
-                        &self.paths,
-                        string(&act["lost"]),
-                        "sent",
-                        now,
-                        project.as_deref(),
-                        more,
-                    );
-                }
-                send::focus_back();
-            }
-            _ => (),
-        }
-    }
 }
+#[path = "pane_actions.rs"]
+mod pane_actions;
+#[cfg(feature = "rune-native")]
+pub use pane_actions::NativeSurface;
 #[path = "pane_arrival.rs"]
 mod pane_arrival;
 #[path = "pane_click.rs"]

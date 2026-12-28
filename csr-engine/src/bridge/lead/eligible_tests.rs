@@ -347,7 +347,7 @@ fn s4_review_stale_fable_usage_vs_newer_haiku_transcript_is_ineligible_and_displ
     };
     let me = crate::bridge::scope::proc_info(std::process::id()).unwrap();
     store::explicit_join(&db, room, &origin, Some((me.pid, me.started_at_us)), now).unwrap();
-    db.note_presence(sid, store::Mode::Interactive, true, now)
+    db.note_verified_human(sid, store::Mode::Interactive, true, now)
         .unwrap();
 
     let mut rec = super::super::new_record(origin.clone(), t0);

@@ -7,20 +7,31 @@
 //! Reflections stay on hnsw_rs. The offline tools live in [`cli`].
 
 pub mod cli;
+pub(crate) mod gemma;
+mod gemma_manifests;
+mod gemma_model;
+mod gemma_queue;
+mod gemma_store;
+mod gemma_window;
+mod gemma_window_schema;
+mod ids;
 pub(crate) mod keepwarm;
 pub mod regen;
+mod regen_rule;
 pub mod retire;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
+
+pub use ids::Ids;
 
 use crate::storage::Storage;
 
@@ -38,6 +49,26 @@ const SCALAR: &str = "f16";
 /// Points handed to a builder thread at a time.
 const ADD_BATCH: usize = 2048;
 const PROGRESS_EVERY: usize = 100_000;
+
+// Nice lowers priority under contention, but still uses an entire idle core.
+// Spread only the automatic graph insertion work over time, targeting a
+// fraction of one core across all builders. No SQLite guard is held here.
+fn regen_pause(work: std::time::Duration, workers: usize, percent: u32) -> std::time::Duration {
+    let factor = 100.0 * workers as f64 / f64::from(percent.max(1));
+    work.mul_f64((factor - 1.).max(0.))
+        .min(std::time::Duration::from_secs(2))
+}
+
+#[cfg(test)]
+#[test]
+fn background_regen_pacing_shares_one_budget() {
+    use std::time::Duration as D;
+    let work = D::from_millis(40);
+    assert_eq!(regen_pause(work, 1, 40), D::from_millis(60));
+    assert_eq!(regen_pause(work, 2, 40), D::from_millis(160));
+    assert_eq!(regen_pause(work, 1, 100), D::ZERO);
+    assert_eq!(regen_pause(D::from_secs(8), 1, 40), D::from_secs(2));
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenManifest {
@@ -171,9 +202,13 @@ fn write_verified_stamp(dir: &Path, manifest: &GenManifest) {
     let Ok(stamp) = current_stamp(dir, manifest) else {
         return;
     };
+    write_stamp(dir, manifest, &stamp);
+}
+
+fn write_stamp(dir: &Path, manifest: &GenManifest, stamp: &VerifiedStamp) {
     let path = stamp_path(dir, &manifest.basename);
     let tmp = tmp_name(&path);
-    if serde_json::to_vec(&stamp)
+    if serde_json::to_vec(stamp)
         .ok()
         .is_some_and(|bytes| std::fs::write(&tmp, bytes).is_ok())
     {
@@ -181,7 +216,7 @@ fn write_verified_stamp(dir: &Path, manifest: &GenManifest) {
     }
 }
 
-fn stamp_is_current(dir: &Path, manifest: &GenManifest) -> bool {
+pub(crate) fn stamp_is_current(dir: &Path, manifest: &GenManifest) -> bool {
     let Some(saved) = std::fs::read(stamp_path(dir, &manifest.basename))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<VerifiedStamp>(&bytes).ok())
@@ -189,6 +224,16 @@ fn stamp_is_current(dir: &Path, manifest: &GenManifest) -> bool {
         return false;
     };
     current_stamp(dir, manifest).is_ok_and(|now| now == saved)
+}
+
+/// Refresh the cached identity only when the verified files stayed unchanged.
+pub(crate) fn verify_serving_files(dir: &Path, manifest: &GenManifest) -> Result<()> {
+    let before = current_stamp(dir, manifest)?;
+    verify_files(dir, manifest)?;
+    if current_stamp(dir, manifest).is_ok_and(|after| after == before) {
+        write_stamp(dir, manifest, &before);
+    }
+    Ok(())
 }
 
 /// Forget that a generation was verified: the next open hashes it again (and
@@ -292,6 +337,15 @@ fn build_family(
     // Rows are stored in table order, which clusters by time and project; adding them in that
     // order made recall swing by about 3 points between builds of the same data. A fixed
     // shuffle removes the clustering from the insertion order. The key stays the row number.
+    let pace = std::env::var("CSR_BACKGROUND_REGEN")
+        .is_ok_and(|v| v == "1")
+        .then(|| {
+            std::env::var("CSR_GEN_CPU_PERCENT")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|p| (1..=100).contains(p))
+                .unwrap_or(40)
+        });
     let order = insertion_order(n);
     let started = Instant::now();
     let next = AtomicUsize::new(0);
@@ -309,14 +363,20 @@ fn build_family(
                     return;
                 }
                 let end = (start + ADD_BATCH).min(n);
-                for &row in &order[start..end] {
-                    let v = &vectors[row * dims..(row + 1) * dims];
-                    if let Err(e) = index.add(row as u64, v) {
-                        stop.store(true, Ordering::Relaxed);
-                        if let Ok(mut slot) = failure.lock() {
-                            slot.get_or_insert_with(|| format!("add row {row}: {e}"));
+                for group in order[start..end].chunks(if pace.is_some() { 64 } else { ADD_BATCH }) {
+                    let t = Instant::now();
+                    for &row in group {
+                        let v = &vectors[row * dims..(row + 1) * dims];
+                        if let Err(e) = index.add(row as u64, v) {
+                            stop.store(true, Ordering::Relaxed);
+                            if let Ok(mut slot) = failure.lock() {
+                                slot.get_or_insert_with(|| format!("add row {row}: {e}"));
+                            }
+                            return;
                         }
-                        return;
+                    }
+                    if let Some(percent) = pace {
+                        std::thread::sleep(regen_pause(t.elapsed(), threads, percent));
                     }
                 }
                 let after = done.fetch_add(end - start, Ordering::Relaxed) + (end - start);
@@ -388,7 +448,7 @@ fn build_family(
 pub struct Generation {
     pub(crate) source: Option<keepwarm::Source>,
     index: Index,
-    ids: Vec<String>,
+    ids: Ids,
     manifest: GenManifest,
 }
 
@@ -405,8 +465,7 @@ impl Generation {
             verify_files(index_dir, manifest)?;
             write_verified_stamp(index_dir, manifest);
         }
-        let text = std::fs::read_to_string(&ids_file)?;
-        let ids: Vec<String> = text.lines().map(str::to_string).collect();
+        let ids = Ids::read(BufReader::new(File::open(&ids_file)?), manifest.count)?;
         if ids.len() != manifest.count {
             bail!(
                 "ids file holds {} ids, manifest says {}",
@@ -450,8 +509,18 @@ impl Generation {
         self.ids.is_empty()
     }
 
-    pub fn ids(&self) -> &[String] {
+    pub fn ids(&self) -> &Ids {
         &self.ids
+    }
+
+    /// Copy the stored vector of id `row` into `out`; `false` when the index
+    /// does not hold it or `out` has another width.
+    pub fn read_vector(&self, row: u32, out: &mut [f32]) -> bool {
+        out.len() == self.manifest.dims
+            && self
+                .index
+                .get::<f32>(u64::from(row), out)
+                .is_ok_and(|found| found == 1)
     }
 
     /// Nearest `k` chunks by cosine, best first. Score is cosine similarity.
@@ -466,11 +535,7 @@ impl Generation {
             .keys
             .iter()
             .zip(found.distances.iter())
-            .filter_map(|(key, dist)| {
-                self.ids
-                    .get(*key as usize)
-                    .map(|id| (id.clone(), 1.0 - *dist))
-            })
+            .filter_map(|(key, dist)| self.ids.get(*key as usize).map(|id| (id, 1.0 - *dist)))
             .collect()
     }
 }
@@ -485,7 +550,7 @@ pub fn read_watermark(storage: &Storage) -> Result<Option<GenManifest>> {
 }
 
 pub fn write_watermark(storage: &Storage, manifest: &GenManifest) -> Result<()> {
-    storage.set_meta(WATERMARK_KEY, &serde_json::to_string(manifest)?)
+    regen_rule::publish(storage, manifest)
 }
 
 // ------------------------------------------------------- episode family
@@ -828,6 +893,7 @@ mod tests {
         let original = std::fs::read(&ids_file).unwrap();
         let mut bad = original.clone();
         bad[0] = b'X';
+        next_clock_tick();
         std::fs::write(&ids_file, &bad).unwrap();
         let err = Generation::open(dir.path(), &m).err().unwrap().to_string();
         assert!(err.contains("blake3"), "{err}");
@@ -854,6 +920,7 @@ mod tests {
         let before = std::fs::metadata(&ids_file).unwrap().modified().unwrap();
         let mut bytes = std::fs::read(&ids_file).unwrap();
         bytes[0] = b'X';
+        next_clock_tick();
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(&ids_file)
@@ -1004,6 +1071,26 @@ mod tests {
     }
 
     #[test]
+    fn non_uuid_lookup_preserves_exact_text_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids = [
+            "2f1e4e2e-e6de-5ac8-b594-813999836bc6".to_owned(),
+            "ep:béta/7".to_owned(),
+            "ep:béta/70".to_owned(),
+        ];
+        let mut vectors = gaussian(ids.len(), 17);
+        vectors.chunks_mut(DIMS).for_each(normalise);
+        let m = build(&vectors, DIMS, &ids, dir.path(), 1, 0, 1).unwrap();
+        let generation = Generation::open(dir.path(), &m).unwrap();
+        let table = generation.ids();
+        assert_eq!(table.row_of("ep:béta/7"), Some(1));
+        assert_eq!(table.row_of("ep:béta/70"), Some(2));
+        assert_eq!(table.row_of("ep:beta/7"), None);
+        assert_eq!(table.row_of("ep:béta"), None);
+        assert_eq!(table.get(1).as_deref(), Some("ep:béta/7"));
+    }
+
+    #[test]
     fn episode_watermark_is_independent_of_chunk_watermark() {
         let storage = Storage::open_memory().unwrap();
         assert!(read_episode_watermark(&storage).unwrap().is_none());
@@ -1049,7 +1136,8 @@ mod tests {
         assert!(out.join("episodes-g1.usearch").exists());
         assert!(!out.join("chunks-g1.usearch").exists());
         let generation = open_episode_generation(&out, &m).unwrap();
-        assert_eq!(generation.ids(), ["ep:a", "ep:b"]);
+        let ids: Vec<String> = generation.ids().iter().collect();
+        assert_eq!(ids, ["ep:a", "ep:b"]);
         assert!(open_episode_generation(
             &out,
             &GenManifest {
@@ -1172,4 +1260,40 @@ mod tests {
         println!("recall_at_10={recall:.4}");
         assert!(recall >= 0.95, "recall_at_10={recall}");
     }
+}
+
+/// Linux stamps files from a coarse clock: two writes in one tick (up to 10 ms)
+/// get the same mtime and ctime, so damage right after a build can hide.
+#[cfg(test)]
+pub(crate) fn next_clock_tick() {
+    std::thread::sleep(std::time::Duration::from_millis(20));
+}
+
+/// Change one byte of a generation file: same inode, same length.
+#[cfg(test)]
+pub(crate) fn damage_in_place(path: &Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[0] ^= 0x01;
+    next_clock_tick();
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "isolated Studio measurement"]
+fn measure_regen_duty_cycle() {
+    let temp = tempfile::tempdir().unwrap();
+    let n = 6000usize;
+    let ids = (0..n).map(|i| format!("row-{i}")).collect::<Vec<_>>();
+    let mut seed = 42u64;
+    let vectors = (0..n * DIMS)
+        .map(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 32) as i32) as f32 / i32::MAX as f32
+        })
+        .collect::<Vec<_>>();
+    let result = build(&vectors, DIMS, &ids, temp.path(), 1, 1, 1).unwrap();
+    assert_eq!(result.count, n);
+    Generation::open(temp.path(), &result).unwrap();
+    eprintln!("graph48 {} {}", result.count, result.usearch_blake3);
 }

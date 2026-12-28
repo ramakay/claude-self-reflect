@@ -221,6 +221,35 @@ fn transcript_rows(input: &HookInput, cwd: &Path) -> Vec<serde_json::Value> {
     rows
 }
 
+/// The snapshot of this session's transcript as it is now, and the key it is filed under. It
+/// needs no store. None: a subagent's compaction, or a transcript with nothing in it.
+pub(super) fn snapshot(input: &HookInput, cwd: &Path) -> Option<(String, String)> {
+    // A subagent's PreCompact carries the PARENT's session id: the snapshot below would
+    // be filed under the parent and feed its next compact recap with the subagent's rows.
+    if let Some(agent_type) = input.subagent() {
+        super::log_subagent_skip("precompact", cwd, &agent_type);
+        return None;
+    }
+    let session_id = input.session_id.as_deref()?;
+    let rows = transcript_rows(input, cwd);
+    if rows.is_empty() {
+        return None;
+    }
+    let (sanitized, _) = crate::import::sanitize_messages_for_search(&rows);
+    let episode = super::stop::extract_episode_from_messages(&sanitized, &rows, session_id, "");
+    let snapshot = CompactSnapshot {
+        anchor_request: episode.anchor_request,
+        anchor: episode.compact_anchor,
+        latest_ask: episode.latest_ask,
+        watermark: episode.watermark,
+        completions: episode.completions,
+        completions_untied: episode.completions_untied,
+        anchor_receipts: episode.anchor_receipts,
+    };
+    let json = serde_json::to_string(&snapshot).ok()?;
+    Some((format!("compact_anchor:{session_id}"), json))
+}
+
 /// Handle the precompact hook.
 /// Always returns Ok(()): a failure here never blocks compaction (E-1 fix).
 pub async fn handle(input: &HookInput, engine: &Engine, cwd: &Path) -> Result<()> {
@@ -229,37 +258,9 @@ pub async fn handle(input: &HookInput, engine: &Engine, cwd: &Path) -> Result<()
     if veto_and_mark(input, engine) {
         return Ok(());
     }
-    // A subagent's PreCompact carries the PARENT's session id: the snapshot below would
-    // be filed under the parent and feed its next compact recap with the subagent's rows.
-    let subagent = input.subagent();
-    if let Some(agent_type) = subagent.as_deref() {
-        super::log_subagent_skip("precompact", cwd, agent_type);
-    }
-    if let Some(session_id) = input.session_id.as_deref().filter(|_| subagent.is_none()) {
-        let rows = transcript_rows(input, cwd);
-        if !rows.is_empty() {
-            let (sanitized, _) = crate::import::sanitize_messages_for_search(&rows);
-            let episode =
-                super::stop::extract_episode_from_messages(&sanitized, &rows, session_id, "");
-            let snapshot = CompactSnapshot {
-                anchor_request: episode.anchor_request,
-                anchor: episode.compact_anchor,
-                latest_ask: episode.latest_ask,
-                watermark: episode.watermark,
-                completions: episode.completions,
-                completions_untied: episode.completions_untied,
-                anchor_receipts: episode.anchor_receipts,
-            };
-            let saved = serde_json::to_string(&snapshot)
-                .map_err(anyhow::Error::from)
-                .and_then(|json| {
-                    engine
-                        .storage()
-                        .set_meta(&format!("compact_anchor:{session_id}"), &json)
-                });
-            if let Err(error) = saved {
-                eprintln!("CSR: compact anchor refresh failed (non-fatal): {error}");
-            }
+    if let Some((key, json)) = snapshot(input, cwd) {
+        if let Err(error) = engine.storage().set_meta(&key, &json) {
+            eprintln!("CSR: compact anchor refresh failed (non-fatal): {error}");
         }
     }
 

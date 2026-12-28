@@ -5,12 +5,14 @@ pub mod assertions;
 pub mod chunk_binding;
 pub(crate) mod chunk_keyword;
 pub mod codegraph;
+mod csr_text;
 pub mod dream_attribution;
 pub mod dream_backfill;
 pub mod dream_clusters;
 pub mod dream_delivery;
 pub mod dream_items;
 pub mod dream_report;
+pub(crate) mod echo_sources;
 pub(crate) mod embedding_changes;
 pub mod handoff_marker;
 pub mod identifier_postings;
@@ -21,7 +23,10 @@ pub mod legacy_frontier;
 pub mod migrations;
 pub mod queries;
 pub mod queued_prompts;
+mod read_cache;
 pub mod recap_feeds;
+pub(crate) mod role_lookup8;
+pub mod setup;
 pub mod sidechain_provenance;
 pub mod status_pool;
 pub mod trained_rerank;
@@ -34,6 +39,8 @@ pub mod witness_verdicts;
 pub use queries::{
     NarrativeUsageRow, NarrativeUsageSummary, RatificationScoreRow, ResolutionEntry,
 };
+use read_cache::read_path_pragmas;
+pub use read_cache::{set_read_cache_kib, DEFAULT_READ_CACHE_KIB, MCP_READ_CACHE_KIB};
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -43,59 +50,16 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::import::{ConversationChunk, CsrSuppressionStats};
 
-/// Page cache and memory-mapped reads for a multi-GB database. SQLite's
-/// defaults (a 2 MB cache, no mmap) turn every prompt render into a stream of
-/// `pread` calls: sampled live 2026-10-11, the render's samples sat mostly in
-/// `readDbPage`, and at background priority each read is throttled. Measured
-/// on a replay of 104 prompts at `taskpolicy -b nice -n 10` (8.3 GB copy):
-/// warm p50/p95 155/354 ms with the defaults, 96/257 ms with the 64 MiB cache,
-/// 92/236 ms with mmap added. The cache is a ceiling, filled only by pages a
-/// connection reads; mmap pages are clean, file-backed and shared with the OS
-/// page cache, so they count toward RSS but not the dirty footprint. The mmap
-/// value is the bundled SQLite's own ceiling (`SQLITE_MAX_MMAP_SIZE`
-/// 0x7fff0000), so the first ~2 GiB of the file are mapped and the rest is
-/// read through the cache.
 /// How long a storage connection waits for another writer before SQLITE_BUSY.
 pub(crate) const DEFAULT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Page cache ceiling for processes that render prompts or serve search from
-/// their own connections (hooks, a non-proxied server; the daemon sets less).
-pub const DEFAULT_READ_CACHE_KIB: i64 = 65_536;
-/// Page cache ceiling for a daemon-proxied MCP server. Its reads are a few FTS
-/// and chunk lookups per tool call, and the 64 MiB ceiling fills on a 12 GB
-/// database past the 2 GiB map: measured 2026-11-09 on the live database, 20
-/// audit queries through the daemon, 2 runs each, footprint after the queries
-/// 209/280 MB at 64 MiB, 147/187 at 16 MiB, 89/88 at 2 MiB; p50 735/717 vs
-/// 765/784 ms, p95 1042/965 vs 930/1106 ms. With one server per session the
-/// cache was the largest share of the fleet.
-pub const MCP_READ_CACHE_KIB: i64 = 2_048;
-static READ_CACHE_KIB: std::sync::atomic::AtomicI64 =
-    std::sync::atomic::AtomicI64::new(DEFAULT_READ_CACHE_KIB);
-
-/// Set the page cache ceiling for connections this process opens from now on.
-/// `CSR_SQLITE_CACHE_KIB` (a positive KiB count) still wins over it.
-pub fn set_read_cache_kib(kib: i64) {
-    READ_CACHE_KIB.store(kib.max(1), std::sync::atomic::Ordering::Relaxed);
-}
-
-fn read_path_pragmas() -> String {
-    let from_env = std::env::var("CSR_SQLITE_CACHE_KIB")
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .filter(|kib| *kib > 0);
-    read_path_pragmas_for(
-        from_env.unwrap_or_else(|| READ_CACHE_KIB.load(std::sync::atomic::Ordering::Relaxed)),
-    )
-}
-
-fn read_path_pragmas_for(cache_kib: i64) -> String {
-    format!("PRAGMA cache_size=-{cache_kib}; PRAGMA mmap_size=2147418112;")
-}
 
 /// SQLite storage with FTS5 for full-text search.
 /// Thread-safe via Mutex around the Connection.
 pub struct Storage {
     conn: GuardedConnection,
+    /// Process-unique identity of this open store and its explicitly derived
+    /// reader lanes. Addresses can be reused immediately after a store closes.
+    cache_identity: u64,
     keyword_cache: chunk_keyword::KeywordCache,
     /// Frame terms measured over this store's reflections (see
     /// `injection::specificity`), with when they were measured.
@@ -104,6 +68,12 @@ pub struct Storage {
     /// processes. The prompt lane never writes: a write waits behind the
     /// daemon's transactions, and the lane's mutex is the render's.
     vocabulary_writes: bool,
+}
+
+fn next_cache_identity() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// v3: the count means CSR text labeled by the grammar detector, not text
@@ -349,6 +319,10 @@ impl std::ops::DerefMut for LockedConnection<'_> {
 }
 
 impl Storage {
+    pub(crate) fn cache_identity(&self) -> u64 {
+        self.cache_identity
+    }
+
     pub(crate) fn try_operation_lock(
         &self,
     ) -> Result<Option<Option<crate::maintenance::SharedLock>>> {
@@ -421,31 +395,10 @@ impl Storage {
             Some(lock) => lock.operation(data_dir)?,
             None => crate::maintenance::shared(data_dir)?,
         };
-        let conn = crate::private_files::open_db(path)?;
-        // foreign_keys=ON is explicit, not build-flag-dependent (Codex MEDIUM):
-        // makes the declared chunk_provenance FK enforced deterministically.
-        //
-        // recursive_triggers=ON is what keeps `chunks_fts` honest under REPLACE.
-        // The index is external-content and maintained by AFTER INSERT/UPDATE/DELETE
-        // triggers on `chunks`; SQLite fires the DELETE trigger for the row that
-        // REPLACE conflict-resolution removes ONLY when this pragma is on. With it
-        // off, an `INSERT OR REPLACE INTO chunks` strands the old document in the
-        // index at a rowid nothing owns — the exact defect that grew this index to
-        // 10.4M orphan rows, and one that `integrity-check` does not report. The
-        // production write path is an upsert and no longer does that; this pragma is
-        // the guard against the next writer that reaches for REPLACE.
-        // busy_timeout first: switching a rollback-journal database to WAL takes
-        // an exclusive lock, and without a busy wait a concurrent first open
-        // fails at once with "database is locked".
-        conn.execute_batch(
-            &format!(
-                "PRAGMA busy_timeout={}; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;",
-                DEFAULT_BUSY_TIMEOUT.as_millis()
-            ),
-        )?;
-        conn.execute_batch(&read_path_pragmas())?;
-        migrations::run(&conn)?;
+        // Its pragmas, and the migrations by one program at a time.
+        let conn = setup::open(path)?;
         Ok(Self {
+            cache_identity: next_cache_identity(),
             conn: GuardedConnection {
                 inner: Mutex::new(conn),
                 data_dir: Some(data_dir.to_path_buf()),
@@ -522,6 +475,7 @@ impl Storage {
         )?;
         conn.execute_batch(&read_path_pragmas())?;
         Ok(Some(Self {
+            cache_identity: self.cache_identity,
             conn: GuardedConnection {
                 inner: Mutex::new(conn),
                 data_dir,
@@ -540,6 +494,7 @@ impl Storage {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
         Ok(Self {
+            cache_identity: next_cache_identity(),
             conn: GuardedConnection {
                 inner: Mutex::new(conn),
                 data_dir: None,
@@ -557,6 +512,7 @@ impl Storage {
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;")?;
         migrations::run(&conn)?;
         Ok(Self {
+            cache_identity: next_cache_identity(),
             conn: GuardedConnection {
                 inner: Mutex::new(conn),
                 data_dir: None,
@@ -742,7 +698,26 @@ impl Storage {
         evidence: &[crate::provenance::ChunkEvidence],
     ) -> Result<usize> {
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        queries::replace_backfill_evidence_batch(&conn, evidence)
+        queries::replace_backfill_evidence_batch(&conn, evidence, sidechain_provenance::relink)
+    }
+
+    /// [`Self::replace_backfill_evidence_batch`] for the daemon's few rows: what follows from them
+    /// is worked out for their conversations and those that came from them. For the whole store
+    /// that reads every chunk and every receipt, with the write lock held.
+    pub(crate) fn replace_backfill_evidence_of_few(
+        &self,
+        evidence: &[crate::provenance::ChunkEvidence],
+    ) -> Result<usize> {
+        let of: std::collections::BTreeSet<String> = evidence
+            .iter()
+            .flat_map(|chunk| &chunk.events)
+            .map(|event| event.conversation_id.clone())
+            .collect();
+        let of: Vec<String> = of.into_iter().collect();
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        queries::replace_backfill_evidence_batch(&conn, evidence, |tx| {
+            sidechain_provenance::relink_conversations(tx, &of)
+        })
     }
 
     pub fn provenance_tier_histogram(&self) -> Result<Vec<(crate::provenance::TrustTier, i64)>> {
@@ -1378,94 +1353,6 @@ impl Storage {
         queries::count_conversations(&conn)
     }
 
-    /// Every conversation and chunk the CSR text detector labels, over the
-    /// whole population. Reads chunk text, source and author only: no evidence
-    /// tables and no source transcript. A chunk with none of the formatters'
-    /// openings skips the detector; plans, Codex rollouts and pure tool output
-    /// are never labeled (they quote CSR, they are not it).
-    pub fn contamination_census(&self) -> Result<ContaminationCensus> {
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let mut statement = conn.prepare(
-            "SELECT c.conversation_id, c.source, c.content, p.author
-             FROM chunks c LEFT JOIN chunk_provenance p ON p.chunk_id = c.id
-             ORDER BY c.conversation_id, c.rowid",
-        )?;
-        let mut census = ContaminationCensus::default();
-        let mut current = String::new();
-        let mut first_reason: Option<crate::import::contamination::ContaminationReason> = None;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let conversation = row.get_ref(0)?.as_str()?;
-            if conversation != current {
-                if let Some(reason) = first_reason.take() {
-                    census
-                        .conversations
-                        .push((current.clone(), reason.as_str().to_string()));
-                }
-                current = conversation.to_string();
-                census.total_conversations += 1;
-            }
-            let content = row.get_ref(2)?.as_str()?;
-            if !crate::import::contamination::could_contain_emission(content) {
-                continue;
-            }
-            let source = row.get::<_, Option<String>>(1)?;
-            let author = row
-                .get::<_, Option<String>>(3)?
-                .and_then(|author| author.parse::<crate::provenance::Speaker>().ok());
-            if !crate::import::contamination::labelable(source.as_deref(), author) {
-                continue;
-            }
-            if let Some(reason) = crate::import::contamination::first_reason(content) {
-                census.chunks += 1;
-                first_reason.get_or_insert(reason);
-            }
-        }
-        if let Some(reason) = first_reason.take() {
-            census
-                .conversations
-                .push((current, reason.as_str().to_string()));
-        }
-        Ok(census)
-    }
-
-    /// The conversations the census labels, with the first reason: what the
-    /// status badge counts and the scrub plan lists.
-    pub fn contaminated_conversations(&self) -> Result<Vec<(String, String)>> {
-        Ok(self.contamination_census()?.conversations)
-    }
-
-    pub fn refresh_contamination_cache(&self) -> Result<ContaminationMeasurement> {
-        let census = self.contamination_census()?;
-        let total_conversations = census.total_conversations;
-        let conversations = census.conversations.len();
-        let pct = if total_conversations == 0 {
-            0.0
-        } else {
-            conversations as f64 / total_conversations as f64 * 100.0
-        };
-        let measurement = ContaminationMeasurement {
-            conversations,
-            chunks: census.chunks,
-            total_conversations,
-            pct,
-            last_measured: chrono::Utc::now().to_rfc3339(),
-        };
-        if !self.with_connection(|conn| Ok(conn.is_readonly("main")?))? {
-            self.set_meta(
-                CONTAMINATION_META_KEY,
-                &serde_json::to_string(&measurement)?,
-            )?;
-        }
-        Ok(measurement)
-    }
-
-    pub fn cached_contamination(&self) -> Result<Option<ContaminationMeasurement>> {
-        self.get_meta(CONTAMINATION_META_KEY)?
-            .map(|json| serde_json::from_str(&json).map_err(Into::into))
-            .transpose()
-    }
-
     pub fn count_projects(&self) -> Result<usize> {
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
         queries::count_projects(&conn)
@@ -2015,6 +1902,7 @@ impl Storage {
         queries::mark_file_imported(&conn, path, chunks)
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_file_imported_with_suppression(
         &self,
         path: &Path,
@@ -2025,8 +1913,7 @@ impl Storage {
         queries::mark_file_imported_with_suppression(&mut conn, path, chunks, suppression)
     }
 
-    /// Record credential redactions for an aux-adapter `import_state` row. See
-    /// `queries::record_secrets_redacted`.
+    /// Record credential redactions for an aux-adapter `import_state` row.
     pub(crate) fn record_secrets_redacted(
         &self,
         file_key: &str,
@@ -3122,6 +3009,7 @@ impl Storage {
 
 #[cfg(test)]
 mod tests {
+    use super::read_cache::read_path_pragmas_for;
     use super::*;
 
     #[test]

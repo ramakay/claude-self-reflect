@@ -18,7 +18,7 @@
 //! subscription, `events_lost`, an EOF, or a line too long to be herdr's drops the thread back to
 //! plain polling, and it reconnects with a growing wait. Nothing it does can block or panic the
 //! pane: the work is on its own thread, and leaving does not wait for it.
-use super::send;
+use super::{bell, send};
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, ErrorKind, Write},
@@ -35,8 +35,11 @@ use std::{
 /// The wait before the first reconnect, and the most it grows to.
 const RETRY: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(10);
-/// How long a read waits before the thread looks at its stop flag.
+/// How long a snapshot read waits before the thread checks its stop flag and deadline.
 const TICK: Duration = Duration::from_millis(250);
+// A blocked subscription read wakes as soon as an event arrives. Only the idle stop-flag
+// check needs a timer; it need not wake four times per second.
+const EVENT_IDLE: Duration = Duration::from_secs(1);
 const IO_LIMIT: Duration = Duration::from_secs(2);
 
 /// The longest line read from herdr. A snapshot of a big session is far below it; a stream that
@@ -53,6 +56,39 @@ pub fn config(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The layout is a read-only socket request. The CLI is still used if the local API is absent or
+/// cannot say, so older herdr releases and installations without a socket work as before.
+pub(super) fn pane_layout(pane: &str) -> Option<String> {
+    let socket = config(|name| std::env::var(name).ok())?;
+    pane_layout_at(&socket, pane)
+}
+
+fn pane_layout_at(socket: &Path, pane: &str) -> Option<String> {
+    const LIMIT: Duration = Duration::from_millis(150);
+    let stream = UnixStream::connect(socket).ok()?;
+    stream.set_read_timeout(Some(LIMIT)).ok()?;
+    stream.set_write_timeout(Some(LIMIT)).ok()?;
+    let request = json!({"id":"csr-layout", "method":"pane.layout", "params":{"pane_id":pane}});
+    (&stream)
+        .write_all(format!("{request}\n").as_bytes())
+        .ok()?;
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    let until = Instant::now() + LIMIT;
+    loop {
+        match read_some(&mut reader, &mut line).ok()? {
+            Got::Line => break,
+            Got::Part if Instant::now() < until => (),
+            _ => return None,
+        }
+    }
+    let value: Value = serde_json::from_slice(&line).ok()?;
+    if value["id"] != "csr-layout" || !value["result"]["layout"].is_object() {
+        return None;
+    }
+    String::from_utf8(line).ok()
+}
+
 #[derive(Default)]
 struct Shared {
     status: AtomicBool,
@@ -60,7 +96,36 @@ struct Shared {
     working: AtomicBool,
     gone: AtomicBool,
     stop: AtomicBool,
+    /// The tab herdr brought to the front, until `take_focus` hands it on, and the last one known.
+    focus: std::sync::Mutex<Front>,
 }
+#[derive(Default)]
+struct Front {
+    fresh: Option<String>,
+    known: Option<String>,
+}
+impl Shared {
+    fn front(&self, tab: &str) {
+        if let Ok(mut front) = self.focus.lock() {
+            front.fresh = Some(tab.to_owned());
+            front.known = Some(tab.to_owned());
+        }
+        bell::ring();
+    }
+    /// The same from a snapshot: a panel can start while another tab is in front, and a switch
+    /// can be missed. Only news is handed on.
+    fn look_at_front(&self, seen: Option<&Value>) {
+        let Some(tab) = seen.and_then(|seen| seen["focused_tab_id"].as_str()) else {
+            return;
+        };
+        let known = |front: &Front| front.known.as_deref() == Some(tab);
+        if !self.focus.lock().is_ok_and(|front| known(&front)) {
+            self.front(tab);
+        }
+    }
+}
+/// How often the tab in front is asked for, besides what herdr tells.
+const LOOK_AT_FRONT: Duration = Duration::from_secs(60);
 
 pub struct Watcher {
     shared: Arc<Shared>,
@@ -121,9 +186,13 @@ impl Watcher {
     pub fn take_status(&self) -> bool {
         self.shared.status.swap(false, Ordering::Relaxed)
     }
+    /// The tab that came to the front since the last call: a switch of tabs or of workspaces.
+    pub fn take_focus(&self) -> Option<String> {
+        self.shared.focus.lock().ok()?.fresh.take()
+    }
 }
 impl Drop for Watcher {
-    /// The thread sees the flag within a tick and ends on its own: leaving does not wait for a
+    /// The thread sees the flag within an idle read and ends on its own: leaving does not wait for a
     /// herdr that is slow to answer.
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
@@ -138,6 +207,7 @@ fn subscription(agent: Option<&str>) -> String {
     }
     subscriptions.push(json!({ "type": "pane.closed" }));
     subscriptions.push(json!({ "type": "pane.exited" }));
+    subscriptions.push(json!({ "type": "tab.focused" }));
     json!({
         "id": "csr",
         "method": "events.subscribe",
@@ -203,14 +273,19 @@ fn session(
     still_there: &dyn Fn(&str) -> bool,
 ) -> std::io::Result<bool> {
     let stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(TICK))?;
+    stream.set_read_timeout(Some(EVENT_IDLE))?;
     stream.set_write_timeout(Some(IO_LIMIT))?;
     (&stream).write_all(format!("{}\n", subscription(agent)).as_bytes())?;
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
     let mut started = false;
     let mut garbage = 0;
+    let mut looked = Instant::now();
     while !shared.stop.load(Ordering::Relaxed) {
+        if started && looked.elapsed() >= LOOK_AT_FRONT {
+            looked = Instant::now();
+            shared.look_at_front(snapshot(shared, socket).as_ref());
+        }
         match read_some(&mut reader, &mut line) {
             Ok(Got::End) => return Ok(started),
             Ok(Got::Part) => (),
@@ -229,7 +304,9 @@ fn session(
                     started = true;
                     // The stream does not replay what happened while there was none: read the
                     // layout once now, after the subscription so nothing falls between.
-                    if agent_pane_missing(shared, socket, agent, still_there) {
+                    let seen = snapshot(shared, socket);
+                    shared.look_at_front(seen.as_ref());
+                    if agent_pane_missing(seen.as_ref(), agent, still_there) {
                         shared.gone.store(true, Ordering::Relaxed);
                         return Ok(started);
                     }
@@ -263,44 +340,46 @@ const SNAPSHOT_LIMIT: Duration = Duration::from_secs(4);
 /// the pane under another id either: closed or exited (herdr drops a pane that ends) while no
 /// event reached us. Unreadable, or no agent to look for, is not missing.
 fn agent_pane_missing(
-    shared: &Shared,
-    socket: &Path,
+    seen: Option<&Value>,
     agent: Option<&str>,
     still_there: &dyn Fn(&str) -> bool,
 ) -> bool {
     let Some(agent) = agent else {
         return false;
     };
-    let read = || -> Option<bool> {
-        let stream = UnixStream::connect(socket).ok()?;
-        stream.set_read_timeout(Some(TICK)).ok()?;
-        stream.set_write_timeout(Some(IO_LIMIT)).ok()?;
-        (&stream)
-            .write_all(b"{\"id\":\"csr-snapshot\",\"method\":\"session.snapshot\",\"params\":{}}\n")
-            .ok()?;
-        let mut reader = BufReader::new(stream);
-        let mut line = Vec::new();
-        let until = Instant::now() + SNAPSHOT_LIMIT;
-        loop {
-            if shared.stop.load(Ordering::Relaxed) || Instant::now() >= until {
-                return None;
-            }
-            match read_some(&mut reader, &mut line) {
-                Ok(Got::Line) => break,
-                Ok(Got::Part) => (),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                    ) => {}
-                Ok(Got::End) | Err(_) => return None,
-            }
+    let panes = seen.and_then(|seen| seen["panes"].as_array());
+    panes.is_some_and(|panes| !panes.iter().any(|pane| pane["pane_id"] == agent))
+        && !still_there(agent)
+}
+
+/// What herdr has now: its panes, and the tab in front. None: unreadable.
+fn snapshot(shared: &Shared, socket: &Path) -> Option<Value> {
+    let stream = UnixStream::connect(socket).ok()?;
+    stream.set_read_timeout(Some(TICK)).ok()?;
+    stream.set_write_timeout(Some(IO_LIMIT)).ok()?;
+    (&stream)
+        .write_all(b"{\"id\":\"csr-snapshot\",\"method\":\"session.snapshot\",\"params\":{}}\n")
+        .ok()?;
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    let until = Instant::now() + SNAPSHOT_LIMIT;
+    loop {
+        if shared.stop.load(Ordering::Relaxed) || Instant::now() >= until {
+            return None;
         }
-        let value: Value = serde_json::from_slice(&line).ok()?;
-        let panes = value["result"]["snapshot"]["panes"].as_array()?;
-        Some(!panes.iter().any(|pane| pane["pane_id"] == agent))
-    };
-    read().unwrap_or(false) && !still_there(agent)
+        match read_some(&mut reader, &mut line) {
+            Ok(Got::Line) => break,
+            Ok(Got::Part) => (),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Ok(Got::End) | Err(_) => return None,
+        }
+    }
+    let mut value: Value = serde_json::from_slice(&line).ok()?;
+    Some(value["result"]["snapshot"].take())
 }
 
 /// True when the agent pane is gone.
@@ -314,11 +393,18 @@ fn event(shared: &Shared, value: &Value, agent: Option<&str>) -> bool {
                 Ordering::Relaxed,
             );
             shared.status.store(true, Ordering::Relaxed);
+            bell::ring();
             false
         }
         "pane_closed" | "pane_exited" if pane.is_some() && pane == agent => {
             shared.gone.store(true, Ordering::Relaxed);
             true
+        }
+        "tab_focused" => {
+            if let Some(tab) = value["data"]["tab_id"].as_str() {
+                shared.front(tab);
+            }
+            false
         }
         _ => false,
     }
@@ -328,6 +414,40 @@ fn event(shared: &Shared, value: &Value, agent: Option<&str>) -> bool {
 mod tests {
     use super::*;
     use std::{collections::VecDeque, io::Read, os::unix::net::UnixListener, sync::Mutex};
+
+    #[test]
+    fn layout_reads_the_live_socket_without_a_cli_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let worker = thread::spawn(move || {
+            for width in [64, 120] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                BufReader::new(&conn).read_line(&mut request).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&request).unwrap(),
+                    json!({"id":"csr-layout", "method":"pane.layout", "params":{"pane_id":"p1"}})
+                );
+                writeln!(
+                    conn,
+                    "{}",
+                    json!({"id":"csr-layout", "result":{"layout":{"area":{"width":width}}}})
+                )
+                .unwrap();
+            }
+        });
+        for width in [64, 120] {
+            let answer = pane_layout_at(&path, "p1").unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&answer).unwrap()["result"]["layout"]["area"]
+                    ["width"],
+                width
+            );
+        }
+        worker.join().unwrap();
+        assert!(pane_layout_at(&dir.path().join("missing"), "p1").is_none());
+    }
 
     /// A herdr that answers on a socket; the events of the subscription are the lines the test
     /// pushes.
@@ -412,7 +532,7 @@ mod tests {
             let answer = match panes.lock().unwrap().clone() {
                 Some(panes) => json!({ "id": request["id"], "result": {
                     "type": "session_snapshot",
-                    "snapshot": { "panes": panes.iter()
+                    "snapshot": { "focused_tab_id": "w1:t9", "panes": panes.iter()
                         .map(|p| json!({ "pane_id": p, "tab_id": "w1:t1" })).collect::<Vec<_>>() },
                 }}),
                 None => json!({ "id": request["id"], "error": { "code": "unavailable" } }),
@@ -508,6 +628,7 @@ mod tests {
                     { "type": "pane.agent_status_changed", "pane_id": "w1:p2" },
                     { "type": "pane.closed" },
                     { "type": "pane.exited" },
+                    { "type": "tab.focused" },
                 ]},
             })
         );
@@ -524,6 +645,32 @@ mod tests {
         fake.push(json!({ "event": "pane.agent_status_changed", "data": { "pane_id": "w1:p2" } }));
         assert!(until(|| watch.take_status()));
         assert!(!watch.take_status(), "once");
+    }
+
+    #[test]
+    fn the_tab_that_comes_to_the_front_is_told_once() {
+        let fake = Fake::new();
+        let watch = watch(&fake);
+        // The one in front at the start: no event tells of it.
+        assert!(until(|| watch.take_focus().as_deref() == Some("w1:t9")));
+        assert_eq!(watch.take_focus(), None);
+        // Asked again, the same one is no news.
+        let front = json!({ "focused_tab_id": "w1:t9" });
+        watch.shared.look_at_front(Some(&front));
+        assert_eq!(watch.take_focus(), None);
+        for tab in ["w1:t2", "w1:t1"] {
+            fake.push(json!({ "event": "tab_focused",
+                "data": { "type": "tab_focused", "tab_id": tab, "workspace_id": "w1" } }));
+            assert!(
+                until(|| watch.take_focus().as_deref() == Some(tab)),
+                "{tab}"
+            );
+        }
+        assert_eq!(watch.take_focus(), None);
+        // A switch that was missed: the next look finds it.
+        watch.shared.look_at_front(Some(&front));
+        assert_eq!(watch.take_focus().as_deref(), Some("w1:t9"));
+        assert!(!watch.agent_gone());
     }
 
     #[test]

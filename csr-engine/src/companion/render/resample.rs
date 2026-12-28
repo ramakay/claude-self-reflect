@@ -64,6 +64,49 @@ fn clamp(a: f32, min: f32, max: f32) -> f32 {
     }
 }
 
+thread_local! {
+    static UNSEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+pub(crate) fn page_unseen() -> bool {
+    UNSEEN.with(std::cell::Cell::get)
+}
+/// Draw a page nobody sees: another view shows its facts and takes its click rows, so its
+/// picture comes out empty instead of being fitted to the pane.
+#[cfg(feature = "rune-native")]
+pub fn unseen_page<T>(unseen: bool, draw: impl FnOnce() -> T) -> T {
+    let before = UNSEEN.with(|u| u.replace(unseen));
+    let out = draw();
+    UNSEEN.with(|u| u.set(before));
+    out
+}
+/// The pixels of a page nobody sees, `None` for one that is seen. The same ones for every draw of
+/// a size: they are megabytes, and a holder that compares them sees that nothing changed.
+#[cfg(feature = "rune-native")]
+pub(crate) fn unseen_pixels(width: u32, height: u32) -> Option<std::sync::Arc<[u8]>> {
+    use std::{cell::RefCell, sync::Arc};
+    thread_local! {
+        static EMPTY: RefCell<Arc<[u8]>> = RefCell::new(Arc::from([]));
+    }
+    if !page_unseen() {
+        return None;
+    }
+    let bytes = width as usize * height as usize * 4;
+    Some(EMPTY.with_borrow_mut(|empty| {
+        if empty.len() != bytes {
+            *empty = vec![0; bytes].into();
+        }
+        empty.clone()
+    }))
+}
+/// The page's canvas fitted to the pane.
+pub fn fit_page(src: &[u8], from: (u32, u32), to: (u32, u32)) -> Option<RgbaImage> {
+    if page_unseen() {
+        // Laid over the backdrop next, where a clear page of the full size takes milliseconds.
+        return Some(RgbaImage::new(0, 0));
+    }
+    lanczos3_resize(src, from, to)
+}
+
 /// Resize RGBA with Lanczos3, using one row of `f32` scratch space.
 pub fn lanczos3_resize(
     src: &[u8],

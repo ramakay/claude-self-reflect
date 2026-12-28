@@ -5,18 +5,7 @@ use super::*;
 pub fn acts(c: &Composition, cols: usize) -> BTreeMap<usize, Value> {
     let mut out = BTreeMap::new();
     if c.dream.state == Batch::Ready {
-        let send = crate::companion::send::closed_send(
-            &format!(
-                "Self-Reflect's dreamer asked this while you worked, quoted: “{}” Its reasoning:",
-                crate::companion::send::straight(string(&c.dream.top["line"]))
-            ),
-            &format!(
-                "{}. {}",
-                string(&c.dream.top["title"]),
-                string(&c.dream.top["text"])
-            ),
-            crate::companion::app::dreamer::text::SEND_PANE_QUOTED,
-        );
+        let send = crate::companion::send::dream_draft(&c.dream.top);
         let row = text::wrap(&format!("☾ {}", c.question()), cols.max(1), 1000).len()
             + usize::from(!meta(c).is_empty());
         out.insert(row,json!({"key":format!("dream:{}",string(&c.dream.top["id"])),"dream":c.dream.top["id"],"send":send,

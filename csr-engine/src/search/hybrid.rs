@@ -151,6 +151,18 @@ pub fn collapse_to_sessions_by(
     class_of: impl Fn(&str) -> u8,
     k: usize,
 ) -> Vec<String> {
+    collapse_ranked_sessions(chunk_lists, session_of, class_of, k, false)
+}
+
+/// With distinct ranks, a session uses one place in each lane, regardless
+/// of how many sibling chunks precede the next session's first eligible hit.
+pub(crate) fn collapse_ranked_sessions(
+    chunk_lists: &[(&[String], f64)],
+    session_of: impl Fn(&str) -> String,
+    class_of: impl Fn(&str) -> u8,
+    k: usize,
+    distinct_ranks: bool,
+) -> Vec<String> {
     let mut session_cache: HashMap<&str, String> = HashMap::new();
     let mut first_seen: Vec<&str> = Vec::new();
     let mut chunk_score: HashMap<&str, f64> = HashMap::new();
@@ -213,15 +225,21 @@ pub fn collapse_to_sessions_by(
 
     // Ordered, so a session's channel terms always add up in list order.
     let mut best_rank: BTreeMap<(usize, &str), usize> = BTreeMap::new();
+    let mut next_rank = vec![0; chunk_lists.len()];
     for (index, rank, id) in placements {
         let session = session_cache[id].as_str();
         if class[id] != session_class[session] {
             continue;
         }
-        best_rank
-            .entry((index, session))
-            .and_modify(|best| *best = (*best).min(rank))
-            .or_insert(rank);
+        best_rank.entry((index, session)).or_insert_with(|| {
+            let position = if distinct_ranks {
+                next_rank[index]
+            } else {
+                rank
+            };
+            next_rank[index] += 1;
+            position
+        });
     }
     let mut session_score: HashMap<&str, f64> = HashMap::new();
     for ((index, session), rank) in &best_rank {
@@ -261,6 +279,44 @@ pub fn keyword_chunk_hits_strict(
     family_projects: Option<Vec<&str>>,
 ) -> anyhow::Result<KeywordChunkHits> {
     keyword_windows(storage, query, fetch, family_projects, true)
+}
+
+/// The hits of [`keyword_chunk_hits`] at `fetch`, and the ids of the first
+/// `depth` rows of the same ranking, best first. `None` when the deep read
+/// failed; the caller then reads the plain windows.
+pub(crate) fn keyword_chunk_hits_deep(
+    storage: &Storage,
+    query: &str,
+    fetch: usize,
+    depth: usize,
+    family_projects: Option<&[&str]>,
+) -> anyhow::Result<Option<(KeywordChunkHits, Vec<String>)>> {
+    let family = family_projects.map(|projects| {
+        let mut projects = projects.to_vec();
+        projects.sort_unstable();
+        projects.dedup();
+        projects
+    });
+    let mut windows = match storage.recall_fts_deep(query, fetch, depth, family.as_deref()) {
+        Ok(windows) => windows,
+        Err(e) if crate::storage::chunk_keyword::is_interrupt(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let mut ranked: Vec<(f64, &str)> = windows
+        .iter()
+        .flatten()
+        .map(|(chunk, _, bm25)| (*bm25, chunk.id.as_str()))
+        .collect();
+    ranked.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let deep = ranked
+        .into_iter()
+        .take(depth)
+        .map(|(_, id)| id.to_owned())
+        .collect();
+    for window in &mut windows {
+        window.truncate(fetch);
+    }
+    Ok(Some((assemble_keyword_hits(windows, fetch), deep)))
 }
 
 fn keyword_windows(
@@ -308,6 +364,9 @@ fn assemble_keyword_hits(
         window_full |= window.len() == fetch;
         hits.extend(window);
     }
+    // A family's windows are one search: together they can hold `fetch` rows of
+    // the reduced expression while each is short, and a wider read finds more.
+    window_full |= hits.len() >= fetch;
     hits.sort_by(|left, right| {
         left.2
             .total_cmp(&right.2)
@@ -514,6 +573,17 @@ mod tests {
 
     fn session_by_prefix(id: &str) -> String {
         id.split(':').next().unwrap_or(id).to_string()
+    }
+
+    #[test]
+    fn distinct_ranks_keep_siblings_from_diluting_the_next_session() {
+        let semantic = ids(&["a:1", "a:2", "a:3", "b:1"]);
+        let lexical = ids(&["b:1", "a:1"]);
+        let lists: [(&[String], f64); 2] = [(&semantic, 1.0), (&lexical, 1.5)];
+        let legacy = collapse_to_sessions(&lists, session_by_prefix, RRF_K);
+        let dense = collapse_ranked_sessions(&lists, session_by_prefix, |_| 0, RRF_K, true);
+        assert_eq!(legacy, ids(&["a:1", "b:1"]));
+        assert_eq!(dense, ids(&["b:1", "a:1"]));
     }
 
     #[test]

@@ -1,9 +1,9 @@
-//! Whether dreams learn: what became of the dreams each reader (Claude or Neon) made, over 7 and
-//! 30 days, counted from the dream log's `dream` and `answer` rows.
+//! What became of the dreams each reader made over 7 and 30 days, counted from the dream log's
+//! `dream` and `answer` rows.
 //!
 //! One rule keeps the counts honest: a dream counts once, in the window of the time it was made
-//! (`at`, seconds), under the reader that made it (`reader: "neon"`, else Claude). Its answer rows
-//! are joined by `id`, whenever they were written, so `offered >= sent >= built` always holds.
+//! (`at`, seconds), under the reader that made it. Its answer rows are joined by `id`, whenever
+//! they were written, so `offered >= sent >= built` always holds.
 //! A dream with two answers (`ignored`, then `sent`) is one dream: its flags are set, never added.
 //! The answering agent (`by`) is not the reader: Neon's dream can be judged by Claude, Codex or agy.
 //!
@@ -16,7 +16,7 @@
 //!
 //! Nothing here reads a file but [`read`], which keeps one tail of the log for the pane.
 
-use super::{paths::Paths, tail::Tail};
+use super::{neon::routing::Lane, paths::Paths, tail::Tail};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -41,20 +41,37 @@ const AGENTS: [&str; 3] = ["claude", "codex", "agy"];
 pub enum Reader {
     Claude,
     Neon,
+    CodexSol,
+    AgyClaude,
+    AgyGpt,
+    Unknown,
 }
 
 impl Reader {
     pub fn name(self) -> &'static str {
         match self {
-            Reader::Claude => "Claude",
-            Reader::Neon => "Neon",
+            Self::Claude => Lane::Host.label(),
+            Self::Neon => Lane::Neon.label(),
+            Self::CodexSol => Lane::CodexSol.label(),
+            Self::AgyClaude => Lane::AgyClaude.label(),
+            Self::AgyGpt => Lane::AgyGpt.label(),
+            Self::Unknown => "Unknown reader",
         }
     }
     fn of(dream: &Value) -> Self {
-        if dream["reader"] == "neon" {
-            Reader::Neon
-        } else {
-            Reader::Claude
+        match &dream["reader"] {
+            // The Claude host has historically left this field unset.
+            Value::Null => Self::Claude,
+            Value::String(reader) if reader == "claude" => Self::Claude,
+            Value::String(reader) => match Lane::parse(reader) {
+                Some(Lane::Host) => Self::Claude,
+                Some(Lane::Neon) => Self::Neon,
+                Some(Lane::CodexSol) => Self::CodexSol,
+                Some(Lane::AgyClaude) => Self::AgyClaude,
+                Some(Lane::AgyGpt) => Self::AgyGpt,
+                None => Self::Unknown,
+            },
+            _ => Self::Unknown,
         }
     }
 }
@@ -211,12 +228,25 @@ pub fn score(dreams: &[Value], answers: &[Value], now: f64, reader: Reader, days
     out
 }
 
-/// The four scores the pane draws: Neon then Claude, each over 7 and 30 days.
+/// The pane draws Neon and Claude, followed by other readers with dreams in the 30-day window.
 pub fn all(dreams: &[Value], answers: &[Value], now: f64) -> Vec<Score> {
-    [Reader::Neon, Reader::Claude]
-        .into_iter()
-        .flat_map(|reader| WINDOWS.map(|days| score(dreams, answers, now, reader, days)))
-        .collect()
+    let [week, month] = WINDOWS;
+    let mut scores = Vec::new();
+    for reader in [
+        Reader::Neon,
+        Reader::Claude,
+        Reader::CodexSol,
+        Reader::AgyClaude,
+        Reader::AgyGpt,
+        Reader::Unknown,
+    ] {
+        let month_score = score(dreams, answers, now, reader, month);
+        if matches!(reader, Reader::Neon | Reader::Claude) || month_score.offered > 0 {
+            scores.push(score(dreams, answers, now, reader, week));
+            scores.push(month_score);
+        }
+    }
+    scores
 }
 
 /// One readable line: "Neon 7d: 12 offered, 5 sent, 3 built, 1 rejected (wrong premise)".
@@ -309,6 +339,15 @@ fn absorb(row: &Value, dreams: &mut Vec<Value>, answers: &mut Vec<Value>) {
                 absorb(&item, dreams, answers);
             }
         }
+        Some("answer") if row["answer"] == super::dreams::UNDONE => {
+            let taken = answers.iter().rposition(|a| {
+                let said = a["answer"].as_str().unwrap_or("");
+                a["id"] == row["id"] && super::dreams::takes_back(row, said)
+            });
+            if let Some(i) = taken {
+                answers.remove(i);
+            }
+        }
         Some("answer") if row["id"].is_string() => answers.push(json!({
             "kind": "answer", "id": row["id"], "answer": row["answer"], "at": row["at"],
             "label": row["label"], "premise_wrong": row["premise_wrong"],
@@ -328,7 +367,7 @@ struct Seen {
 
 static SEEN: LazyLock<Mutex<Option<Seen>>> = LazyLock::new(|| Mutex::new(None));
 
-/// The score for the pane's data (`data["dream_score"]`): the four [`all`] scores as JSON. The
+/// The score for the pane's data (`data["dream_score"]`): the [`all`] scores as JSON. The
 /// whole log is read once, then only what was appended; its other rows are never parsed.
 pub fn read(paths: &Paths, now: f64) -> Value {
     let file = paths.keep.join("dreams.jsonl");

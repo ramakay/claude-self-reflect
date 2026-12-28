@@ -4,7 +4,7 @@ use std::{fs, path::PathBuf, process::Command};
 mod brief_fixture;
 #[path = "support/companion_golden.rs"]
 mod companion_golden;
-use companion_golden::golden;
+use companion_golden::{golden, KITTY};
 #[path = "support/exec_script.rs"]
 mod exec_script;
 #[path = "support/spawn_retry.rs"]
@@ -326,7 +326,7 @@ fn terminal_session(reload: bool) {
     let child = spawn_retry::spawn_retrying(
         Command::new(executable)
             .env("HOME", &paths.home)
-            .env("TERM_PROGRAM", "kitty")
+            .envs(KITTY)
             .env("CSR_PANE_FRAME_LOG", &frame_log)
             .env_remove("CSR_COMPANION_PIXELS")
             .args([
@@ -754,7 +754,7 @@ fn png_mode_writes_the_oracle_session_and_screen_without_touching_home() {
     let before = snapshot(&paths.home);
     let out = Command::new(env!("CARGO_BIN_EXE_csr-engine"))
         .env("HOME", &paths.home)
-        .env("TERM_PROGRAM", "kitty")
+        .envs(KITTY)
         .env_remove("CSR_COMPANION_PIXELS")
         .env("CSR_COMPANION_NOW", "1792320000")
         .args([
@@ -872,7 +872,7 @@ fn png_mode_writes_the_oracle_session_and_screen_without_touching_home() {
     for (cols, rows) in [(44, 30), (60, 40)] {
         let out = Command::new(env!("CARGO_BIN_EXE_csr-engine"))
             .env("HOME", &paths.home)
-            .env("TERM_PROGRAM", "kitty")
+            .envs(KITTY)
             .env("CSR_COMPANION_NOW", "1792320000")
             .env_remove("CSR_COMPANION_PIXELS")
             .args([
@@ -2359,7 +2359,7 @@ fn a_pane_outside_herdrs_default_focus_still_draws_when_woken() {
     let frame_log = paths.home.join("frames.log");
     let mut child = Command::new(env!("CARGO_BIN_EXE_csr-engine"))
         .env("HOME", &paths.home)
-        .env("TERM_PROGRAM", "kitty")
+        .envs(KITTY)
         .env("CSR_PANE_FRAME_LOG", &frame_log)
         .env_remove("CSR_PANE_HERDR_EVENTS")
         .env("HERDR_SOCKET_PATH", &socket)
@@ -2419,7 +2419,7 @@ fn two_panes_of_one_session_both_draw_when_woken_and_one_ending_leaves_the_other
     let spawn = |log: &std::path::Path| {
         Command::new(env!("CARGO_BIN_EXE_csr-engine"))
             .env("HOME", &paths.home)
-            .env("TERM_PROGRAM", "kitty")
+            .envs(KITTY)
             .env("CSR_PANE_FRAME_LOG", log)
             .env_remove("HERDR_SOCKET_PATH")
             .args([
@@ -2568,7 +2568,7 @@ fn the_pane_ends_when_herdr_says_the_agent_pane_closed() {
     });
     let mut child = Command::new(env!("CARGO_BIN_EXE_csr-engine"))
         .env("HOME", &paths.home)
-        .env("TERM_PROGRAM", "kitty")
+        .envs(KITTY)
         .env_remove("CSR_PANE_HERDR_EVENTS")
         .env("HERDR_SOCKET_PATH", &socket)
         .env("HERDR_PANE_ID", "w1:p3")
@@ -2624,7 +2624,7 @@ fn pane_in_herdr(
     let mut command = Command::new(env!("CARGO_BIN_EXE_csr-engine"));
     command
         .env("HOME", &paths.home)
-        .env("TERM_PROGRAM", "kitty")
+        .envs(KITTY)
         .env("CSR_PANE_FRAME_LOG", log)
         .env("HERDR_SOCKET_PATH", socket)
         .env("HERDR_PANE_ID", "w1:p3")

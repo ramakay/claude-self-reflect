@@ -1,21 +1,40 @@
-# Check what changed and what was measured
+# What's new in 10.1
 
-Find the changes in your release and read the measurements with their workloads and dates.
-
-**Works in** Claude Code, Codex and agy for room notes and read-back. Pane readings and automatic memory differ by host.
+10.1.6 searches single messages, brings a new side panel, enables local memory and what-if questions across Claude Code, Codex and agy.
 
 ## Read the release history
+
+### 10.1.6
+
+- **Search finds the message that answers.** `csr_reflect_on_past` searches your words, the agent's words and thinking, tool calls and tool output, each on its own. A re-ranker picks 8 results, each shown with its exchange. See [how search works](#/docs/search).
+- **The next page continues the same search.** `csr_get_more` returns what comes after the results you have.
+- **Ranking and speed.** A supported Mac GPU uses full ranking. Other machines, Linux included, use quick ranking: about 2.5 seconds a question instead of 12. Set `CSR_PARTS_RANKING=full` for full ranking without a GPU.
+- **Results.** On 676 public questions, also used during development, full ranking put the source first 442 times against 295 for Funes 1.14.0 (155 first only in Self-Reflect, eight only in Funes). Within eight results the counts were 604 against 601, inconclusive (p = 0.58). Quick ranking put 421 first and found 585 within eight results, fewer than Funes (601). [See the comparison](#/docs/recall-eval).
+- **A new side panel.** Beside Claude Code, Codex and agy, the Companion opens as a picture panel with Home, Changes, Threads, Dreams, Usage and Bridge. It needs a terminal that shows pictures, and a GPU. Otherwise you get the classic cards. `CSR_COMPANION_RENDERER=classic` keeps them. See [the Companion](#/docs/companion).
+- **Usage says what to do.** One sentence says which plan runs out first and when, and the page names the agent with room for work.
+- **Compact offers for Codex.** Ask is the default and comes with the Bridge hooks. Auto uses Codex’s own post-turn setting. After a compact, Codex can get your requests, rules and open steps back. [How to turn it off](#/docs/compaction#ask-auto-or-off).
+- **Dreams go to your agent.** After a five-second countdown, the agent checks the dream and answers with a verdict. It is on by default and needs the Bridge. `csr-engine setup --dreams-to-agent off` turns it off.
+- **After upgrade.** The earlier search answers until the message index is ready. The daemon builds the index. On Linux and WSL2 with no daemon, an open agent session builds it. Allow room for a second index: in one test with 9,415 conversations it took 3.76 GB. Older Codex and agy sessions are filed under their project once, and Time Machine snapshots can hold the old pages for a while. See [upgrading](#/docs/upgrading), also for the way back to 10.1.5.
+- **Codex and agy.** Plain setup enables local search, recall, recap and edit tracking without the Bridge. What-if questions use each agent’s own plan by default. Review Codex hooks again in `/hooks` and restart agy.
+- **Bridge.** Automatic lead handoff is on by default, and an explicit `false` is kept. Open Bridge and press **Copy invite** to invite an agent. `bridge join --independent` joins without taking the lead. Unnamed runs rank eligible plan lanes by role and weekly allowance, and linked rework stops after 2 rounds.
+- **Cleaner history.** New imports leave injected skill text out. `csr-engine backfill skill-rows` previews older rows.
+- **Opt-in Gemma** for the earlier search: set `CSR_GEMMA_DIMS=768` or `256`.
+- **x86 processors without VNNI.** The earlier search ranks less well there. The new search is not affected.
+- **No more surprise sign-in pages.** With agy installed but signed out, earlier versions could open Google sign-in pages by themselves. The panel now says that Gemini is signed out. The reading needs agy 1.5.22 or later.
+- **Fewer usage checks, a current Claude meter.** The daemon runs your usage command about once every five minutes for all rooms. On macOS with model limits on, the weekly meter stays current while your windows are idle. On Apple silicon, setup puts Homebrew's folder ahead of `/usr/local/bin` in the daemon's `PATH`.
+
+The full list is in the [changelog](#/docs/changelog).
 
 ### 10.1.5 (December 9, 2026)
 
 - **Read the room.** `csr-engine companion bridge feed` shows decisions, asks, replies and run changes. Request an explicit wake to deliver a pointer to a verified idle, unfocused Claude Code, Codex CLI or agy pane in herdr. See [hand off work](#/docs/bridge).
-- **Check a lane after an idle period.** Restart the 10.1.5 daemon and set `group = "Codex"` on the lane’s pre-launch command gate to enable the idle Codex baseline.
+- **Check a lane after an idle period.** Restart the 10.1.5 daemon and set `group = "Codex"` on the lane's pre-launch command gate to enable the idle Codex baseline.
 - **Keep your place in the pane.** Open popups keep their item if the row disappears. A click during a redraw acts on the row under the pointer. Fresh Codex and agy sessions retain their new-session help when peers already have turns.
 - **Recover text without storing new images.** New mirror writes replace recognized complete PNG, JPEG, GIF and WebP payloads with markers. Older copies retain their images. See [recover a turn](#/docs/recovery) for both mirror switches.
 - **Check recall coverage.** `csr-engine status` reports seven-day prompt outcomes and observed coverage. On large corpora, selective keyword queries can retry with all terms. Set `CSR_KEYWORD_ALL_TERMS=1` for full queries throughout. The daemon can keep the serving index warm during recent client activity. `CSR_NO_INDEX_KEEPWARM=1` disables warming. The release retains the same ranker.
 - **Upgrade from 10.1.4.** The Bridge creates its Codex pane binding table. The corpus requires no manual migration.
 
-[Read the detailed 10.1.5 release notes](https://github.com/ramakay/claude-self-reflect/blob/main/CHANGELOG.md#1015---2026-12-09).
+[Read the detailed 10.1.5 release notes](#/docs/changelog) or [view CHANGELOG.md on GitHub](https://github.com/ramakay/claude-self-reflect/blob/main/CHANGELOG.md#1015---2026-12-09).
 
 ### 10.1.4 (December 6, 2026)
 
@@ -29,9 +48,9 @@ Find the changes in your release and read the measurements with their workloads 
 ### 10.1.3 (November 30, 2026)
 
 - The Bridge defaults on for disclosed agents at first setup. A previous refusal persists. A room can have a lead, teams and a session brief. [Check host enrollment](#/docs/bridge) for Codex trust and agy reload instructions.
-- The companion can show vendor quota, a session’s team and a dream learn score. Model-specific readings have their own consent controls. The opt-in Neon reader sends a scrubbed packet through agy.
+- The companion can show vendor quota, a session's team and a dream learn score. Model-specific readings have their own consent controls. The opt-in Neon reader sends a scrubbed packet through agy.
 - The mirror includes captured Codex and agy turns. Import also reads compressed Codex rollouts. agy workspaces can have a mirror without a search entry.
-- Setup handles a busy database and preserves the selected vendor settings. The daemon’s duplicate health check uses per-row digests.
+- Setup handles a busy database and preserves the selected vendor settings. The daemon's duplicate health check uses per-row digests.
 
 [Read the detailed 10.1.3 release notes](https://github.com/ramakay/claude-self-reflect/blob/main/CHANGELOG.md#1013---2026-11-30).
 
@@ -41,9 +60,13 @@ Find the changes in your release and read the measurements with their workloads 
 
 [Read the detailed 10.1.2 release notes](https://github.com/ramakay/claude-self-reflect/blob/main/CHANGELOG.md#1012---2026-11-23).
 
+### 10.1.1 (November 23, 2026)
+
+Fixes from the first week of 10.1.0. `csr_transcript` view `slice` takes an `offset`, so a long turn can be read whole.
+
 ### What came with 10.1.0?
 
-10.1.0 was the first public 10.x release after 9.5.8. Claude Code gained an opening recap, a line for recorded learnings and pointers to compacted turns. The per-worktree code map supplies file and symbol results. The importer filters recognized CSR output, and the companion runs in the engine. For earlier releases and further changes, see the [release changelog](https://github.com/ramakay/claude-self-reflect/blob/main/CHANGELOG.md).
+10.1.0 was the first public 10.x release after 9.5.8. Claude Code gained an opening recap, a line for recorded learnings and pointers to compacted turns. The per-worktree code map supplies file and symbol results. The importer filters recognized CSR output, and the companion runs in the engine. For earlier releases and further changes, see the [Changelog](#/docs/changelog).
 
 ## Compare the measurements
 
@@ -53,8 +76,9 @@ Find the changes in your release and read the measurements with their workloads 
 | December 8, 2026, 10.1.5, top-five retrieval on the sealed set | 29 of 30 exact-wording questions returned the expected result | The query used the original wording. |
 | November 18, 2026, 10.1.0 on one installation with 1,083,965 chunks, 6,322 conversations and 345 projects | 18.47 ms p95 for 50 vector-index lookups | `csr-engine eval --full` times the lookup only. Its target is below 1 ms. |
 
-Use the same operation, corpus and question set when comparing releases. See [find a turn](#/docs/search) for ways to search with exact wording or a filename.
+Use the same operation, corpus and question set when comparing releases. See [What we're working on](#/docs/report-card) for next targets, and [Search Strategies](#/docs/search-strategies) for combining natural language with exact identifiers.
 
 ## Where to go next
 
-- [Upgrade](#/docs/installation) to refresh registrations and check for stale processes.
+- [Upgrade](#/docs/upgrading) to refresh registrations and check for stale processes.
+- [What we're working on](#/docs/report-card) for measured gaps and next targets.

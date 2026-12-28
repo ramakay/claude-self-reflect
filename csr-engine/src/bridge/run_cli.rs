@@ -17,7 +17,14 @@ use std::{
 
 #[derive(Debug, Args)]
 pub struct Start {
-    pub lane: String,
+    /// Configured worker lane. When omitted, use the first eligible plan worker.
+    ///
+    /// Astra is reserved for owner-approved complex architecture design in an existing worktree.
+    /// Verify the exact brief, rules, kickoff, room, worktree revision and lane before approval.
+    /// Use Sol for builds, fixes, code reviews, rework and deployment.
+    ///
+    /// If approval is missing, use the approve-architecture command printed in the refusal.
+    pub lane: Option<String>,
     #[arg(long)]
     pub brief: PathBuf,
     #[arg(
@@ -27,7 +34,7 @@ pub struct Start {
     )]
     pub worktree: Option<PathBuf>,
     /// Size an API lane's first prompt (free token count, the price, the cap) and start nothing.
-    #[arg(long, conflicts_with_all = ["new_worktree", "from", "budget", "lead", "label"])]
+    #[arg(long, conflicts_with_all = ["new_worktree", "from", "budget", "lead", "label", "rework_of"])]
     pub dry: bool,
     #[arg(long, requires = "from")]
     pub new_worktree: Option<String>,
@@ -35,12 +42,21 @@ pub struct Start {
     pub from: Option<String>,
     #[arg(long)]
     pub label: Option<String>,
+    /// Count this as a rework round on the same task as the specified managed run.
+    #[arg(long)]
+    pub rework_of: Option<String>,
     /// Stop when the account's weekly meter rises by more than this many percentage points.
     #[arg(long, value_parser = super::budget::parse_points)]
     pub budget: Option<f64>,
     /// Override the enrolled provider ancestor with provider:session.
     #[arg(long)]
     pub lead: Option<String>,
+}
+
+impl Start {
+    pub(super) fn lane(&self) -> &str {
+        self.lane.as_deref().unwrap_or("sol")
+    }
 }
 #[derive(Debug, Clone, ValueEnum)]
 pub enum Until {
@@ -66,9 +82,28 @@ pub enum Commands {
     },
     /// Launch a detached worker in a dedicated worktree.
     Run(Start),
+    /// Record the account owner's deliberate consent for one complex architecture attempt.
+    ///
+    /// Copy the command from the Astra refusal into your own interactive terminal in that
+    /// workspace. Review the displayed task and context before confirming.
+    /// The approval expires after 15 minutes. Retry the same bridge run or resume separately.
+    /// An unrestricted process running as the same user can modify owner files.
+    ApproveArchitecture {
+        /// Request digest printed in the refusal.
+        digest: String,
+        /// Confirm the workspace matches the room printed in the refusal.
+        #[arg(long)]
+        room: String,
+    },
     /// Continue the same conversation by its captured id.
+    ///
+    /// An Astra design resume requires a fresh owner approval for the exact run, next attempt,
+    /// brief, kit, captured conversation history and message.
     Resume {
         run: String,
+        /// Count a lead-requested rework round. Omit for recovery and permission retries.
+        #[arg(long)]
+        rework: bool,
         /// File with the message. `-` reads stdin.
         #[arg(long, conflicts_with = "text")]
         message: Option<PathBuf>,
@@ -112,7 +147,11 @@ pub enum Commands {
         command: Vec<String>,
     },
     #[command(hide = true)]
-    Supervise { run: String },
+    Supervise {
+        run: String,
+        #[arg(long)]
+        rework: bool,
+    },
 }
 #[derive(Debug, Subcommand)]
 pub enum LeadCommand {
@@ -125,8 +164,10 @@ pub enum LeadCommand {
     Say { text: String },
     /// Clear a lead seat pause/cap/failure hold and wake the seat now.
     Wake,
-    /// Show the current lead candidate ranking or room outcome metrics (read-only).
+    /// Show which session would lead this room if the engine chose now. Changes nothing.
+    /// It compares the lead with the others, as the regular check does, by the last meter readings.
     Elect {
+        /// Show how the room's leads did so far instead.
         #[arg(long)]
         stats: bool,
         #[arg(long)]
@@ -264,7 +305,8 @@ pub(super) fn apply_grant(
             );
         }
         ensure!(!state::alive(r), "worker is still live");
-        let c = config::load(keep, &config::repo_root(&r.worktree)?)?.config;
+        let root = config::repo_root(&r.worktree)?;
+        let c = config::load(keep, &root)?.config;
         ensure!(
             config::valid_grant(&c.safety, kind, v),
             "forbidden grant {grant}"
@@ -272,6 +314,7 @@ pub(super) fn apply_grant(
         if !r.grants.iter().any(|g| g == grant) {
             r.grants.push(grant.to_owned())
         }
+        launch::check_grant_approval(keep, r, &c, &root)?;
         Ok((r.seat, r.room.clone(), r.id.clone(), ctl.term))
     })
 }
@@ -326,6 +369,7 @@ pub(super) fn run_with_message_io(
             Commands::Evidence { .. }
                 | Commands::Ps { .. }
                 | Commands::Gate { .. }
+                | Commands::ApproveArchitecture { .. }
                 | Commands::Lead {
                     command: LeadCommand::Elect { .. }
                 }
@@ -458,6 +502,9 @@ pub(super) fn run_with_message_io(
             Ok(())
         }
         Commands::Brief { json, session } => brief_cmd(keep, session.as_deref(), *json),
+        Commands::ApproveArchitecture { digest, room } => {
+            launch::approve_architecture(keep, digest, room)
+        }
         Commands::Run(s) if s.dry => super::dry_run::run(keep, s),
         Commands::Run(s) => {
             let (w, new_tree) = if let Some(w) = &s.worktree {
@@ -484,7 +531,12 @@ pub(super) fn run_with_message_io(
             )?;
             launch::detached(keep, &r, None)
         }
-        Commands::Resume { run, message, text } => {
+        Commands::Resume {
+            run,
+            rework,
+            message,
+            text,
+        } => {
             let prompt = match (message.as_deref(), text.as_deref()) {
                 (Some(file), None) => Some(read(file)?),
                 (None, Some(inline)) => Some(inline.to_owned()),
@@ -492,6 +544,10 @@ pub(super) fn run_with_message_io(
                 (Some(_), Some(_)) => bail!("pass either --message or --text"),
             };
             state::update(keep, run, |r| {
+                launch::check_resume_approval(keep, r, prompt.as_deref(), *rework)?;
+                if *rework {
+                    launch::preflight_resume_rework(keep, r)?;
+                }
                 if r.seat {
                     ensure!(
                         super::lead::seat::seat_enabled(),
@@ -507,12 +563,17 @@ pub(super) fn run_with_message_io(
             })?;
             let updated = state::read(keep, run)?;
             log_lead_action(&updated, "resume", initial_term);
-            launch::detached(keep, &updated, prompt)
+            launch::detach(keep, &updated, prompt, *rework)
         }
-        Commands::Supervise { run } => {
-            (|| launch::supervise(keep, run, serde_json::from_reader(std::io::stdin())?))()
-                .map_err(super::sanitize::scrub_diagnostic)
-        }
+        Commands::Supervise { run, rework } => (|| {
+            launch::supervise(
+                keep,
+                run,
+                serde_json::from_reader(std::io::stdin())?,
+                *rework,
+            )
+        })()
+        .map_err(super::sanitize::scrub_diagnostic),
         Commands::Ps { json: as_json } => {
             let mut rows = ps_rows(keep)?;
             // Subagents print after the runs. They are built here and never enter `ps_rows()`,
@@ -586,6 +647,7 @@ pub(super) fn run_with_message_io(
             run,
             || read(file),
             |r, text, term| {
+                launch::check_steer(keep, r)?;
                 write(keep, r, text, None)?;
                 log_lead_action(r, "steer", term);
                 Ok(())
@@ -638,8 +700,18 @@ fn lead_elect_cmd(keep: &Path, stats: bool, as_json: bool) -> Result<()> {
 }
 
 fn lead_elect_output(keep: &Path, cwd: &Path, stats: bool, as_json: bool) -> Result<String> {
+    lead_elect_output_at(keep, cwd, stats, as_json, super::store::now_secs())
+}
+
+pub(super) fn lead_elect_output_at(
+    keep: &Path,
+    cwd: &Path,
+    stats: bool,
+    as_json: bool,
+    now: f64,
+) -> Result<String> {
     ensure!(super::scope::is_enabled(keep), "The bridge is disabled.");
-    let (room, _) =
+    let (room, worktree) =
         super::scope::resolve_room(cwd, std::time::Instant::now() + crate::process::GIT_TIMEOUT)
             .context("worktree has no bridge room")?;
     let db_path = super::store::default_path(keep);
@@ -670,12 +742,20 @@ fn lead_elect_output(keep: &Path, cwd: &Path, stats: bool, as_json: bool) -> Res
             super::store_lead::format_stats(&s)
         });
     }
-    let cfg = config::repo_root(cwd)
-        .ok()
-        .and_then(|root| config::load(keep, &root).ok())
-        .map(|r| r.config);
-    let now = super::store::now_secs();
-    let (cands, next_term) = match db.as_ref() {
+    let root = match config::repo_root(cwd) {
+        Ok(root) => root,
+        Err(_) if room == super::scope::folder_rooms::folder_room_id(Path::new(&worktree)) => {
+            PathBuf::from(worktree)
+        }
+        Err(err) => return Err(err),
+    };
+    let cfg =
+        if keep.join("bridge.toml").try_exists()? || root.join(".csr/bridge.toml").try_exists()? {
+            Some(config::load(keep, &root)?.config)
+        } else {
+            None
+        };
+    let (mut cands, next_term) = match db.as_ref() {
         Some(db) => (
             super::lead::candidates::gather(
                 keep,
@@ -695,15 +775,24 @@ fn lead_elect_output(keep: &Path, cwd: &Path, stats: bool, as_json: bool) -> Res
         ),
         None => (Vec::new(), 1),
     };
-    let outcome = super::lead::election::elect(
+    let codex_weekly = super::lead::report::cached_codex_weekly(cfg.as_ref(), keep, now);
+    super::lead::candidates::apply_cached_codex_weekly(&mut cands, cfg.as_ref(), codex_weekly);
+    let outcome = super::lead::election::elect_challenge(
         &cands,
         &policy,
         super::lead::election::seed(&room, next_term),
+        cfg.as_ref()
+            .map_or_else(super::schema::auto_handoff_margin, |cfg| {
+                cfg.defaults.auto_handoff_margin_pct
+            }),
     );
     Ok(if as_json {
         serde_json::to_string_pretty(&outcome)?
     } else {
-        super::lead::election::table(&outcome)
+        format!(
+            "If the engine chose a lead now (nothing is changed):\n{}",
+            super::lead::election::table(&outcome)
+        )
     })
 }
 
@@ -736,9 +825,8 @@ fn brief_output(keep: &Path, cwd: &Path, session: Option<&str>, json: bool) -> R
         .into_iter()
         .find(|p| p.session == origin.session)
         .map_or(Mode::Interactive, |p| p.mode);
-    // `view` is what the hook renders, so the CLI and the first prompt cannot disagree. It
-    // never stamps presence or `briefed_at`.
-    let view = super::brief::view(keep, &db, &room, &origin, mode, st::now_secs())?;
+    let names = super::team::NameLookup::with_transcripts(keep, true);
+    let view = super::brief::view_with_lookup(&names, &db, &room, &origin, mode, st::now_secs())?;
     Ok(match (view, json) {
         (Some(v), true) => serde_json::to_string(&v)?,
         (Some(v), false) => super::brief::render(&v).trim_end().to_owned(),
@@ -824,6 +912,7 @@ pub(crate) fn ps_rows(keep: &Path) -> Result<Vec<serde_json::Value>> {
         rows.push(json!({
             "lane": r.lane,
             "run": r.id,
+            "assignment": super::helper_assignment::for_run(keep, r),
             "seat": r.seat,
             "lead": r.lead,
             "lead_label": lead_label,
@@ -978,5 +1067,9 @@ mod tests {
             !super::super::store::default_path(&keep).exists(),
             "missing bridge.db must not be created"
         );
+
+        fs::write(keep.join("bridge.toml"), "malformed = [").unwrap();
+        assert!(lead_elect_output(&keep, &worktree, false, true).is_err());
+        assert!(!super::super::store::default_path(&keep).exists());
     }
 }

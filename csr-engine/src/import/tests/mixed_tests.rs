@@ -90,6 +90,16 @@ fn a_codex_code_mode_script_is_csr_only_when_every_statement_prints_one_csr_call
     assert!(is_csr(
         r#"text(await tools.mcp__claude_self_reflect__csr_reflect_on_past({"query":'why (and how) we cut it',limit:3,brief:true,project:null,}));"#
     ));
+    // A list of literal strings, as `alternates` and `exact` take, is a literal too.
+    assert!(is_csr(
+        r#"text(await tools.mcp__claude_self_reflect__csr_reflect_on_past({query:"walnut door",alternates:["swollen timber", 'jammed frame',],exact:[],limit:5}));"#
+    ));
+    assert!(!is_csr(
+        r#"text(await tools.mcp__claude_self_reflect__csr_reflect_on_past({query:"a",alternates:["b",text("REAL NOTE")]}));"#
+    ));
+    assert!(!is_csr(
+        r#"text(await tools.mcp__claude_self_reflect__csr_reflect_on_past({query:"a",alternates:[["b"]]}));"#
+    ));
     assert!(!is_csr(
         "text(await tools.mcp__claude_self_reflect__csr_why({}))text(\"REAL NOTE\")"
     ));

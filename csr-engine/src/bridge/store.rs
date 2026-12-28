@@ -16,12 +16,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::item::{
-    format_injection, item_id, truncate_utf8, BodyKind, BodyMeta, BridgeItem, ItemKind, Origin,
-    Provider, Trust,
+    item_id, truncate_utf8, BodyKind, BodyMeta, BridgeItem, ItemKind, Origin, Provider, Trust,
 };
 use super::sanitize::{sanitize_body, sanitize_data, sanitize_summary};
 use super::scope;
-use super::{MAX_CHAIN_LEN, PULL_PAGE_BYTES, PUSH_MAX_ITEMS, PUSH_WINDOW_SECS, SCHEMA};
+use super::{PULL_PAGE_BYTES, PUSH_MAX_ITEMS, PUSH_WINDOW_SECS, SCHEMA};
 use crate::companion::{private, wake};
 
 /// Default database file name inside `<keep>`.
@@ -106,9 +105,10 @@ pub fn has_enrolled_marker(keep: &Path, session: &str) -> bool {
 
 /// Create `<keep>/bridge-enrolled/<hash>` with `0700`/`0600` permissions.
 pub fn touch_enrolled_marker(keep: &Path, session: &str) {
-    let path = enrolled_marker_path(keep, session);
-    let _ = private::write_atomic(&path, "1", keep);
+    marker::ensure(keep, &enrolled_marker_path(keep, session));
 }
+#[path = "store_marker.rs"]
+mod marker;
 
 /// Remove `<keep>/bridge-enrolled/<hash>` when a session leaves the bridge.
 pub fn clear_enrolled_marker(keep: &Path, session: &str) {
@@ -485,6 +485,8 @@ impl BridgeStore {
         conn.execute_batch(turn_tools::SCHEMA_SQL)?;
         conn.execute_batch(agents::SCHEMA_SQL)?;
         conn.execute_batch(presence::SCHEMA_SQL)?;
+        conn.execute_batch(replay::SCHEMA)?;
+        conn.execute_batch(super::goals::store::SCHEMA)?;
         super::store_lead::ensure_table(&conn)?;
         super::pane_binding::ensure_table(&conn)?;
         super::runs::initialize(&conn)?;
@@ -514,6 +516,7 @@ impl BridgeStore {
             tx.commit()?;
         }
         enrollment::migrate(&mut conn)?;
+        causation::migrate(&mut conn)?;
         offsets::migrate(&mut conn)?;
         retention::migrate(&mut conn)?;
         conn.set_db_config(
@@ -540,17 +543,27 @@ impl BridgeStore {
         agent_started_at: Option<i64>,
         now: f64,
     ) -> Result<()> {
-        self.with_conn(|conn| {
-            conn.execute(
+        let replayed = self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let prior = replay::before_return(&tx, session, now)?;
+            let changed = tx.execute(
                 "UPDATE bridge_sessions
                  SET last_seen = ?2,
                      agent_pid = COALESCE(?3, agent_pid),
                      agent_started_at = COALESCE(?4, agent_started_at)
-                 WHERE session = ?1",
+                 WHERE session = ?1 AND left_at IS NULL",
                 params![session, now, agent_pid.map(i64::from), agent_started_at],
             )?;
-            Ok(())
-        })
+            let replayed = if let Some(prior) = prior.as_ref().filter(|_| changed > 0) {
+                replay::restore(&tx, Some(prior), session, &prior.provider, &prior.room, now)?
+            } else {
+                false
+            };
+            tx.commit()?;
+            Ok(replayed)
+        })?;
+        self.signal_replay(session, replayed);
+        Ok(())
     }
 
     pub fn session_by_id(&self, session: &str) -> Result<Option<SessionRecord>> {
@@ -580,38 +593,6 @@ impl BridgeStore {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
-    }
-
-    /// Mark a session as having left the bridge and clear its pending deliveries.
-    pub fn mark_session_left(&self, session: &str, now: f64) -> Result<()> {
-        self.with_conn(|conn| {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute(
-                "UPDATE bridge_sessions SET left_at = ?2, reaped = 0 WHERE session = ?1",
-                params![session, now],
-            )?;
-            tx.execute(
-                "UPDATE bridge_inbox SET state = 'acked', acked_at = ?2
-                 WHERE recipient = ?1 AND state != 'acked'",
-                params![session, now],
-            )?;
-            tx.execute(
-                "UPDATE bridge_inbox SET state = 'acked', acked_at = ?2
-                 WHERE state = 'pending'
-                   AND item_id IN (
-                       SELECT id FROM bridge_items WHERE origin_session = ?1 AND kind = 'context_state'
-                   )",
-                params![session, now],
-            )?;
-            super::pane_binding::unbind_conn(&tx, session)?;
-            tx.commit()?;
-            Ok(())
-        })?;
-        if let Some(keep) = self.path.parent() {
-            clear_addressed_signal(keep, session);
-            clear_enrolled_marker(keep, session);
-        }
-        Ok(())
     }
 
     fn clear_reaped_markers(&self, reaped: &[String]) {
@@ -654,6 +635,7 @@ impl BridgeStore {
                  WHERE recipient = ?1 AND state != 'acked'",
                 params![session, now],
             )?;
+            replay::discard(&tx, session, now)?;
             tx.execute(
                 "UPDATE bridge_inbox SET state = 'acked', acked_at = ?2
                  WHERE state = 'pending'
@@ -684,7 +666,7 @@ impl BridgeStore {
             conn.execute(
                 "INSERT INTO bridge_session_files (session, path, edited_at)
                  VALUES (?1, ?2, ?3)
-                 ON CONFLICT(session, path) DO UPDATE SET edited_at = excluded.edited_at",
+                 ON CONFLICT(session, path) DO UPDATE SET edited_at = MAX(edited_at, excluded.edited_at)",
                 params![session, path, now],
             )?;
             Ok(())
@@ -733,6 +715,7 @@ impl BridgeStore {
         if !peer_reply && req.kind == ItemKind::Turn && req.data["channel"] == "peer_reply" {
             bail!("peer replies must use the hook-observed reply channel");
         }
+        let goal = super::goals::envelope::Declaration::parse(&req)?;
         let (summary, sum_hits) = sanitize_summary(&req.summary)?;
         let (data, data_hits) = sanitize_data(&req.data)?;
         let mut total_hits = sum_hits + data_hits;
@@ -767,27 +750,13 @@ impl BridgeStore {
                 ));
             }
 
-            // Build and verify hop chain (max depth 3, no loop back to origin).
-            let mut chain = vec![req.origin.session.clone()];
-            if let Some(parent_id) = &req.caused_by {
-                if let Some(parent_chain) = load_chain_by_id(&tx, parent_id)? {
-                    if parent_chain.contains(&req.origin.session) {
-                        bail!("echo loop rejected: origin session already in parent chain");
-                    }
-                    if parent_chain.len() >= MAX_CHAIN_LEN {
-                        bail!(
-                            "echo hop limit exceeded: parent chain already has {} hops",
-                            parent_chain.len()
-                        );
-                    }
-                    // Keep origin first, then upstream hops (unique, <= MAX_CHAIN_LEN).
-                    for hop in parent_chain {
-                        if !chain.contains(&hop) {
-                            chain.push(hop);
-                        }
-                    }
-                }
-            }
+            let (chain, depth) = causation::resolve(
+                &tx,
+                &id,
+                &req.room,
+                &req.origin.session,
+                req.caused_by.as_deref(),
+            )?;
 
             let body_meta = clean_body.as_ref().map(|(k, text)| BodyMeta {
                 kind: *k,
@@ -844,8 +813,12 @@ impl BridgeStore {
                 ));
             }
 
-            retention::insert_item(&tx, &item)?;
+            retention::insert_item(&tx, &item, depth)?;
             item.seq = tx.last_insert_rowid();
+            replay::record(&tx, &item, &recipients, fresh, now)?;
+            if let Some(goal) = goal {
+                goal.project(&tx, &item)?;
+            }
             super::runs::record(&tx, &mut item, &recipients)?;
             turns::link_item(&tx, &item, turn_key, peer_reply)?;
 
@@ -904,10 +877,12 @@ impl BridgeStore {
         Ok(outcome)
     }
 
-    /// Select up to 2 pending push-eligible items for `recipient` in Fable G4 priority
-    /// order, WITHOUT marking them pushed yet. Call [`Self::mark_pushed`] ONLY after
-    /// stdout flush succeeds (Fable G7).
-    pub fn select_for_push(&self, recipient: &str, now: f64) -> Result<Vec<BridgeItem>> {
+    pub(super) fn select_prompt_items(
+        &self,
+        recipient: &str,
+        now: f64,
+        human: bool,
+    ) -> Result<Vec<BridgeItem>> {
         self.with_conn(|conn| {
             let Some(sess) = conn
                 .query_row(
@@ -948,9 +923,10 @@ impl BridgeStore {
                    AND b.state = 'pending'
                    AND i.room = ?2
                    AND i.expires_at > ?3
-                   AND i.observed_at > ?4
+                   AND {}
                    {}
                  ORDER BY i.seq ASC",
+                replay::age_filter(conn, "?4")?,
                 delivery::not_held_for_live_child()
             ))?;
             let candidates = stmt
@@ -960,7 +936,7 @@ impl BridgeStore {
 
             let mut ranked: Vec<(u8, i64, BridgeItem)> = Vec::new();
             for item in candidates {
-                if is_chain_echo_for(&item, recipient) {
+                if is_chain_echo_for(&item, recipient) || (item.data["manual_queue"] == true && (!human || !delivery::manual_target(&item, &sess))) {
                     continue;
                 }
                 if let Some(prio) = push_priority(&item, recipient, &touched) {
@@ -968,26 +944,17 @@ impl BridgeStore {
                 }
             }
             ranked.sort_by_key(|(prio, seq, _)| (*prio, *seq));
-            Ok(ranked
+            let mut items: Vec<_> = ranked
                 .into_iter()
                 .take(PUSH_MAX_ITEMS)
                 .map(|(_, _, item)| item)
-                .collect())
+                .collect();
+            delivery::render_lead_blockers_for_recipient(conn, recipient, &mut items)?;
+            Ok(items)
         })
     }
 
-    /// Format and return pending push items + their ids; caller flushes text first,
-    /// then calls [`Self::mark_pushed`].
-    pub fn prepare_push(&self, recipient: &str, now: f64) -> Result<Option<(String, Vec<String>)>> {
-        let items = self.select_for_push(recipient, now)?;
-        let Some(text) = format_injection(&items) else {
-            return Ok(None);
-        };
-        let ids = items.into_iter().map(|i| i.id).collect();
-        Ok(Some((text, ids)))
-    }
-
-    /// Mark items `pushed` for `recipient` after stdout flush succeeds.
+    /// Mark items `pushed` after stdout flush succeeds; one acked meanwhile keeps that, with the time.
     pub fn mark_pushed(&self, recipient: &str, item_ids: &[String], now: f64) -> Result<usize> {
         if item_ids.is_empty() {
             return Ok(0);
@@ -997,8 +964,8 @@ impl BridgeStore {
             let mut updated = 0usize;
             for id in item_ids {
                 updated += tx.execute(
-                    "UPDATE bridge_inbox SET state = 'pushed', pushed_at = ?3
-                     WHERE recipient = ?1 AND item_id = ?2 AND state = 'pending'",
+                    "UPDATE bridge_inbox SET state = iif(state = 'acked', state, 'pushed'), pushed_at = ?3
+                     WHERE recipient = ?1 AND item_id = ?2 AND (state = 'pending' OR state = 'acked' AND pushed_at IS NULL)",
                     params![recipient, id, now],
                 )?;
             }
@@ -1061,7 +1028,7 @@ impl BridgeStore {
                 if options.opens_history() { f64::NEG_INFINITY } else { now - PUSH_WINDOW_SECS }
             });
             let all = {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare(&format!(
                     "WITH RECURSIVE thread_items(id) AS (
                          SELECT ?7 WHERE ?7 IS NOT NULL
                          UNION
@@ -1081,10 +1048,11 @@ impl BridgeStore {
                        AND seq > ?2
                        AND expires_at > ?3
                        AND (to_session IS NULL OR to_session = ?4 OR origin_session = ?4)
-                       AND observed_at >= ?5 AND observed_at < ?6
+                       AND {} AND observed_at < ?6
                        AND (?7 IS NULL OR id IN (SELECT id FROM thread_items))
                      ORDER BY seq ASC",
-                )?;
+                    replay::pull_filter(conn, options.opens_history())?,
+                ))?;
                 let rows = stmt
                     .query_map(params![room, options.since_seq.unwrap_or(0), now, recipient,
                         since, options.before.unwrap_or(f64::INFINITY), options.thread], row_to_item)?
@@ -1110,6 +1078,7 @@ impl BridgeStore {
 
             let mut filtered: Vec<BridgeItem> = all
                 .into_iter()
+                .filter(|item| delivery::manual_visible(conn, item, &sess))
                 .filter(|item| {
                     if item.kind.is_stream_only() && !item.is_peer_reply() {
                         let explicit_self = item.origin.session == recipient
@@ -1132,11 +1101,14 @@ impl BridgeStore {
                 history::rank(conn, room, Some(recipient), &mut filtered, now)?;
             }
             filtered.truncate(options.limit.clamp(1, 50));
+            delivery::render_lead_blockers_for_recipient(conn, recipient, &mut filtered)?;
 
             if !filtered.is_empty() {
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 for item in &filtered {
-                    mark_item_pulled(&tx, recipient, item)?;
+                    if !options.defer_replays || !replay::is_replay(&tx, recipient, &item.id)? {
+                        mark_item_pulled(&tx, recipient, item)?;
+                    }
                 }
                 tx.commit()?;
             }
@@ -1188,10 +1160,10 @@ impl BridgeStore {
             if sess.left_at.is_some() || sess.room != room {
                 return Ok(None);
             }
-            let Some(item) = load_item_by_id(conn, item_id)? else {
+            let Some(mut item) = load_item_by_id(conn, item_id)? else {
                 return Ok(None);
             };
-            if item.room != room || item.expires_at.is_some_and(|at| at <= now) {
+            if item.room != room || item.expires_at.is_some_and(|at| at <= now) || !delivery::manual_visible(conn, &item, &sess) {
                 return Ok(None);
             }
             if item.kind.is_stream_only() && !item.is_peer_reply() && item.origin.session != recipient {
@@ -1212,6 +1184,11 @@ impl BridgeStore {
                     return Ok(None);
                 }
             }
+            delivery::render_lead_blockers_for_recipient(
+                conn,
+                recipient,
+                std::slice::from_mut(&mut item),
+            )?;
             let page = match &item.body {
                 Some(meta) => conn
                     .query_row(
@@ -1696,9 +1673,10 @@ fn has_pending_addressed_conn(conn: &Connection, recipient: &str, now: f64) -> R
                    AND {}
                    AND i.kind != 'turn'
                    AND i.expires_at > ?2
-                   AND i.observed_at > ?3
+                   AND {}
                  LIMIT 1",
-                delivery::TARGETED_TO_SESSION_SQL
+                delivery::TARGETED_TO_SESSION_SQL,
+                replay::age_filter(conn, "?3")?
             ),
             params![recipient, now, now - PUSH_WINDOW_SECS],
             |r| r.get(0),
@@ -1719,18 +1697,6 @@ fn load_item_by_id(conn: &Connection, id: &str) -> Result<Option<BridgeItem>> {
     )
     .optional()
     .map_err(Into::into)
-}
-
-fn load_chain_by_id(conn: &Connection, id: &str) -> Result<Option<Vec<String>>> {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT chain FROM bridge_items WHERE id = ?1",
-            params![id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    raw.map(|s| serde_json::from_str::<Vec<String>>(&s).map_err(Into::into))
-        .transpose()
 }
 
 fn load_deliveries(conn: &Connection, item_id: &str, now: f64) -> Result<Vec<DeliveryStatus>> {
@@ -1909,6 +1875,18 @@ pub(super) fn ensure_enrolled_in(
     now: f64,
     parent_root: Option<&str>,
 ) -> Result<bool> {
+    ensure_enrolled_with_mode(store, room, origin, agent, now, parent_root, None)
+}
+
+pub(super) fn ensure_enrolled_with_mode(
+    store: &BridgeStore,
+    room: &str,
+    origin: &Origin,
+    agent: Option<(u32, i64)>,
+    now: f64,
+    parent_root: Option<&str>,
+    independent: Option<bool>,
+) -> Result<bool> {
     store.upsert_session_with_binding(
         &SessionRecord {
             session: origin.session.clone(),
@@ -1924,6 +1902,7 @@ pub(super) fn ensure_enrolled_in(
         false,
         false,
         parent_root,
+        independent,
     )
 }
 
@@ -1935,10 +1914,21 @@ pub fn explicit_join(
     agent: Option<(u32, i64)>,
     now: f64,
 ) -> Result<()> {
+    explicit_join_with_mode(store, room, origin, agent, now, None)
+}
+
+pub(super) fn explicit_join_with_mode(
+    store: &BridgeStore,
+    room: &str,
+    origin: &Origin,
+    agent: Option<(u32, i64)>,
+    now: f64,
+    independent: Option<bool>,
+) -> Result<()> {
     if origin.session.trim().is_empty() {
         return Err(anyhow!("session id cannot be empty"));
     }
-    store.upsert_session(
+    let enrolled = store.upsert_session_with_binding(
         &SessionRecord {
             session: origin.session.clone(),
             provider: origin.provider,
@@ -1951,13 +1941,18 @@ pub fn explicit_join(
             left_at: None,
         },
         true,
+        false,
+        None,
+        independent,
     )?;
+    anyhow::ensure!(enrolled, "The bridge could not enroll this session.");
     Ok(())
 }
 
 #[path = "store_agents.rs"]
 mod agents;
 pub(crate) use agents::read_room_agents;
+mod causation;
 #[path = "store_delivery.rs"]
 mod delivery;
 #[path = "store_enrollment.rs"]
@@ -1967,9 +1962,12 @@ mod history;
 pub(crate) use history::PullOptions;
 #[path = "store_offsets.rs"]
 mod offsets;
+#[path = "store_replay.rs"]
+pub(super) mod replay;
 
 #[path = "store_presence.rs"]
 mod presence;
+pub(super) use presence::set_independent_conn;
 pub use presence::Mode;
 #[allow(unused_imports)] // For S2's "you are here" and the CLI; no engine reader yet.
 pub(crate) use presence::{read_presence, read_presence_conn, Presence};

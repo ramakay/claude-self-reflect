@@ -6,6 +6,10 @@
 //! `limits` list has a `weekly_scoped` row per model, and `weekly_scoped_shares` says how many of
 //! the week's points that model may take and has taken.
 //!
+//! The same answer has the all-models week (`weekly_all`). Claude Code reports that figure only
+//! when a window finishes a reply, so it is kept from here too: the meter and the gates that read
+//! it stay fresh while every window is idle.
+//!
 //! # The token
 //!
 //! * It is Claude Code's own OAuth access token, read from the login Keychain (service
@@ -84,6 +88,48 @@ fn with_model_limits(mut limits: Value, paths: &Paths, now: f64, ask: bool) -> V
     limits
 }
 
+/// Puts the fetched all-models week, with its own `at`, over an older figure: in the session's
+/// windows (`kept`, as `masthead::kept_status` gives it) and in the account's (`limits`, read at
+/// `limits_at`). A session with no windows of its own is left without them.
+pub(super) fn newest_week(
+    paths: &Paths,
+    kept: &mut Value,
+    limits: &mut Value,
+    limits_at: Option<f64>,
+    now: f64,
+) {
+    if !on(&paths.keep) {
+        return;
+    }
+    let read = super::paths::read_json(&paths.keep.join(FILE));
+    let Some(at) = read["at"]
+        .as_f64()
+        .filter(|at| now - at < SHOWN_FOR && now >= at - 60.)
+    else {
+        return;
+    };
+    let mut week = read["seven_day"].clone();
+    if !week.is_object() {
+        return;
+    }
+    week["at"] = json!(at);
+    if kept["at"].as_f64().is_none_or(|seen| at > seen) {
+        if let Some(rates) = kept
+            .pointer_mut("/fields/rate_limits")
+            .and_then(Value::as_object_mut)
+            .filter(|rates| !rates.is_empty())
+        {
+            rates.insert("seven_day".into(), week.clone());
+        }
+    }
+    if limits_at.is_none_or(|seen| at > seen) {
+        if !limits.is_object() {
+            *limits = json!({});
+        }
+        limits["seven_day"] = week;
+    }
+}
+
 /// Starts one detached fetch unless another pane is already making one. A failed fetch keeps the
 /// last reading (it ages out by `SHOWN_FOR`) and records when it asked, so it waits `REFRESH`.
 fn ask_later(paths: &Paths, now: f64) {
@@ -97,21 +143,31 @@ fn ask_later(paths: &Paths, now: f64) {
     let keep = paths.keep.clone();
     std::thread::spawn(move || {
         let now = super::agy::now_secs();
-        let file = keep.join(FILE);
-        let mut kept = super::paths::read_json(&file);
-        if let Some(body) = token(now).and_then(|t| fetch(&t)) {
-            kept = reading(&body, now);
-        }
-        if !kept.is_object() {
-            kept = json!({});
-        }
-        kept["asked"] = json!(now);
-        let tmp = keep.join(format!("{FILE}.{}", std::process::id()));
-        if std::fs::write(&tmp, kept.to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, &file);
-        }
+        let body = token(now).and_then(|t| fetch(&t));
+        store(&keep, body.as_ref(), now);
         let _ = std::fs::remove_file(&stamp);
     });
+}
+
+/// Keeps one fetch made at `now`: its reading, or the last one after a failed fetch. A fetched
+/// all-models week also joins the usage history, which the gates and the reset forecast read.
+fn store(keep: &Path, body: Option<&Value>, now: f64) {
+    let file = keep.join(FILE);
+    let mut kept = match body {
+        Some(body) => reading(body, now),
+        None => super::paths::read_json(&file),
+    };
+    if body.is_some() {
+        super::forecast::record(keep, now, &kept);
+    }
+    if !kept.is_object() {
+        kept = json!({});
+    }
+    kept["asked"] = json!(now);
+    let tmp = keep.join(format!("{FILE}.{}", std::process::id()));
+    if std::fs::write(&tmp, kept.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &file);
+    }
 }
 
 /// Claude Code's OAuth access token, if the Keychain has one that is not about to expire.
@@ -170,7 +226,8 @@ fn fetch(token: &str) -> Option<Value> {
 
 /// The kept reading: one row per model with its own weekly limit, as `{model, used, resets,
 /// of_week, allowance}` (`used` its own percent; `of_week` the week's points it has taken and
-/// `allowance` the most it may take, when the endpoint says).
+/// `allowance` the most it may take, when the endpoint says). The all-models week is `seven_day`,
+/// in the shape of the session's own windows.
 pub fn reading(body: &Value, at: f64) -> Value {
     let shares = super::array(&body["weekly_scoped_shares"]);
     let scoped: Vec<Value> = super::array(&body["limits"])
@@ -191,7 +248,18 @@ pub fn reading(body: &Value, at: f64) -> Value {
             }))
         })
         .collect();
-    json!({"at": at, "scoped": scoped})
+    let mut out = json!({"at": at, "scoped": scoped});
+    let week = super::array(&body["limits"])
+        .iter()
+        .find(|l| l["kind"] == "weekly_all")
+        .and_then(|l| {
+            let resets = l["resets_at"].as_str().and_then(super::paths::epoch)?;
+            Some(json!({"used_percentage": l["percent"].as_f64()?, "resets_at": resets}))
+        });
+    if let Some(week) = week {
+        out["seven_day"] = week;
+    }
+    out
 }
 
 /// Puts a column per model with its own weekly limit after Claude's windows, and stacks each
@@ -400,5 +468,76 @@ mod tests {
         assert_eq!(got["scoped"][0]["model"], "Fable");
         assert_eq!(got["scoped_at"], NOW - 60.);
         assert_eq!(with(json!({}), &paths, NOW + SHOWN_FOR, false), json!({}));
+    }
+
+    #[test]
+    fn a_fetch_keeps_the_weekly_reading_fresh_while_no_window_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path();
+        let left = |now: f64| {
+            crate::bridge::gates::local_reading(keep, "Claude", "weekly", 1800, now)
+                .map(|r| (r.left, r.age))
+        };
+        let resets = super::super::paths::epoch("2026-11-29T14:00:00Z").unwrap();
+        super::super::forecast::record_one(keep, NOW - 7200., "seven_day", 70., resets);
+        assert_eq!(left(NOW), None, "the last reply is two hours old");
+        store(keep, Some(&body()), NOW);
+        assert_eq!(left(NOW + 60.), Some((23., 60.)));
+        // A failed fetch keeps the reading and its time, and adds no row.
+        store(keep, None, NOW + 300.);
+        let kept = super::super::paths::read_json(&keep.join(FILE));
+        assert_eq!(kept["at"], NOW);
+        assert_eq!(kept["asked"], NOW + 300.);
+        assert_eq!(kept["seven_day"]["used_percentage"], 77.);
+        assert_eq!(left(NOW + 300.), Some((23., 300.)));
+        // An answer with no all-models row is no reading of the week.
+        let mut bare = body();
+        bare["limits"].as_array_mut().unwrap().remove(0);
+        store(keep, Some(&bare), NOW + 600.);
+        assert_eq!(left(NOW + 600.), Some((23., 600.)));
+    }
+
+    #[test]
+    fn a_newer_fetched_week_replaces_an_idle_windows_own_figure() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        std::fs::create_dir_all(&paths.keep).unwrap();
+        store(&paths.keep, Some(&body()), NOW - 60.);
+        let own = |at: f64| {
+            json!({"at": at, "fields": {"rate_limits": {
+                "five_hour": {"used_percentage": 5.},
+                "seven_day": {"used_percentage": 70.},
+            }}})
+        };
+        let old = json!({"seven_day": {"used_percentage": 71.}});
+        let run = |mut kept: Value, limits_at: Option<f64>| {
+            let mut limits = old.clone();
+            newest_week(&paths, &mut kept, &mut limits, limits_at, NOW);
+            (kept, limits)
+        };
+        // Off until the person turns the fetch on.
+        assert_eq!(
+            run(own(NOW - 7200.), Some(NOW - 7200.)),
+            (own(NOW - 7200.), old.clone())
+        );
+        std::fs::write(paths.keep.join(SWITCH), r#"{"on": true}"#).unwrap();
+        let (kept, limits) = run(own(NOW - 7200.), Some(NOW - 7200.));
+        let rates = &kept["fields"]["rate_limits"];
+        for week in [&rates["seven_day"], &limits["seven_day"]] {
+            assert_eq!(week["used_percentage"], 77.);
+            assert_eq!(week["at"], NOW - 60.);
+        }
+        assert_eq!(rates["five_hour"]["used_percentage"], 5.);
+        // The history gets the figure under its own time, not the session's.
+        let other = tempfile::tempdir().unwrap();
+        super::super::forecast::record(other.path(), NOW - 7200., rates);
+        let file = other.path().join(super::super::forecast::FILE);
+        let row = super::super::forecast::last_of(&file, "seven_day").unwrap();
+        assert_eq!((row.at, row.used), (NOW - 60., 77.));
+        // A newer reply wins, and a session with no windows gets none.
+        assert_eq!(run(own(NOW), Some(NOW)), (own(NOW), old.clone()));
+        assert_eq!(run(Value::Null, Some(NOW)), (Value::Null, old.clone()));
+        let none = json!({"at": null, "fields": {"rate_limits": {}}});
+        assert_eq!(run(none.clone(), Some(NOW)).0, none);
     }
 }

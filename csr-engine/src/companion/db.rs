@@ -9,8 +9,8 @@ use std::sync::Arc;
 type RecapCache =
     BTreeMap<(String, String), (std::time::Instant, Option<super::repo_recap::RepoRecap>)>;
 
-/// A remembered answer: the `data_version` it was read at.
-type Remembered = (Option<i64>, Vec<Vec<Value>>);
+/// A remembered answer: the `data_version` it was read at, and when.
+type Remembered = (Option<i64>, std::time::Instant, Vec<Vec<Value>>);
 const REMEMBERED: usize = 256;
 
 pub struct Db {
@@ -179,23 +179,42 @@ impl Db {
     /// changed (`data_version`, which a commit from any connection moves, a WAL one included);
     /// without a version there is no memory.
     pub fn remembered_query(&self, sql: &str, params: &[Value]) -> Vec<Vec<Value>> {
+        self.remembered_for(std::time::Duration::ZERO, sql, params)
+    }
+    /// `remembered_query`, and in a pane that keeps its reads the answer also stands past a commit
+    /// for `hold`. Commits come every few seconds all day, nearly all of them about something
+    /// else, and in a large database one such scan is a quarter of what a frame costs.
+    pub fn remembered_for(
+        &self,
+        hold: std::time::Duration,
+        sql: &str,
+        params: &[Value],
+    ) -> Vec<Vec<Value>> {
         let key = format!("{sql}\u{0}{}", Value::Array(params.to_vec()));
         let version = self.version();
-        if let Some((read_at, rows)) = self.remembered.borrow().get(&key) {
-            if version.is_some() && *read_at == version {
+        let held = super::bridge_view::room_reads_kept();
+        if let Some((read_at, at, rows)) = self.remembered.borrow().get(&key) {
+            if version.is_some() && (*read_at == version || held && at.elapsed() < hold) {
                 return rows.clone();
             }
         }
-        let rows = self.query(sql, params);
+        let Ok(rows) = self.try_query(sql, params) else {
+            return Vec::new();
+        };
         let mut kept = self.remembered.borrow_mut();
         if kept.len() >= REMEMBERED {
             kept.clear();
         }
-        kept.insert(key, (version, rows.clone()));
+        kept.insert(key, (version, std::time::Instant::now(), rows.clone()));
         rows
     }
-    pub fn remembered_scalar(&self, sql: &str, params: &[Value]) -> Value {
-        self.remembered_query(sql, params)
+    pub fn remembered_scalar(
+        &self,
+        hold: std::time::Duration,
+        sql: &str,
+        params: &[Value],
+    ) -> Value {
+        self.remembered_for(hold, sql, params)
             .into_iter()
             .next()
             .and_then(|r| r.into_iter().next())
@@ -247,10 +266,17 @@ impl Db {
         self.read_shifts(root, Some(file))
     }
     fn read_shifts(&self, root: &Path, file: Option<&Path>) -> Vec<Value> {
-        if git(root, &["rev-parse", "--show-toplevel"]).is_none() {
+        if !root.is_dir()
+            || crate::extraction::repo_root::git_place_cached(
+                root,
+                std::time::Instant::now() + crate::process::GIT_TIMEOUT,
+            )
+            .is_none()
+        {
             return vec![];
         }
-        let floor = self.scalar(
+        let floor = self.remembered_scalar(
+            std::time::Duration::ZERO,
             "select coalesce((select cast(value as integer) from meta where \
                 key='witness_verdicts_v2_floor'),0)",
             &[],
@@ -269,7 +295,7 @@ impl Db {
                 max(v2.id) from witness_verdicts v2 where \
                 v2.witness_id=v.witness_id)"
         );
-        let rows = self.query(&sql, &[floor, json!(target)]);
+        let rows = self.remembered_query(&sql, &[floor, json!(target)]);
         let mut grouped = BTreeMap::<String, Value>::new();
         for r in rows {
             let path = r[0].as_str().unwrap_or("");
@@ -478,6 +504,41 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shift_reads_reuse_unchanged_rows_and_see_new_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let paths = Paths::new(dir.path().to_owned());
+        std::fs::create_dir_all(paths.db.parent().unwrap()).unwrap();
+        let writer = rusqlite::Connection::open(&paths.db).unwrap();
+        writer.execute_batch("create table meta(key text,value text); create table witness_ledger(id integer,file text,symbol text); create table witness_verdicts(id integer,witness_id integer,verdict text,receipt_oid text,receipt_committed_at text,created_at text);").unwrap();
+        let add = |id: i64, name: &str| {
+            writer
+                .execute(
+                    "insert into witness_ledger values(?1,?2,?3)",
+                    rusqlite::params![id, repo.join(name).to_string_lossy(), name],
+                )
+                .unwrap();
+            writer.execute("insert into witness_verdicts values(?1,?1,'superseded_by','abcdef12',null,'2026-12-26T00:00:00Z')", [id]).unwrap();
+        };
+        add(1, "one.rs");
+        let db = Db::open(&paths).unwrap();
+        assert_eq!(db.read_shifts(&repo, None).len(), 1);
+        let reads = db.queries();
+        assert_eq!(db.read_shifts(&repo, None).len(), 1);
+        assert_eq!(db.queries(), reads);
+        add(2, "two.rs");
+        assert_eq!(db.read_shifts(&repo, None).len(), 2);
+        assert!(db.queries() > reads);
+    }
+
     #[test]
     fn test_db_reads_never_create_or_migrate() {
         let d = tempfile::tempdir().unwrap();

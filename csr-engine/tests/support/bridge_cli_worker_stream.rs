@@ -18,7 +18,7 @@ fn codex_observation_keeps_the_worker_running_until_exit() {
 echo '{"type":"item.completed","item":{"type":"command_execution","command":"gh pr create"}}'
 for i in 1 2 3 4 5 6 7 8 9 10; do test ! -f "$HOME/finish" || exit 0; sleep 1; done"#,
     );
-    let id = f.id("astra", &f.repo);
+    let id = f.id("sol", &f.repo);
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         let rows: Value = serde_json::from_str(&f.call(&["ps", "--json"])).unwrap();
@@ -231,7 +231,7 @@ fn supervisor_stops_a_loop_and_posts_one_blocker() {
             "exceeded the output token limit",
         ),
         (
-            "astra",
+            "sol",
             "codex",
             codex,
             r#"{"type":"turn.started"}"#,
@@ -239,7 +239,7 @@ fn supervisor_stops_a_loop_and_posts_one_blocker() {
             "step 1 · 40000 output tokens",
         ),
         (
-            "astra",
+            "sol",
             "codex",
             codex,
             &repeated_codex,
@@ -379,7 +379,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":3038000,"outpu
 touch "$HOME/natural-exit""#
         ),
     );
-    let run = f.id("astra", &f.repo);
+    let run = f.id("sol", &f.repo);
     let first = f.wait(&run);
     assert_eq!(first["state"], "done", "{first}");
     assert!(f.root.join("natural-exit").is_file());
@@ -409,19 +409,19 @@ fn budget1_inherits_only_the_agy_leads_model_bucket() {
         ),
         (
             Some("gemini-4-neon-high"),
-            "astra",
+            "sol",
             0.80,
             0.10,
             &["gemini", "quota"][..],
         ),
         (
             Some("claude-opus-5-5-high"),
-            "astra",
+            "sol",
             0.10,
             0.80,
             &["claude-gpt", "quota"][..],
         ),
-        (None, "astra", 0.80, 0.10, &["gemini", "quota"][..]),
+        (None, "sol", 0.80, 0.10, &["gemini", "quota"][..]),
     ] {
         let f = Fixture::new();
         if let Some(model) = lead_model {
@@ -433,10 +433,10 @@ fn budget1_inherits_only_the_agy_leads_model_bucket() {
             .unwrap();
         }
         let (head, lanes) = f.policy.split_once("[lanes.neon]").unwrap();
-        let (neon, rest) = lanes.split_once("[lanes.astra]").unwrap();
+        let (neon, rest) = lanes.split_once("[lanes.sol]").unwrap();
         let neon = neon.replace("gates=[\"quota\"]", "gates=[\"quota\",\"gemini\"]");
         let policy = format!(
-            r#"{head}[lanes.neon]{neon}[lanes.astra]{rest}
+            r#"{head}[lanes.neon]{neon}[lanes.sol]{rest}
 [gates.gemini]
 kind="reading"
 group="Gemini Models"
@@ -575,7 +575,7 @@ for i in 1 2 3 4; do /bin/sleep 1; done
 touch "$HOME/natural-exit""#
         ),
     );
-    let run = f.id("astra", &f.repo);
+    let run = f.id("sol", &f.repo);
     let state = f.wait(&run);
     assert_eq!(state["state"], "looping, stopped", "{state}");
     assert!(
@@ -986,7 +986,7 @@ printf '%s\n' '{"type":"item.completed","item":{"id":"item_1","type":"command_ex
 printf '%s\n' '{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"stat /repo/.env && git commit -m \"note .env\"","exit_code":0}}'
 sleep 0.2"#,
     );
-    let codex_run = f.id("astra", &f.repo);
+    let codex_run = f.id("sol", &f.repo);
     assert_eq!(f.wait(&codex_run)["state"], "done");
 
     let db = rusqlite::Connection::open(f.keep.join("bridge.db")).unwrap();

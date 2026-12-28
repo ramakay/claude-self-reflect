@@ -6,7 +6,7 @@
 //! Scoring formula: weighted combination via LAPI phase profiles (see weights.rs).
 //! Recency decay: 2^(-age/14) — 14-day half-life to suppress stale results.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// A search result enriched with multi-signal scoring.
 #[derive(Debug, Clone)]
@@ -229,6 +229,44 @@ pub fn apply_outcome_multiplier(base_score: f32, successes: i64, failures: i64) 
     let ratio = successes as f32 / total as f32; // 0.0 to 1.0
     let delta = (ratio - 0.5) * 0.2; // -0.1 to +0.1
     (base_score * (1.0 + delta)).clamp(0.05, 1.0)
+}
+
+/// The pick-up boost is opt-in (`CSR_OUTCOME_BOOST=1`). Every session end writes "success" and
+/// nothing writes "failure", so it can only raise what was already shown.
+pub fn outcome_boost_opted_in(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Apply the pick-up boost to `scored` and re-sort it. Off reads nothing.
+pub fn apply_outcome_boost(
+    scored: &mut [ScoredResult],
+    enabled: bool,
+    stats: impl FnOnce(&[&str]) -> Option<HashMap<String, (i64, i64)>>,
+) {
+    if !enabled {
+        return;
+    }
+    let memory_ids: Vec<&str> = scored
+        .iter()
+        .filter_map(|r| r.memory_id.as_deref())
+        .collect();
+    let Some(stats) = stats(&memory_ids) else {
+        return;
+    };
+    for result in scored.iter_mut() {
+        if let Some(&(successes, failures)) = result
+            .memory_id
+            .as_ref()
+            .and_then(|id| stats.get(id.as_str()))
+        {
+            result.final_score = apply_outcome_multiplier(result.final_score, successes, failures);
+        }
+    }
+    scored.sort_by(|a, b| {
+        b.final_score
+            .partial_cmp(&a.final_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 }
 
 /// Compute recency boost: 1.0 for today, decaying with age.
@@ -787,6 +825,42 @@ mod tests {
         assert_eq!(unchanged, 0.5);
         let unchanged2 = apply_outcome_multiplier(0.5, 2, 0);
         assert_eq!(unchanged2, 0.5);
+    }
+
+    #[test]
+    fn the_pick_up_boost_is_off_unless_asked_for() {
+        assert!(!outcome_boost_opted_in(None));
+        assert!(!outcome_boost_opted_in(Some("0")));
+        assert!(outcome_boost_opted_in(Some("1")));
+        let raw = |id: &str| RawResult {
+            content: id.into(),
+            author: None,
+            min_trust: crate::provenance::TrustTier::Unknown,
+            score: 0.5,
+            source: "chunk".into(),
+            timestamp: None,
+            files: vec![],
+            error_patterns: vec![],
+            tags: vec![],
+            conversation_id: None,
+            memory_id: Some(id.into()),
+        };
+        let mut scored =
+            rank_results_with_continuity(vec![raw("a"), raw("b")], &[], &[], None, None);
+        (scored[0].final_score, scored[1].final_score) = (0.45, 0.43);
+        let ids = |rows: &[ScoredResult]| {
+            rows.iter()
+                .map(|r| (r.memory_id.clone().unwrap(), r.final_score))
+                .collect::<Vec<_>>()
+        };
+        let before = ids(&scored);
+        let picked_up = before[1].0.clone();
+        apply_outcome_boost(&mut scored, false, |_| panic!("off reads nothing"));
+        assert_eq!(ids(&scored), before);
+        apply_outcome_boost(&mut scored, true, |_| {
+            Some(HashMap::from([(picked_up.clone(), (5, 0))]))
+        });
+        assert_eq!(scored[0].memory_id.as_deref(), Some(picked_up.as_str()));
     }
 
     #[test]

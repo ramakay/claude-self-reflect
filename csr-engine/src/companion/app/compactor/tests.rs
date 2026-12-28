@@ -8,6 +8,7 @@
 
 mod engine;
 pub(crate) mod kit;
+mod panel;
 
 use super::outside::{compactor_window, NATIVE_DEFAULT_WINDOW};
 

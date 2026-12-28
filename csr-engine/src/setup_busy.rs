@@ -65,6 +65,16 @@ pub(super) async fn import_conversations_step(eng: &Engine, projects_dir: &Path)
     eprintln!("  Found {} JSONL files to process", total_files);
 
     let daemon_follows = !super::daemon_opted_out();
+    if !daemon_follows || !cfg!(target_os = "macos") {
+        let storage = eng.storage().clone();
+        let built = tokio::task::spawn_blocking(move || storage.prepare_import_indexes()).await?;
+        tolerate_lock("the import indexes", false, built)?;
+    }
+    tolerate_lock(
+        "tail repair",
+        daemon_follows,
+        crate::tail_heal::foreground(eng, daemon_follows && cfg!(target_os = "macos")).await,
+    )?;
     let result = eng.import_conversations(None).await;
     if let Some(imported) = tolerate_lock("the conversation import", daemon_follows, result)? {
         eprintln!("  Imported {} chunks", imported);

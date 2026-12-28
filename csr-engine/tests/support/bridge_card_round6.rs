@@ -52,12 +52,12 @@ fn probe(pane: &Pane, page: bool, solo: bool, theme: Theme) {
                             || (label == "Claude" && r.4.starts_with("Claude Code"))
                             // The map captions a session by its roster name (T1.6).
                             || (label == "Claude" && r.4.starts_with("claude-"))
-                            || (label == "Neon" && r.4.starts_with("AGY (Neon)")))
+                            || (label == "Neon" && r.4.starts_with("agy (Neon)")))
                 } else {
                     r.3 <= card.top + 152.
                         && (r.4 == label
                             || (label == "Claude" && r.4.starts_with("Claude Code"))
-                            || (label == "Neon" && r.4.starts_with("AGY (Neon)")))
+                            || (label == "Neon" && r.4.starts_with("agy (Neon)")))
                 }
         });
         let mut marks = 0;

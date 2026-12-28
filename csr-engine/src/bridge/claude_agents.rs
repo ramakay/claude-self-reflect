@@ -12,18 +12,19 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use anyhow::Result;
 use serde_json::{json, Value};
 
 use super::agents::{self, valid_id, AgentKey, AgentRecord, SCAN_WINDOW_SECS, TOUCH_SECS};
 use super::claude::{body_from_tool_input, relative_to_worktree};
+use super::codex::reader::published;
+use super::edit_spool::{Edit, Hook};
 use super::item::{ItemKind, Origin, Provider, Trust};
-use super::scope;
+use super::scope::{self, room_deadline, HOOK_ROOM_BUDGET};
 use super::store::{self, BridgeStore, PublishRequest};
 use crate::hooks::HookInput;
-
-const ROOM_BUDGET: Duration = Duration::from_millis(150);
 
 /// A meta file is a few hundred bytes; anything over this is not one.
 const MAX_META_BYTES: u64 = 64 * 1024;
@@ -183,39 +184,83 @@ pub(crate) fn on_post_tool_use(
     let Some(cwd) = cwd else {
         return 0;
     };
-    let Some((room, worktree)) = scope::resolve_room(&cwd, Instant::now() + ROOM_BUDGET) else {
-        return 0;
+    let hook = Hook {
+        keep,
+        provider: Provider::Claude,
+        session: &key.parent_session,
+        cwd: &cwd,
+        // The parent's own hook enrolls the parent.
+        agent: None,
+        now,
     };
+    let late = |room: Option<(&str, &str)>| {
+        hook.defer(room, Edit::claude(input, touched_paths));
+        0
+    };
+    let deadline = room_deadline(HOOK_ROOM_BUDGET);
+    let Some((room, worktree)) = scope::resolve_room(&cwd, deadline) else {
+        // Git was late, or this folder has no room.
+        return if Instant::now() < deadline {
+            0
+        } else {
+            late(None)
+        };
+    };
+    let place = (room.as_str(), worktree.as_str());
     let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) else {
-        return 0;
+        return late(Some(place));
     };
     if !parent_is_live(&store, &key.parent_session, &room) {
-        return 0;
+        // A parent whose own hooks were all late has no row yet. Its next one makes it.
+        return match store.session_by_id(&key.parent_session) {
+            Ok(None) | Err(_) => late(Some(place)),
+            Ok(Some(_)) => 0,
+        };
     }
     let rec = hook_record(&key, &room, input, now);
-    if store.upsert_agent(&rec).is_err() {
-        return 0;
+    match store.upsert_agent(&rec) {
+        Ok(_) => {}
+        Err(error) if store::is_busy_error(&error) => return late(Some(place)),
+        Err(_) => return 0,
     }
-    if !store
-        .has_other_active_peer(&room, &key.parent_session, now)
-        .unwrap_or(false)
-    {
-        return 0;
+    hook.file_here(&store, place);
+    if hook.waits_for_a_peer(&store, &room) {
+        return late(Some(place));
+    }
+    publish_edits(&store, keep, input, touched_paths, place, (now, now))
+        .unwrap_or_else(|_| late(Some(place)))
+}
+
+/// One `file_changed` note of the parent for each file its child touched, made at `at` and told
+/// at `now`, as `claude::publish_edits`. The child's row is left alone: it can have ended since.
+pub(super) fn publish_edits(
+    store: &BridgeStore,
+    keep: &Path,
+    input: &HookInput,
+    touched_paths: &[String],
+    (room, worktree): (&str, &str),
+    (at, now): (f64, f64),
+) -> Result<usize> {
+    let Some(key) = child_key(input) else {
+        return Ok(0);
+    };
+    if !store.has_other_active_peer(room, &key.parent_session, now)? {
+        return Ok(0);
     }
     let origin = Origin {
         provider: Provider::Claude,
         session: key.parent_session.clone(),
-        worktree: worktree.clone(),
+        worktree: worktree.to_owned(),
     };
-    let tag = agents::item_tag(&rec);
+    let tag = agents::item_tag(&hook_record(&key, room, input, at));
     let tool_name = input.tool_name.as_deref().unwrap_or("Edit");
-    let nonce = (now * 1_000_000.0) as u64;
-    let mut published = 0;
+    let nonce = (at * 1_000_000.0) as u64;
+    let mut told = 0;
     for (idx, raw_path) in touched_paths.iter().enumerate() {
-        let Some(rel) = relative_to_worktree(raw_path, &worktree) else {
+        let Some(rel) = relative_to_worktree(raw_path, worktree) else {
             continue;
         };
-        let _ = store.record_touched_file(&key.parent_session, &rel, now);
+        let _ = store.record_touched_file(&key.parent_session, &rel, at);
         let body = if tool_name == "Bash" {
             None
         } else {
@@ -227,7 +272,7 @@ pub(crate) fn on_post_tool_use(
             "Edited"
         };
         let req = PublishRequest {
-            room: room.clone(),
+            room: room.to_owned(),
             origin: origin.clone(),
             kind: ItemKind::FileChanged,
             summary: format!("{verb} {rel}"),
@@ -241,14 +286,14 @@ pub(crate) fn on_post_tool_use(
                 key.agent_id
             ),
             caused_by: None,
-            observed_at: now,
+            observed_at: at,
             ttl_secs: None,
         };
-        if store.publish(req, Some(keep)).is_ok() {
-            published += 1;
+        if published(store.publish_at(req, Some(keep), None, now))? {
+            told += 1;
         }
     }
-    published
+    Ok(told)
 }
 
 /// Mid-turn delivery inside a subagent: only the child's own addressed items, never the

@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::{
     clear_addressed_signal, has_pending_addressed_conn, is_chain_echo_for, load_deliveries,
-    normalize_subscription_kinds, row_to_item, row_to_session, scope, subscription_matches,
+    normalize_subscription_kinds, replay, row_to_item, row_to_session, scope, subscription_matches,
     BridgeStore, ItemView, Subscription, PIDLESS_IDLE_SECS,
 };
 use crate::bridge::item::{format_injection, BridgeItem, ItemKind, Trust};
@@ -17,7 +17,48 @@ use crate::bridge::MID_TURN_MAX_PER_TURN;
 
 const CONTEXT_STATE_STALE_SECS: f64 = 600.0;
 
+pub(super) fn manual_target(item: &BridgeItem, session: &super::SessionRecord) -> bool {
+    item.origin.worktree == session.worktree
+        && item.data["process"] == serde_json::json!([session.agent_pid, session.agent_started_at])
+}
+
+pub(super) fn manual_visible(
+    conn: &rusqlite::Connection,
+    item: &BridgeItem,
+    session: &super::SessionRecord,
+) -> bool {
+    item.data["manual_queue"] != true || (manual_target(item, session) && conn.query_row(
+        "SELECT pushed_at IS NOT NULL FROM bridge_inbox WHERE recipient=?1 AND item_id=?2",
+        params![session.session, item.id], |r| r.get::<_, bool>(0),
+    ).unwrap_or(false))
+}
+
 pub(super) const TARGETED_TO_SESSION_SQL: &str = "(i.to_session = ?1 OR (i.to_session IS NULL AND i.kind = 'decision' AND json_type(i.data, '$.notify_sessions') = 'array' AND EXISTS (SELECT 1 FROM json_each(i.data, '$.notify_sessions') WHERE value = ?1)))";
+
+pub(super) fn render_lead_blockers_for_recipient(
+    conn: &rusqlite::Connection,
+    recipient: &str,
+    items: &mut [BridgeItem],
+) -> Result<()> {
+    let guidance = super::super::independent::LEAD_TAKE_GUIDANCE;
+    let mut blockers = items
+        .iter_mut()
+        .filter(|item| {
+            item.kind == ItemKind::Blocker
+                && item.trust == Trust::Observed
+                && item.to.is_none()
+                && item.data["auto_handoff"] == true
+                && item.data["monitor"] == true
+                && item.summary.ends_with(guidance)
+        })
+        .peekable();
+    if blockers.peek().is_some() && super::presence::is_independent_conn(conn, recipient)? {
+        for item in blockers {
+            item.summary.truncate(item.summary.len() - guidance.len());
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn targets_session(item: &BridgeItem, recipient: &str) -> bool {
     item.to.as_deref() == Some(recipient)
@@ -106,6 +147,43 @@ pub(super) fn filter_live_context_state(
 }
 
 impl BridgeStore {
+    pub(crate) fn addressed_receipt(&self, recipient: &str, item: &str) -> Result<(String, bool)> {
+        self.with_conn(|conn| Ok(conn.query_row(
+            "SELECT state, pushed_at IS NOT NULL FROM bridge_inbox WHERE recipient=?1 AND item_id=?2",
+            params![recipient, item],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?))
+    }
+
+    /// Select pending items without marking them pushed.
+    pub fn select_for_push(&self, recipient: &str, now: f64) -> Result<Vec<BridgeItem>> {
+        self.select_prompt_items(recipient, now, false)
+    }
+
+    pub fn prepare_push(&self, recipient: &str, now: f64) -> Result<Option<(String, Vec<String>)>> {
+        self.prepare_prompt_items(recipient, now, false)
+    }
+
+    /// A human's prompt can carry manual dream requests. Automated turns and briefs cannot.
+    pub(crate) fn prepare_human_push(
+        &self,
+        recipient: &str,
+        now: f64,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        self.prepare_prompt_items(recipient, now, true)
+    }
+
+    fn prepare_prompt_items(
+        &self,
+        recipient: &str,
+        now: f64,
+        human: bool,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        let items = self.select_prompt_items(recipient, now, human)?;
+        Ok(format_injection(&items)
+            .map(|text| (text, items.into_iter().map(|item| item.id).collect())))
+    }
+
     /// Subscribe `subscriber_session` to items from `source_session` (for rubber-duck
     /// streams, e.g. `kinds = "all"`).
     pub fn subscribe(
@@ -328,6 +406,7 @@ impl BridgeStore {
                 .filter(|item| !item.chain.iter().any(|h| h == subscriber_session))
                 .take(limit)
                 .collect();
+            render_lead_blockers_for_recipient(conn, subscriber_session, &mut filtered)?;
 
             if !filtered.is_empty() {
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -404,10 +483,11 @@ impl BridgeStore {
                    AND i.room = ?2
                    AND {}
                    AND i.kind != 'turn'
-                   AND i.expires_at > ?3 AND i.observed_at > ?4
+                   AND i.expires_at > ?3 AND {}
                    {}
                  ORDER BY i.seq ASC",
                 TARGETED_TO_SESSION_SQL,
+                replay::age_filter(conn, "?4")?,
                 not_held_for_live_child()
             ))?;
             let candidates = stmt
@@ -415,7 +495,8 @@ impl BridgeStore {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(candidates
                 .into_iter()
-                .find(|item| !is_chain_echo_for(item, recipient)))
+                // A dream whose line the person must see goes with a prompt only.
+                .find(|item| item.data["with_prompt"] != true && !is_chain_echo_for(item, recipient)))
         })?;
         let Some(item) = item else {
             return Ok(None);
@@ -428,7 +509,8 @@ impl BridgeStore {
 
     /// Commit a Tier 1 mid-turn delivery AFTER stdout flush succeeds: marks the
     /// inbox row `pushed`, increments the turn guard counter, and clears the
-    /// fast signal file if no pending addressed items remain.
+    /// fast signal file if no pending addressed items remain. A row that was
+    /// acked between the writing and this mark stays acked and gets the time.
     pub fn mark_mid_turn_pushed(
         &self,
         recipient: &str,
@@ -440,8 +522,9 @@ impl BridgeStore {
         let (updated, more) = self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let updated = tx.execute(
-                "UPDATE bridge_inbox SET state = 'pushed', pushed_at = ?3
-                 WHERE recipient = ?1 AND item_id = ?2 AND state = 'pending'",
+                "UPDATE bridge_inbox SET state = iif(state = 'acked', state, 'pushed'), pushed_at = ?3
+                 WHERE recipient = ?1 AND item_id = ?2
+                   AND (state = 'pending' OR state = 'acked' AND pushed_at IS NULL)",
                 params![recipient, item_id, now],
             )?;
             if updated > 0 {
@@ -518,10 +601,11 @@ impl BridgeStore {
                    AND i.room = ?2
                    AND {}
                    AND i.kind != 'turn'
-                   AND i.expires_at > ?3 AND i.observed_at > ?4
+                   AND i.expires_at > ?3 AND {}
                    {}
                  ORDER BY i.seq ASC",
                 TARGETED_TO_SESSION_SQL,
+                replay::age_filter(conn, "?4")?,
                 not_held_for_live_child()
             ))?;
             let candidates = stmt
@@ -619,7 +703,7 @@ impl BridgeStore {
             if used >= max_per_run {
                 return Ok(None);
             }
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT i.seq, i.id, i.room, i.origin_session, i.origin_provider, i.kind,
                         i.summary, i.data, i.to_session, i.trust, i.chain, i.caused_by,
                         i.body_kind, i.body_bytes, i.observed_at, i.expires_at,
@@ -632,9 +716,10 @@ impl BridgeStore {
                    AND i.to_session = ?1
                    AND json_extract(i.data, '$.to_agent') = ?5
                    AND i.kind != 'turn'
-                   AND i.expires_at > ?3 AND i.observed_at > ?4
+                   AND i.expires_at > ?3 AND {}
                  ORDER BY i.seq ASC",
-            )?;
+                replay::age_filter(conn, "?4")?,
+            ))?;
             let candidates = stmt
                 .query_map(
                     params![parent, sess.room, now, now - super::PUSH_WINDOW_SECS, agent],
@@ -680,14 +765,17 @@ impl BridgeStore {
             }
             let found: Option<i64> = conn
                 .query_row(
-                    "SELECT 1 FROM bridge_inbox b
+                    &format!(
+                        "SELECT 1 FROM bridge_inbox b
                      JOIN bridge_items i ON i.id = b.item_id
                      WHERE b.recipient = ?1 AND b.state = 'pending'
                        AND i.to_session = ?1
                        AND json_extract(i.data, '$.to_agent') = ?2
                        AND i.kind != 'turn'
-                       AND i.expires_at > ?3 AND i.observed_at > ?4
+                       AND i.expires_at > ?3 AND {}
                      LIMIT 1",
+                        replay::age_filter(conn, "?4")?
+                    ),
                     params![parent, agent, now, now - super::PUSH_WINDOW_SECS],
                     |r| r.get(0),
                 )

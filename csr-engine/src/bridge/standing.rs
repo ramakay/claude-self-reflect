@@ -308,7 +308,9 @@ fn of_record_with_seat_lookup(
         None => quiet < IDLE_SECS,
     };
     let mut driver = None;
-    let standing = if mode == Mode::Interactive {
+    let standing = if db.is_independent(&origin.session)? {
+        Standing::Gone
+    } else if mode == Mode::Interactive {
         if !rec.ended && alive {
             Standing::Live
         } else {
@@ -497,6 +499,8 @@ pub(super) fn driver_from_chain(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Verdict {
+    /// This session participates in the room without acting as lead.
+    Independent,
     /// The lead is live or between turns: follow it.
     Follow,
     /// No lead, or the lead is gone, and this session is interactive and eligible: take it.

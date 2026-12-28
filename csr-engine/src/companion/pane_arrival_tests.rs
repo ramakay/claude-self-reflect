@@ -40,6 +40,54 @@ fn fixture() -> Composition {
     c
 }
 
+/// Two sessions of one vendor are two nodes. Compared with the first of its lane, the second
+/// looked new at every draw, and a flash started each second in a room where nothing happened.
+#[test]
+fn two_sessions_of_one_vendor_ring_only_for_a_new_event() {
+    let mut c = fixture();
+    let codex = |name: &str, event: &str| BridgeNode {
+        lane: BridgeLane::Codex,
+        name: name.into(),
+        sessions: vec![name.into()],
+        event_id: Some(event.into()),
+        ..BridgeNode::default()
+    };
+    c.bridge.card.nodes[0] = codex("Codex", "turn:1:1");
+    c.bridge.card.nodes.insert(1, codex("Codex 2", "turn:2:1"));
+    let scene = Scene {
+        bridge: c.bridge.clone(),
+        top: 0.,
+        height: 1000.,
+        size: SIZE,
+        cell: CELL,
+        theme: Theme::Dark,
+        page: true,
+        branch_mode: children::BranchMode::Full,
+        left: 0.,
+        width: 1.,
+    };
+    let rung = |bridge: &BridgeSnapshot| {
+        let mut events = Events::default();
+        events.observe(&scene, bridge);
+        events.lanes.len()
+    };
+    assert_eq!(rung(&c.bridge), 0, "nothing happened");
+    let mut next = c.bridge.clone();
+    next.card.nodes[1].event_id = Some("turn:2:2".into());
+    assert_eq!(rung(&next), 1, "the second session's turn moved");
+    let mut joined = c.bridge.clone();
+    joined.card.nodes.push(codex("Codex 3", "turn:3:1"));
+    assert_eq!(rung(&joined), 1, "a third session came with a turn");
+    let mut neon = c.bridge.clone();
+    let read = neon.card.nodes.last_mut().unwrap();
+    read.sessions = vec!["another look".into()];
+    assert_eq!(
+        rung(&neon),
+        0,
+        "Neon is one node, whichever sessions it reads"
+    );
+}
+
 #[test]
 fn click_during_arrival_opens_the_observation_in_the_displayed_picture() {
     use crate::companion::render::observation::ObsCard;
@@ -74,6 +122,31 @@ fn click_during_arrival_opens_the_observation_in_the_displayed_picture() {
         "click opens the displayed row"
     );
     kitty::set_cell_override(None);
+}
+
+#[cfg(feature = "rune-native")]
+#[test]
+fn native_navigation_reuses_only_the_current_session_and_grid() {
+    let (_home, mut pane) = super::super::tests::quiet_pane();
+    pane.enable_native();
+    crate::bridge::scope::set_enabled(
+        &pane.paths.keep,
+        true,
+        "test",
+        &[crate::bridge::item::Provider::Codex],
+    )
+    .unwrap();
+    pane.native_navigation = Some((pane.sid.clone(), pane.root.clone(), (35, 90), fixture()));
+    let reads = pane.data_builds;
+    let queries = pane.queries();
+    pane.instrument_open.bridge = true;
+    assert!(pane.native_navigation_frame(35, 90).is_some());
+    assert!(pane.instrument_open.bridge);
+    assert_eq!(pane.data_builds, reads);
+    assert_eq!(pane.queries(), queries);
+    assert!(pane.native_navigation_frame(36, 90).is_none());
+    pane.sid.push_str("-new");
+    assert!(pane.native_navigation_frame(35, 90).is_none());
 }
 
 #[test]

@@ -85,6 +85,59 @@ fn row_spacing(row_pitch: f32) -> (f32, f32, f32) {
     }
 }
 
+fn pick_fit(candidates: &[String], fits: impl Fn(&str) -> bool) -> String {
+    candidates
+        .iter()
+        .find(|c| fits(c))
+        .or_else(|| candidates.last())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn span_candidates(
+    name: &str,
+    span_long: &str,
+    span_short: &str,
+    gauge: BridgeGauge,
+    now: f64,
+) -> (Vec<String>, f64, bool) {
+    let left = (100. - gauge.percent).clamp(0., 100.);
+    let stale = gauge.stale();
+    if stale {
+        let mins = (gauge.age_seconds / 60.).floor();
+        return (
+            vec![
+                format!("{name} · {left:.0}% {span_long} · {mins:.0}m old"),
+                format!("{name} · {left:.0}% {span_short} · {mins:.0}m old"),
+                format!("{name} · {left:.0}% {span_short}"),
+            ],
+            left,
+            true,
+        );
+    }
+    if let Some((duration, short)) = gauge.reset_words(now) {
+        return (
+            vec![
+                format!("{name} · {left:.0}% {span_long} · resets in {duration}"),
+                format!("{name} · {left:.0}% {span_short} · resets in {duration}"),
+                format!("{name} · {left:.0}% {span_short} · resets in {short}"),
+                format!("{name} · {left:.0}% {span_short} · {short}"),
+                format!("{name} · {left:.0}% {span_short}"),
+            ],
+            left,
+            false,
+        );
+    }
+    (
+        vec![
+            format!("{name} · {left:.0}% {span_long}"),
+            format!("{name} · {left:.0}% {span_short}"),
+        ],
+        left,
+        false,
+    )
+}
+
 pub(super) fn label_for(
     name: &str,
     gauge: Option<BridgeGauge>,
@@ -94,66 +147,117 @@ pub(super) fn label_for(
     let Some(g) = gauge else {
         return (format!("{name} · no reading"), 0., false, true);
     };
-    let left = (100. - g.percent).clamp(0., 100.);
-    let stale = g.stale();
-    if stale {
-        let mins = (g.age_seconds / 60.).floor();
-        let candidates = [
-            format!("{name} · {left:.0}% of the week left · {mins:.0}m old"),
-            format!("{name} · {left:.0}% week left · {mins:.0}m old"),
-            format!("{name} · {left:.0}% week left"),
-        ];
-        for c in &candidates {
-            if fits(c) {
-                return (c.clone(), left, true, false);
-            }
-        }
-        return (candidates.last().unwrap().clone(), left, true, false);
-    }
-    if let Some((duration, short)) = g.reset_words(now) {
-        for c in [
-            format!("{name} · {left:.0}% of the week left · resets in {duration}"),
-            format!("{name} · {left:.0}% week left · resets in {duration}"),
-            format!("{name} · {left:.0}% week left · resets in {short}"),
-            format!("{name} · {left:.0}% week left · {short}"),
-        ] {
-            if fits(&c) {
-                return (c, left, false, false);
-            }
-        }
-    }
-    for c in [
-        format!("{name} · {left:.0}% of the week left"),
-        format!("{name} · {left:.0}% week left"),
-    ] {
-        if fits(&c) {
-            return (c, left, false, false);
-        }
-    }
-    (format!("{name} · {left:.0}% week left"), left, false, false)
+    let (candidates, left, stale) = span_candidates(name, "of the week left", "week left", g, now);
+    (pick_fit(&candidates, fits), left, stale, false)
 }
 
-/// The text rows, one per drawn meter row: the three weekly meters, then the API row.
+pub(super) fn gemini_label_for(
+    week: Option<BridgeGauge>,
+    five_hour: Option<BridgeGauge>,
+    now: f64,
+    fits: impl Fn(&str) -> bool,
+) -> (String, f64, bool, bool) {
+    match (week, five_hour) {
+        (None, None) => ("Gemini · no reading".to_owned(), 0., false, true),
+        (Some(gw), None) => label_for("Gemini", Some(gw), now, fits),
+        (None, Some(g5)) => {
+            let (candidates, left, stale) =
+                span_candidates("Gemini", "of 5h left", "5h left", g5, now);
+            (pick_fit(&candidates, fits), left, stale, false)
+        }
+        (Some(gw), Some(g5)) => {
+            let left_w = (100. - gw.percent).clamp(0., 100.);
+            let left_5 = (100. - g5.percent).clamp(0., 100.);
+            let stale = gw.stale() || g5.stale();
+            let (tight_left, tight_gauge, span) = if left_5 < left_w {
+                (left_5, g5, "5h")
+            } else {
+                (left_w, gw, "week")
+            };
+            let candidates = if stale {
+                let mins = (gw.age_seconds.max(g5.age_seconds) / 60.).floor();
+                vec![
+                    format!(
+                        "Gemini · {left_w:.0}% week left · {left_5:.0}% 5h left · {mins:.0}m old"
+                    ),
+                    format!("Gemini · {left_w:.0}% week · {left_5:.0}% 5h left · {mins:.0}m old"),
+                    format!("Gemini · {left_w:.0}% week left · {left_5:.0}% 5h left"),
+                    format!("Gemini · {left_w:.0}% wk · {left_5:.0}% 5h"),
+                ]
+            } else if let Some((duration, short)) = tight_gauge.reset_words(now) {
+                vec![
+                    format!(
+                        "Gemini · {left_w:.0}% week left · {left_5:.0}% 5h left · {span} resets in {duration}"
+                    ),
+                    format!(
+                        "Gemini · {left_w:.0}% week left · {left_5:.0}% 5h left · {span} resets in {short}"
+                    ),
+                    format!("Gemini · {left_w:.0}% week left · {left_5:.0}% 5h left · {span} reset {short}"),
+                    format!("Gemini · {left_w:.0}% week left · {left_5:.0}% 5h left"),
+                    format!("Gemini · {left_w:.0}% wk · {left_5:.0}% 5h"),
+                ]
+            } else {
+                vec![
+                    format!("Gemini · {left_w:.0}% week left · {left_5:.0}% 5h left"),
+                    format!("Gemini · {left_w:.0}% wk · {left_5:.0}% 5h"),
+                ]
+            };
+            (pick_fit(&candidates, fits), tight_left, stale, false)
+        }
+    }
+}
+
+/// Gemini's row: its reading, or why there is none and how to put it right.
+fn gemini_row(
+    week: Option<BridgeGauge>,
+    (five_hour, login): Gemini,
+    now: f64,
+    fits: impl Fn(&str) -> bool,
+) -> (String, f64, bool, bool) {
+    match login {
+        Some([why, fix]) if week.is_none() && five_hour.is_none() => {
+            let words = [format!("Gemini: {why} · {fix}"), format!("Gemini: {why}")];
+            (pick_fit(&words, fits), 0., false, true)
+        }
+        _ => gemini_label_for(week, five_hour, now, fits),
+    }
+}
+
+/// Gemini's five-hour reading, and why agy gives none (`BridgeCardSnapshot::gemini_login`).
+pub(super) type Gemini<'a> = (Option<BridgeGauge>, Option<&'a [String; 2]>);
+
+/// The text rows, one per drawn meter row: the three weekly meters (with Gemini's 5h reading
+/// inline when present), then the API row.
 pub(super) fn text_lines(
     weekly: [Option<BridgeGauge>; 3],
+    gemini: Gemini,
     api: Option<ApiMeter>,
     now: f64,
 ) -> Vec<String> {
     let mut lines: Vec<String> = LANES
         .into_iter()
         .zip(weekly)
-        .map(|((_, name), g)| label_for(name, g, now, |_| true).0)
+        .map(|((vendor, name), g)| {
+            if matches!(vendor, Vendor::Antigravity) {
+                gemini_row(g, gemini, now, |_| true).0
+            } else {
+                label_for(name, g, now, |_| true).0
+            }
+        })
         .collect();
     lines.extend(api.map(|a| api_label(&a, |_| true).0));
     lines
 }
 
 /// Draw the stacked meters vertically filling up to `rect[3]` (`avail_h`): the three weekly
-/// meters, and the API lanes' row under them when `api` is set. Returns height consumed.
+/// meters (with Gemini's 5h reading inline when present), and the API lanes' row under them when
+/// `api` is set. Returns height consumed.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     canvas: &mut Canvas,
     f: &Fonts,
     weekly: [Option<BridgeGauge>; 3],
+    gemini: Gemini,
     api: Option<ApiMeter>,
     now: f64,
     rect: [f32; 4],
@@ -162,7 +266,11 @@ pub(super) fn draw(
     let [x, y, w, avail_h] = rect;
     let n = rows(api);
     let row_pitch = (avail_h / n).clamp(MIN_PITCH, 76.);
-    let body_size = theme::row_body_size();
+    let body_size = if super::instrument::material() && row_pitch >= 40. {
+        14.
+    } else {
+        theme::row_body_size()
+    };
     let st = sans(body_size, t.medium);
     let icon_size = 18.;
     let text_x = x + 22.;
@@ -174,8 +282,49 @@ pub(super) fn draw(
     for (i, ((vendor, name), gauge)) in LANES.into_iter().zip(weekly).enumerate() {
         let row_y = y + i as f32 * row_pitch;
         let baseline = row_y + cap_h + top_pad;
-        let (text, left, stale, missing) =
-            label_for(name, gauge, now, |s| f.width(s, st) <= avail_w);
+        let (text, left, stale, missing) = if matches!(vendor, Vendor::Antigravity) {
+            gemini_row(gauge, gemini, now, |s| f.width(s, st) <= avail_w)
+        } else {
+            label_for(name, gauge, now, |s| f.width(s, st) <= avail_w)
+        };
+        let stale = stale
+            || (super::instrument::material()
+                && gauge.is_some_and(|g| {
+                    g.resets_at.is_some_and(|t| t <= now) || !(0.0..=100.).contains(&g.percent)
+                }));
+        let text = if stale && super::instrument::material() {
+            match gauge {
+                Some(g) if g.stale() => format!(
+                    "{name} · unknown · last update {:.0} min ago",
+                    g.age_seconds / 60.
+                ),
+                _ => format!("{name} · waiting for a new reading"),
+            }
+        } else {
+            text
+        };
+        if super::instrument::material()
+            && super::instrument::tide_type::journal()
+            && (stale || missing)
+        {
+            let status = if stale {
+                match gauge {
+                    Some(g) if g.age_seconds.is_finite() && g.age_seconds >= 3600. => {
+                        format!("Stale  ·  {} h ago", (g.age_seconds / 3600.).floor() as u32)
+                    }
+                    Some(g) if g.age_seconds.is_finite() && g.age_seconds > 0. => {
+                        format!("Stale  ·  {:.0} min ago", g.age_seconds / 60.)
+                    }
+                    _ => "Waiting for data".to_owned(),
+                }
+            } else {
+                "No reading".to_owned()
+            };
+            let minor = sans(theme::row_caption_size(), t.regular);
+            canvas.text(f, name, x, baseline, st, t.ink, A::L);
+            canvas.text(f, &status, x + w, baseline, minor, t.quiet, A::R);
+            continue;
+        }
         vendor_marks::before(canvas, vendor, text_x, baseline - cap_h / 2., icon_size, t);
         let text_ink = if missing {
             t.quiet
@@ -190,7 +339,12 @@ pub(super) fn draw(
         let bar_y = baseline + bar_gap;
         let bar_col = if missing || stale { t.faint } else { colors[i] };
         canvas.rrect(x, bar_y, w, bar_h, bar_h / 2., t.track);
-        if !missing && left > 0. {
+        if stale && super::instrument::material() {
+            for i in 0..(w / 10.) as usize {
+                let start = x + i as f32 * 10. + 1.;
+                canvas.line(start, bar_y + bar_h, start + 3., bar_y, 1., t.faint);
+            }
+        } else if !missing && left > 0. {
             canvas.rrect(
                 x,
                 bar_y,

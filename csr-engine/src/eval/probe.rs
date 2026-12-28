@@ -6,8 +6,8 @@
 //! watcher, no rebuild, no persist.
 //!
 //! Judge rule (identical to the A-side Python client):
-//!   a block runs from each `<r rank="N">` to the next `<r rank=` or the end of
-//!   the text; a block is a HIT when at least one `must` regex matches it and no
+//!   a block runs from each `<r rank="N">` to the next `<r rank=` or the closing
+//!   notices; a block is a HIT when at least one `must` regex matches it and no
 //!   `must_not` regex matches it; hit_rank is the smallest N <= limit whose
 //!   block is a hit. rank1 counts probes with hit_rank 1; mrr5 is the mean of
 //!   1/hit_rank over all probes (0 when there is no hit).
@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 use crate::embeddings::EmbeddingEngine;
+use crate::format::page_order;
 use crate::search::SearchEngine;
 use crate::storage::Storage;
 
@@ -137,6 +138,8 @@ fn split_blocks(text: &str) -> Vec<(usize, &str)> {
         return Vec::new();
     };
     let top = summary_count(text).map_or(max_rank, |c| c.min(max_rank));
+    // Closing notices quote the query and rank 1: they are no row's text.
+    let rows_end = page_order::closing_summary(text).unwrap_or(text.len());
     let mut starts: Vec<(usize, usize)> = Vec::new();
     let mut limit = text.len() + 1;
     for k in (1..=top).rev() {
@@ -155,17 +158,23 @@ fn split_blocks(text: &str) -> Vec<(usize, &str)> {
         .iter()
         .enumerate()
         .map(|(i, (n, start))| {
-            let end = starts.get(i + 1).map_or(text.len(), |next| next.1);
+            let end = starts.get(i + 1).map_or(rows_end, |next| next.1);
             (*n, &text[*start..end])
         })
         .collect()
 }
 
-/// The `count` of the first `<summary count="N"`: the top-level one, since the
-/// renderer writes it before any result and escapes everything it echoes.
+/// The `count` of the page's own `<summary count="N"`: the one that closes a
+/// page, else the first, which a header-first page writes before any result.
 fn summary_count(text: &str) -> Option<usize> {
     let marker = Regex::new(r#"<summary count="(\d+)""#).expect("static regex");
-    marker.captures(text)?.get(1)?.as_str().parse().ok()
+    let from = page_order::closing_summary(text).unwrap_or(0);
+    marker
+        .captures(&text[from..])?
+        .get(1)?
+        .as_str()
+        .parse()
+        .ok()
 }
 
 /// The session a result block belongs to: its `session` attribute, else its
@@ -1161,6 +1170,26 @@ mod tests {
         // A summary count larger than what is shown does not invent blocks.
         let short = r#"<summary count="9"><r rank="1">a</r><r rank="2">b</r>"#;
         assert_eq!(split_blocks(short).len(), 2);
+    }
+
+    #[test]
+    fn notices_after_the_rows_belong_to_no_block() {
+        // The same page with its notices last: a quoted summary inside a row
+        // stands above the real one, and the last row ends above the notices.
+        let notices = "  <summary count=\"3\" relevance=\"partial\">\n    <preview>p</preview>\n  </summary>\n";
+        let mut page = echoing_response().replacen(notices, "", 1);
+        let end = page.rfind("</search>").unwrap();
+        page.insert_str(
+            end,
+            &format!("{notices}  <meta>\n    <q>the question asked</q>\n  </meta>\n"),
+        );
+        assert_eq!(summary_count(&page), Some(3));
+        let blocks = split_blocks(&page);
+        assert_eq!(blocks.len(), 3);
+        assert!(!blocks[2].1.contains("the question asked"));
+        assert!(!blocks[2].1.contains("<summary"));
+        assert_eq!(judge(&page, &res(&["the question asked"]), &[], 5), None);
+        assert_eq!(judge(&page, &res(&["plain third"]), &[], 5), Some(3));
     }
 
     #[test]

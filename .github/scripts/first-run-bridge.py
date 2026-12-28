@@ -53,6 +53,8 @@ def has_bridge_hook(document, vendor):
 
 
 def seed():
+    # The engine takes this folder as an agy install; `.gemini/config` alone is not one.
+    (HOME / ".gemini/antigravity-cli").mkdir(parents=True, exist_ok=True)
     for path, document in FOREIGN.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("x") as stream:

@@ -10,7 +10,7 @@
 //! interrupts SQLite at the deadline, so a slow disk or a huge FTS match
 //! costs the deadline and not more. Every miss is `None`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -37,6 +37,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_millis(50);
 pub const COSINE_FLOOR: f32 = 0.35;
 /// The deadline is checked between candidates; this much must remain to start one.
 const MIN_REMAINING: Duration = Duration::from_millis(3);
+/// Kept free after the word search for the check of where the sessions ran and the ranking.
+const AFTER_OWN_NAMES: Duration = Duration::from_millis(130);
 
 struct Candidate {
     conversation_id: String,
@@ -119,17 +121,35 @@ pub(crate) fn render_with(
     conn.busy_timeout(BUSY_TIMEOUT).ok()?;
     let _interrupt = Interrupter::arm(&conn, deadline);
 
-    let postings = crate::storage::identifier_postings::search_postings(
-        &conn,
-        &crate::search::identifiers::analyze_query(prompt),
-        CANDIDATES,
-        None,
-    )
-    .unwrap_or_default();
+    // Codex and agy look at all sessions, as Claude Code does here, and at those under this
+    // folder's own names besides, so that other projects cannot crowd them out. A name decides
+    // nothing: `host_scope` below keeps the sessions that ran in this repository.
+    let labels = if input.host_memory {
+        labels(&conn, input.cwd.as_deref()?)
+    } else {
+        Vec::new()
+    };
+    let own_names: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let idents = crate::search::identifiers::analyze_query(prompt);
+    let postings = |names: Option<&[&str]>| -> Vec<String> {
+        crate::storage::identifier_postings::search_postings(&conn, &idents, CANDIDATES, names)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    };
+    let own_postings = if own_names.is_empty() {
+        Vec::new()
+    } else {
+        postings(Some(&own_names))
+    };
+    let all_postings = postings(None);
     if out_of_time(deadline) {
         return None;
     }
-    let fts = fts_candidates(&conn, prompt).unwrap_or_default();
+    let own_until = deadline.checked_sub(AFTER_OWN_NAMES).unwrap_or(deadline);
+    let (own_fts, all_fts) =
+        fts_candidates(&conn, prompt, &own_names, own_until).unwrap_or_default();
     if out_of_time(deadline) {
         return None;
     }
@@ -138,22 +158,22 @@ pub(crate) fn render_with(
     let mut order: Vec<String> = Vec::new();
     let mut posting_rank: HashMap<&str, usize> = HashMap::new();
     let mut fts_rank: HashMap<&str, usize> = HashMap::new();
-    for (rank, (id, _)) in postings.iter().enumerate() {
-        posting_rank.insert(id, rank);
-        order.push(id.clone());
-    }
-    for (rank, id) in fts.iter().enumerate() {
-        fts_rank.insert(id, rank);
-        if !posting_rank.contains_key(id.as_str()) {
-            order.push(id.clone());
+    for (posted, matched) in [(&own_postings, &own_fts), (&all_postings, &all_fts)] {
+        for (found, ranks) in [(posted, &mut posting_rank), (matched, &mut fts_rank)] {
+            for (rank, id) in found.iter().enumerate() {
+                let best = ranks.entry(id).or_insert(rank);
+                *best = rank.min(*best);
+                if !order.contains(id) {
+                    order.push(id.clone());
+                }
+            }
         }
     }
-    order.truncate(CANDIDATES * 2);
     if order.is_empty() {
         return None;
     }
 
-    let candidates = load_candidates(
+    let mut candidates = load_candidates(
         &conn,
         &order,
         &posting_rank,
@@ -161,6 +181,15 @@ pub(crate) fn render_with(
         input.session_id.as_deref(),
     )
     .ok()?;
+    if input.host_memory {
+        let ids: Vec<_> = candidates
+            .iter()
+            .map(|row| row.conversation_id.clone())
+            .collect();
+        let cwd = Path::new(input.cwd.as_deref()?);
+        let local = super::host_scope::verified_sqlite(&conn, cwd, &ids);
+        candidates.retain(|row| local.contains(&row.conversation_id));
+    }
     if candidates.is_empty() || out_of_time(deadline) {
         return None;
     }
@@ -251,22 +280,90 @@ fn head_chars(text: &str, max: usize) -> &str {
     }
 }
 
-/// Chunk ids of the best FTS5 matches, best first.
-fn fts_candidates(conn: &Connection, prompt: &str) -> rusqlite::Result<Vec<String>> {
+/// The project names that work of the folder `cwd` can be stored under. Claude Code files a
+/// session started in a subfolder under a name of its own (`repo-sub`). A name is no proof:
+/// `host_scope` checks where each session ran.
+fn labels(conn: &Connection, cwd: &str) -> Vec<String> {
+    use crate::search::cross_project::{
+        candidate_default_scope_names, encode_project_folder, same_project_family_at_root,
+    };
+    let mut labels = candidate_default_scope_names(cwd);
+    // Asked from a subfolder, the names of the whole checkout count too.
+    let up = || Path::new(cwd).ancestors();
+    if let Some(top) = up().find(|dir| dir.join(".git").exists()) {
+        labels.extend(candidate_default_scope_names(&top.to_string_lossy()));
+        labels.sort();
+        labels.dedup();
+    }
+    for name in labels.clone() {
+        // The folder on disk that has this name, wherever it is kept.
+        let folder = up().find_map(|dir| {
+            let own = dir.file_name()?.to_str()?;
+            (encode_project_folder(own) == encode_project_folder(&name))
+                .then_some((own, dir.parent()?))
+        });
+        // One index probe a name, never a scan of the project's rows.
+        let longer = conn
+            .prepare(
+                "WITH RECURSIVE longer(name) AS (
+                   SELECT MIN(project_name) FROM chunks
+                    WHERE project_name > ?1 || '-' AND project_name < ?1 || '.'
+                   UNION ALL
+                   SELECT (SELECT MIN(project_name) FROM chunks
+                            WHERE project_name > longer.name AND project_name < ?1 || '.')
+                     FROM longer WHERE longer.name IS NOT NULL)
+                 SELECT name FROM longer WHERE name IS NOT NULL LIMIT 256",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([&name], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap_or_default();
+        // Outside `projects/` the name is the whole path, so a longer one is a path below it
+        // or beside it. Under `projects/` a longer one can be a repository of its own.
+        labels.extend(longer.into_iter().filter(|label| {
+            name.starts_with('-')
+                || folder.is_some_and(|(own, root)| same_project_family_at_root(own, label, root))
+        }));
+    }
+    labels
+}
+
+/// Chunk ids of the best FTS5 matches, best first: those under `own_names` that were found
+/// by `own_until`, and all.
+fn fts_candidates(
+    conn: &Connection,
+    prompt: &str,
+    own_names: &[&str],
+    own_until: Instant,
+) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
+    let (mut own, mut all) = (Vec::new(), Vec::new());
     let Some(expr) = crate::storage::queries::fts5_match_expr(prompt) else {
-        return Ok(Vec::new());
+        return Ok((own, all));
     };
     let mut stmt = conn.prepare(
-        "SELECT c.id FROM chunks_fts
+        "SELECT c.id, c.project_name FROM chunks_fts
          JOIN chunks c ON c.rowid = chunks_fts.rowid
          WHERE chunks_fts MATCH ?1
-         ORDER BY chunks_fts.rank
-         LIMIT ?2",
+         ORDER BY chunks_fts.rank",
     )?;
-    let ids = stmt
-        .query_map(rusqlite::params![expr, CANDIDATES as i64], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<String>>>();
-    ids
+    let own_names: HashSet<&str> = own_names.iter().copied().collect();
+    let mut rows = stmt.query([expr])?;
+    // One pass, best match first, until both lists are full. A quiet project in a large
+    // store can have its first match a hundred thousand rows down: look for as long as the
+    // rest of the work leaves time.
+    while all.len() < CANDIDATES
+        || (own.len() < CANDIDATES && !own_names.is_empty() && Instant::now() < own_until)
+    {
+        let Some(row) = rows.next()? else { break };
+        if own.len() < CANDIDATES && own_names.contains(row.get_ref(1)?.as_str()?) {
+            own.push(row.get(0)?);
+        }
+        if all.len() < CANDIDATES {
+            all.push(row.get(0)?);
+        }
+    }
+    Ok((own, all))
 }
 
 fn load_candidates(

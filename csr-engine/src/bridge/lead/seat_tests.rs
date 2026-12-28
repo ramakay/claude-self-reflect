@@ -159,7 +159,7 @@ max_live=1
             worktree: self.repo.to_string_lossy().into_owned(),
         };
         store::explicit_join(&db, &self.room, &owner, None, self.t0 - 20.0).unwrap();
-        db.note_presence("owner-win", Mode::Interactive, true, self.t0 - 20.0)
+        db.note_verified_human("owner-win", Mode::Interactive, true, self.t0 - 20.0)
             .unwrap();
 
         let run = self.seat_run(&uuid::Uuid::new_v4().to_string(), 1, "done", "");

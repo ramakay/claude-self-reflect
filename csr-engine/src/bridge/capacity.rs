@@ -1,6 +1,6 @@
 //! The one capacity view across pools: Claude plan (weekly % left), agy Claude/GPT (weekly %
-//! left), agy Gemini (weekly % left), Codex (weekly % left), and the API credit ($ left).
-//! `Left: Claude plan 92% · agy Claude/GPT 82% · agy Gemini 88% · Codex 31% · API $23.80` says
+//! left), agy Gemini (weekly and 5h % left), Codex (weekly % left), and the API credit ($ left).
+//! `Left: Claude plan 92% · agy Claude/GPT 82% · agy Gemini 88% wk · Codex 31% · API $23.80` says
 //! all five (with `?` for an unread meter), and `advice` names the next Claude source with room
 //! before any other vendor when the plan is low.
 //!
@@ -16,7 +16,7 @@ use std::path::Path;
 const DEFAULT_PCT_FLOOR: f64 = 10.;
 const DEFAULT_CREDIT_FLOOR: f64 = 5.;
 /// How old a plan or agy reading may be and still count.
-const MAX_AGE_SECS: u64 = 3_600;
+pub(crate) const MAX_AGE_SECS: u64 = 3_600;
 
 /// A meter in percent left and the floor under which it is out.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -40,6 +40,8 @@ pub struct Capacity {
     pub agy: Pct,
     #[serde(skip)]
     pub agy_gemini: Pct,
+    #[serde(skip)]
+    pub agy_gemini_5h: Option<f64>,
     #[serde(skip)]
     pub codex: Pct,
     pub api: Usd,
@@ -82,7 +84,7 @@ pub type Gates = Named<Gate>;
 /// The plan's floor in a command gate: `min_left_pct`, else `--cap N` of `claude-usage.sh` (the
 /// owner's cap on the plan's use, so 80 means a floor of 20% left). The same rule as
 /// `lead::report::command_floor`.
-fn claude_command_floor(argv: &[String], min_left_pct: Option<f64>) -> Option<f64> {
+pub(super) fn claude_command_floor(argv: &[String], min_left_pct: Option<f64>) -> Option<f64> {
     min_left_pct.or_else(|| {
         let name = Path::new(argv.first()?).file_name()?.to_str()?;
         if name != "claude-usage.sh" {
@@ -149,12 +151,12 @@ pub struct ApiSources<'a> {
     pub home: Option<&'a Path>,
 }
 
-fn codex_weekly_left(keep: &Path, now: f64) -> Option<f64> {
+pub(super) fn codex_weekly_left(keep: &Path, max_age_secs: u64, now: f64) -> Option<f64> {
     crate::companion::forecast::last_of(
         &keep.join(crate::companion::forecast::FILE),
         crate::companion::vendor_meter::CODEX_KIND,
     )
-    .and_then(|s| gates::checked_reading(now, MAX_AGE_SECS, s.at, 100. - s.used, Some(s.resets)))
+    .and_then(|s| gates::checked_reading(now, max_age_secs, s.at, 100. - s.used, Some(s.resets)))
     .filter(|r| r.resets.is_none_or(|reset| reset > now))
     .map(|r| r.left)
 }
@@ -162,10 +164,19 @@ fn codex_weekly_left(keep: &Path, now: f64) -> Option<f64> {
 /// The five meters at `now`. The API figure is the Console wallet when it is connected and
 /// recent, else the ledger's credit less the caps of running workers.
 pub fn read_in(gates: Option<&Gates>, keep: &Path, api: ApiSources, now: f64) -> Capacity {
-    let pct = |group: &str| Pct {
-        left: gates::local_reading(keep, group, "weekly", MAX_AGE_SECS, now)
+    let snapshot = crate::companion::paths::read_json(&keep.join("agy-usage.json"));
+    let left = |group: &str, window: &str| {
+        let reading = if group == "Claude" {
+            gates::local_reading(keep, group, window, MAX_AGE_SECS, now)
+        } else {
+            gates::agy_reading(&snapshot, group, window, MAX_AGE_SECS, now)
+        };
+        reading
             .filter(|r| r.resets.is_none_or(|reset| reset > now))
-            .map(|r| r.left),
+            .map(|r| r.left)
+    };
+    let pct = |group: &str| Pct {
+        left: left(group, "weekly"),
         floor: pct_floor(gates, group),
     };
     let console = api
@@ -178,8 +189,9 @@ pub fn read_in(gates: Option<&Gates>, keep: &Path, api: ApiSources, now: f64) ->
         plan: pct("Claude"),
         agy: pct(gates::AGY_CLAUDE_GPT),
         agy_gemini: pct(gates::AGY_GEMINI),
+        agy_gemini_5h: left(gates::AGY_GEMINI, "5h"),
         codex: Pct {
-            left: codex_weekly_left(keep, now),
+            left: codex_weekly_left(keep, MAX_AGE_SECS, now),
             floor: pct_floor(gates, "Codex"),
         },
         api: Usd {
@@ -228,12 +240,31 @@ pub fn read(cfg: Option<&Config>, keep: &Path, now: f64) -> Capacity {
 }
 
 impl Capacity {
-    /// `Left: Claude plan 16% · agy Claude/GPT 82% · agy Gemini 88% · Codex 31% · API $200`;
+    fn gemini_windows(&self, compact: bool) -> String {
+        let mut windows = Vec::new();
+        for (value, label) in [(self.agy_gemini.left, "wk"), (self.agy_gemini_5h, "5h")] {
+            if let Some(left) = value {
+                windows.push(if compact {
+                    format!("{label}{left:.0}")
+                } else {
+                    format!("{left:.0}% {label}")
+                });
+            }
+        }
+        if windows.is_empty() {
+            "?".into()
+        } else {
+            windows.join(if compact { "/" } else { " · " })
+        }
+    }
+
+    /// `Left: Claude plan 16% · agy Claude/GPT 82% · agy Gemini 88% wk · Codex 31% · API $200`;
     /// none when nothing is read. Unknown meters print `?`.
     pub fn line(&self) -> Option<String> {
         if self.plan.left.is_none()
             && self.agy.left.is_none()
             && self.agy_gemini.left.is_none()
+            && self.agy_gemini_5h.is_none()
             && self.codex.left.is_none()
             && self.api.left.is_none()
         {
@@ -243,18 +274,19 @@ impl Capacity {
             "Left: Claude plan {} · agy Claude/GPT {} · agy Gemini {} · Codex {} · API {}",
             self.plan.word(),
             self.agy.word(),
-            self.agy_gemini.word(),
+            self.gemini_windows(false),
             self.codex.word(),
             self.api.word()
         ))
     }
 
     /// Short form for the 35x30 companion pane:
-    /// `Left: plan 16 · agyC 82 · agyG 88 · Cx 31 · API $200`; none when nothing is read.
+    /// `Left: plan 16 · agyC 82 · agyG wk88 · Cx 31 · API $200`; none when nothing is read.
     pub fn pane_line(&self) -> Option<String> {
         if self.plan.left.is_none()
             && self.agy.left.is_none()
             && self.agy_gemini.left.is_none()
+            && self.agy_gemini_5h.is_none()
             && self.codex.left.is_none()
             && self.api.left.is_none()
         {
@@ -264,7 +296,7 @@ impl Capacity {
             "Left: plan {} · agyC {} · agyG {} · Cx {} · API {}",
             self.plan.bare_word(),
             self.agy.bare_word(),
-            self.agy_gemini.bare_word(),
+            self.gemini_windows(true),
             self.codex.bare_word(),
             self.api.word()
         ))

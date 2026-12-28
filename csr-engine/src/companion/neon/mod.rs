@@ -6,14 +6,19 @@ use super::{
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, path::PathBuf};
 
+mod codex;
+mod history;
+pub(crate) mod native;
 pub(crate) mod reasons;
+pub(crate) mod routing;
 mod seat;
+pub(super) mod vendor_dreamer;
 mod view;
 pub(crate) use seat::READER_BUSY;
 pub(crate) use view::clean;
 pub const MODEL: &str = "gemini-4-neon-high";
 const GOOGLE_NOTICE: &str =
-    "The Neon reader sends scrubbed Claude Code and Codex session text to Google through agy.";
+    "The Neon reader sends scrubbed Claude Code, Codex, and Antigravity session text to Google through agy.";
 
 #[derive(Debug, clap::Args)]
 pub struct ReaderArgs {
@@ -25,11 +30,25 @@ pub struct ReaderArgs {
 enum Action {
     Host,
     Neon,
+    /// Allow these subscription readers, in preference order, when Neon is selected.
+    Allow {
+        #[arg(required = true, value_enum)]
+        lanes: Vec<routing::Lane>,
+    },
+    /// Revoke all additional Dreamer reader permissions.
+    ClearFailover,
     Status,
     #[command(hide = true)]
     Probe {
         #[arg(long)]
         session: String,
+    },
+    #[command(hide = true)]
+    TurnLook {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        repo: PathBuf,
     },
 }
 
@@ -49,7 +68,12 @@ pub(crate) fn claude_dream_writer(paths: &Paths) -> bool {
 }
 
 /// A quiet look made no reader attempt. It leaves the last attempt's result in force.
-pub(super) fn pane_reader(paths: &Paths, sid: &str, records: &[Value]) -> Value {
+pub(super) fn pane_reader(
+    paths: &Paths,
+    cwd: &std::path::Path,
+    sid: &str,
+    records: &[Value],
+) -> Value {
     let outcome = records.iter().rev().find_map(|row| {
         let outcome = row["outcome"].as_str()?;
         (row["session"] == sid
@@ -57,7 +81,55 @@ pub(super) fn pane_reader(paths: &Paths, sid: &str, records: &[Value]) -> Value 
             && !matches!(outcome, "quiet" | "started" | "dreaming"))
         .then_some(outcome)
     });
-    let neon = selected(paths);
+    if native::chosen(paths, sid) {
+        let effective = routing::effective(paths, cwd, sid);
+        let denied = effective.as_ref().is_some_and(|(lane, _)| lane.is_none());
+        let stopped = if crate::redact::scrub_disabled() {
+            Some("scrubber off")
+        } else if crate::daemon::dream_cadence::dreaming_disabled() {
+            Some("what-if questions paused")
+        } else if native::lane(sid) == Some(routing::Lane::Neon) && !super::agy::enabled() {
+            Some("agy is paused by CSR_NO_AGY")
+        } else if native::lane(sid).is_some_and(|lane| !native::authorized(paths, sid, lane)) {
+            Some("what-if questions off")
+        } else if native::lane(sid) == Some(routing::Lane::CodexSol)
+            && !native::codex_signed_in(paths)
+        {
+            Some("Codex is signed out")
+        } else {
+            None
+        };
+        let reason = stopped
+            .map(|reason| format!("reader-denied:{reason}"))
+            .or_else(|| {
+                effective
+                    .as_ref()
+                    .filter(|(lane, _)| lane.is_none())
+                    .map(|(_, reason)| format!("reader-denied:{reason}"))
+            })
+            .or_else(|| {
+                outcome
+                    .filter(|s| {
+                        s.starts_with("reader-denied:")
+                            || s.starts_with("reader-error:")
+                            || s.starts_with("neon-denied:")
+                            || s.starts_with("neon-error:")
+                    })
+                    .map(str::to_owned)
+            });
+        return json!({"neon":false,"native":native::label(sid),"lane":native::lane(sid),"denied":denied || reason.is_some(),"denied_reason":reason});
+    }
+    let configured_neon = selected(paths);
+    let effective = configured_neon
+        .then(|| routing::effective(paths, cwd, sid))
+        .flatten();
+    let neon = effective.as_ref().map_or(configured_neon, |(lane, _)| {
+        *lane == Some(routing::Lane::Neon)
+    });
+    let remote = effective
+        .as_ref()
+        .and_then(|(lane, _)| *lane)
+        .is_some_and(|lane| lane != routing::Lane::Host);
     let denied_or_err =
         outcome.filter(|s| s.starts_with("neon-denied") || s.starts_with("neon-error"));
     let mut reader = json!({
@@ -67,7 +139,17 @@ pub(super) fn pane_reader(paths: &Paths, sid: &str, records: &[Value]) -> Value 
     if let Some(reason) = denied_or_err {
         reader["denied_reason"] = json!(reason);
     }
-    if neon && claude_dream_writer(paths) {
+    if let Some((lane, reason)) = effective {
+        reader["lane"] = json!(lane);
+        reader["denied"] = json!(lane.is_none());
+        reader["denied_reason"] = if lane.is_none() {
+            json!(format!("reader-denied:{reason}"))
+        } else {
+            json!(outcome
+                .filter(|s| s.starts_with("reader-denied:") || s.starts_with("reader-error:")))
+        };
+    }
+    if (neon || remote) && claude_dream_writer(paths) {
         reader["split"] = json!(true);
     }
     reader
@@ -98,11 +180,34 @@ fn weekly_left(group: &Value, now: f64) -> Option<f64> {
 
 pub fn run(args: &ReaderArgs) -> anyhow::Result<()> {
     let paths = Paths::from_env();
+    match args.action.as_ref() {
+        Some(Action::Allow { lanes }) => {
+            anyhow::ensure!(
+                !lanes.contains(&routing::Lane::Neon),
+                "enable Neon with reader neon"
+            );
+            for lane in lanes {
+                eprintln!("{}", lane.disclosure());
+            }
+            private::write_atomic(
+                &paths.keep.join(routing::CONSENT),
+                &serde_json::to_string(lanes)?,
+                &paths.keep,
+            )?;
+        }
+        Some(Action::ClearFailover) => {
+            private::write_atomic(&paths.keep.join(routing::CONSENT), "[]", &paths.keep)?;
+        }
+        _ => {}
+    }
     if let Some(word) = match args.action.as_ref() {
         Some(Action::Host) => Some("host"),
         Some(Action::Neon) => Some("neon"),
-        None | Some(Action::Status) => None,
+        None | Some(Action::Status | Action::Allow { .. } | Action::ClearFailover) => None,
         Some(Action::Probe { session }) => return probe(paths, session),
+        Some(Action::TurnLook { session, repo }) => {
+            return vendor_dreamer::turn_look(paths, repo, session)
+        }
     } {
         if word == "neon" {
             eprintln!("{GOOGLE_NOTICE}");
@@ -131,7 +236,9 @@ pub fn run(args: &ReaderArgs) -> anyhow::Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({"reader":if selected(&paths) {"neon"} else {"host"},
-        "gemini_meter":group,"weekly_left":weekly_left(&group, now()),"meter_age_seconds":at.map(|v| now()-v),"last_neon_look":latest,"sessions":sessions}))?
+        "gemini_meter":group,"weekly_left":weekly_left(&group, now()),"meter_age_seconds":at.map(|v| now()-v),"last_neon_look":latest,"sessions":sessions,
+        "allowed_fallbacks": routing::allowed(&paths), "failover_consent_command": "csr-engine companion reader allow --help",
+        "reader_routes": history::status(&paths) }))?
     );
     Ok(())
 }

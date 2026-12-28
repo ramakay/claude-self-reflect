@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 852" width="960" height="852" role="img" aria-labelledby="t d">
+<title id="t">What crosses the network</title>
+<desc id="d">Calls that leave your machine, grouped as once, on by default, and only if you turn them on, with the switch for each. Import, indexing and search stay local. Commands you run yourself can also call a model.</desc>
+<defs><filter id="raise" filterUnits="userSpaceOnUse" x="0" y="0" width="960" height="852" color-interpolation-filters="sRGB"><feDropShadow in="SourceGraphic" dx="5" dy="5" stdDeviation="6" flood-color="#A29D94" flood-opacity="0.42" result="a"/><feDropShadow in="SourceGraphic" dx="-5" dy="-5" stdDeviation="5" flood-color="#FFFFFF" flood-opacity="0.9" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="a"/><feMergeNode in="SourceGraphic"/></feMerge></filter><filter id="sink" filterUnits="userSpaceOnUse" x="0" y="0" width="960" height="852" color-interpolation-filters="sRGB"><feFlood flood-color="#A29D94" flood-opacity="0.52"/><feComposite in2="SourceAlpha" operator="out"/><feOffset dx="4" dy="4"/><feGaussianBlur stdDeviation="4"/><feComposite in2="SourceAlpha" operator="in" result="a"/><feFlood flood-color="#FFFFFF" flood-opacity="0.9"/><feComposite in2="SourceAlpha" operator="out"/><feOffset dx="-4" dy="-4"/><feGaussianBlur stdDeviation="4"/><feComposite in2="SourceAlpha" operator="in" result="b"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="a"/><feMergeNode in="b"/></feMerge></filter><linearGradient id="lit" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FF9060"/><stop offset="1" stop-color="#FE6E3E"/></linearGradient></defs>
+<rect x="24" y="50" width="912" height="163" rx="22" fill="#F0EFEB" filter="url(#raise)"/>
+<path d="M48 102H912" stroke="#8B877F" stroke-opacity=".35" stroke-width="1"/>
+<path d="M48 137H912" stroke="#8B877F" stroke-opacity=".35" stroke-width="1"/>
+<path d="M48 172H912" stroke="#8B877F" stroke-opacity=".35" stroke-width="1"/>
+<rect x="24" y="235" width="912" height="233" rx="22" fill="#F0EFEB" filter="url(#raise)"/>
+<path d="M48 287H912" stroke="#8B877F" stroke-opacity=".35" stroke-width="1"/>
+<path d="M48 322H912" stroke="#8B877F" stroke-opacity=".35" stroke-width="1"/>
+<path d="M48 357H912" stroke="#8B877F" stroke-opacity=".35" stroke-width="1"/>
+<path d="M48 392H912" stroke="#8B877F" stroke-opacity=".35" stroke-width="1"/>
+<path d="M48 427H912" stroke="#8B877F" stroke-opacity=".35" stroke-width="1"/>
+<rect x="24" y="490" width="912" height="338" rx="22" fill="#F0EFEB" filter="url(#raise)"/>
+<path d="M48 542H912" stroke="#8B877F" stroke-opacity=".35" stroke-width="1"/>
+<path d="M48 577H912" stroke="#8B877F" stroke-opacity=".35" stroke-width="1"/>
+<path d="M48 612H912" stroke="#8B877F" stroke-opacity=".35" stroke-width="1"/>
+<path d="M48 647H912" stroke="#8B877F" stroke-opacity=".35" stroke-width="1"/>
+<path d="M48 682H912" stroke="#8B877F" stroke-opacity=".35" stroke-width="1"/>
+<path d="M48 717H912" stroke="#8B877F" stroke-opacity=".35" stroke-width="1"/>
+<path d="M48 752H912" stroke="#8B877F" stroke-opacity=".35" stroke-width="1"/>
+<path d="M48 787H912" stroke="#8B877F" stroke-opacity=".35" stroke-width="1"/>
+<text x="48" y="30.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">What is fetched or sent</text>
+<text x="366" y="30.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">To</text>
+<text x="626" y="30.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">Switch</text>
+<text x="48" y="84.8" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="21" font-weight="640" fill="#1B231F" text-anchor="start">Once</text>
+<text x="626" y="84.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">stops it</text>
+<text x="48" y="125.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Program download</text>
+<text x="366" y="125.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">GitHub</text>
+<text x="626" y="125.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">CSR_TARBALL</text>
+<text x="48" y="160.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Message search models</text>
+<text x="366" y="160.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">Hugging Face</text>
+<text x="626" y="160.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">CSR_MESSAGE_PARTS=0</text>
+<text x="48" y="195.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Small search model</text>
+<text x="366" y="195.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">Hugging Face</text>
+<text x="626" y="195.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">cached after first use</text>
+<text x="48" y="269.8" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="21" font-weight="640" fill="#9A3A12" text-anchor="start">By default</text>
+<text x="626" y="269.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">stops it</text>
+<text x="48" y="310.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Briefings and stories</text>
+<text x="366" y="310.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">Claude</text>
+<text x="626" y="310.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">CSR_NO_AI_NARRATIVES=1</text>
+<text x="48" y="345.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Checks what you accepted</text>
+<text x="366" y="345.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">Claude</text>
+<text x="626" y="345.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">CSR_NO_RATIFICATION=1</text>
+<text x="48" y="380.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">“What if” questions</text>
+<text x="366" y="380.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">your session's model</text>
+<text x="626" y="380.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">CSR_NO_DREAMING=1</text>
+<text x="48" y="415.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Usage meter for agy</text>
+<text x="366" y="415.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">agy account service</text>
+<text x="626" y="415.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">CSR_NO_AGY=1</text>
+<text x="48" y="450.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Bridge notes it reads</text>
+<text x="366" y="450.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">that agent's vendor</text>
+<text x="626" y="450.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">CSR_NO_BRIDGE=1</text>
+<text x="48" y="524.8" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="21" font-weight="640" fill="#1B231F" text-anchor="start">Only if you turn it on</text>
+<text x="626" y="524.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">turns it on</text>
+<text x="48" y="565.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Overnight threads</text>
+<text x="366" y="565.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">Claude</text>
+<text x="626" y="565.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">CSR_DREAM_THREADS=1</text>
+<text x="48" y="600.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Batch narratives</text>
+<text x="366" y="600.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">Anthropic API</text>
+<text x="626" y="600.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">an API key</text>
+<text x="48" y="635.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Limits and cost meters</text>
+<text x="366" y="635.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">Anthropic</text>
+<text x="626" y="635.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">a yes or a key</text>
+<text x="48" y="670.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Gemma model</text>
+<text x="366" y="670.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">Hugging Face</text>
+<text x="626" y="670.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">CSR_GEMMA_DIMS</text>
+<text x="48" y="705.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Neon reader</text>
+<text x="366" y="705.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">Google, through agy</text>
+<text x="626" y="705.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">companion reader neon</text>
+<text x="48" y="740.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Worker lanes</text>
+<text x="366" y="740.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">that vendor</text>
+<text x="626" y="740.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">you run one</text>
+<text x="48" y="775.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Backup shipping</text>
+<text x="366" y="775.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">where you say</text>
+<text x="626" y="775.4" font-family='ui-monospace, Menlo, monospace' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">ship_command</text>
+<text x="48" y="810.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">Remote builds</text>
+<text x="366" y="810.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#4C4F4A" text-anchor="start">your SSH host</text>
+<text x="626" y="810.4" font-family='ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif' font-size="18" font-weight="400" fill="#1B231F" text-anchor="start">you run one</text>
+</svg>

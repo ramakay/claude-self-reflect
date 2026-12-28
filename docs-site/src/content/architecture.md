@@ -1,215 +1,124 @@
-# Trace a turn from capture to the index
+# Architecture
 
-Follow each host’s transcript into the mirror or index, then trace a recorded edit to its git receipt.
+One Rust binary keeps your agents’ transcripts on your machine, searches them, and checks past edits against git.
 
-**Works in** Claude Code, Codex and agy for captured turns. The git check uses edits recorded by Claude Code only.
+## One binary, one store
 
-## Follow the session into local storage
+![Claude Code, Codex and agy feed one binary, csr-engine, which keeps one local store and answers each agent with passages from past sessions](images/diagrams/system.svg)
 
-Your coding agents start MCP servers from the Rust binary. The daemon and open companion processes can also stay running. The optional journal serves HTTP on loopback. On macOS, `csr-engine setup` can install a launch agent. `CSR_NO_DAEMON=1` skips daemon installation.
+`csr-engine` is the search server, the background service, the hooks, the command line and the Companion. Your agent starts the search server over stdio, and that server opens no port. It offers 16 tools, and 5 more with [the Bridge](#/docs/bridge).
 
-![CSR architecture: JSONL transcripts are imported, embedded locally and stored in SQLite with an HNSW index; the daemon enriches, the MCP server (16 tools) serves searches, and eight hooks on seven events inject and record context](images/system-map-10.svg)
+## What goes in
 
-## Which sources enter the index?
-
-| Source | Read by | Stored as |
+| Source | What is read | Notes |
 |---|---|---|
-| `~/.claude/projects/*/*.jsonl` | the daemon's file watcher, and the Stop and SessionEnd hooks | conversation chunks (`source='conversation'`) |
-| `~/.claude/projects/<project>/<session>/subagents/agent-*.jsonl` | the same watcher | sidechain chunks (`source='sidechain'`), scoped to the real project and linked to the parent session. In search the parent wins over the subagent. |
-| `~/.claude/tasks/<session>/` | the Stop hook (Claude Code only) | an episode with the session’s todos and outcome. A finished task that matches a still-open item becomes a proposal; `csr_resolve` closes it. |
-| `~/.claude/plans/*.md` | the daemon, every 30 minutes | plan chunks (`source='plan'`), linked to the conversation that wrote them when the match is clear |
-| `~/.codex/sessions/**/rollout-*.jsonl` | the daemon, every 30 minutes, when Codex is installed (`CSR_NO_CODEX_IMPORT=1` stops it) | Codex chunks (`source='codex_rollout'`) |
-| `~/.gemini/antigravity-cli/conversations/*.db` | the daemon watches agy databases and sweeps every 60 seconds | a local transcript mirror. Only enrolled sessions or known workspaces are eligible for indexing. |
-| `~/.claude/history.jsonl` | the daemon, every 10 minutes | the session registry only. Never embedded, never injected. |
-| `~/.claude/projects/*/memory/*.md` | the daemon, every 30 minutes (`CSR_NO_MEMORY_REGISTRY=1` stops it) | names and metadata only. The content is never embedded or injected. |
+| Claude Code | `~/.claude/projects/*/*.jsonl` | Read by a file watcher and by the Stop and SessionEnd hooks. |
+| Claude Code subagents | `<session>/subagents/agent-*.jsonl` | A subagent’s work is filed under its parent session. This is for Claude Code. |
+| Codex | `~/.codex/sessions/**/rollout-*.jsonl` | Imported when Codex is installed. `CSR_NO_CODEX_IMPORT=1` stops it. |
+| agy | `~/.gemini/antigravity-cli/conversations/*.db` | A copy is kept. It is searchable when the workspace already has indexed history or the session is in the Bridge. `CSR_NO_BRIDGE=1` stops the indexing. |
+| Plans | `~/.claude/plans/*.md` | Your saved plans are searchable. The daemon reads them every 30 minutes. There is no switch. |
+| Notes | `store_reflection` | What you asked an agent to remember. |
+| Tasks | `~/.claude/tasks/<session>/` | The Stop hook records todos and outcome. |
 
-The importer can recover human-typed queued prompts from Claude Code transcripts. `aux.schema_misses` counts parse failures reported by supported auxiliary readers. Claude Code's paste cache is not read. Memory files and pastes stay out of the index on purpose: injecting them back would feed Claude its own notes, and pastes can hold private text.
+Prompts you typed while the agent was busy are recovered from Claude Code transcripts and are searchable.
 
-### Scrub generated text before indexing
+Two more files are read for names only. `~/.claude/history.jsonl` fills a session list. Memory files give a list of names and metadata (`CSR_NO_MEMORY_REGISTRY=1` stops it). Neither is indexed. Claude Code’s paste cache is not read.
 
-Every source passes through the same sanitizer before it is embedded. It drops the payloads of CSR's own MCP tools and the blocks CSR's hooks injected, so Self-Reflect does not index and re-serve its own output. `csr-engine status` counts what it removed: `csr_tool_blocks_suppressed` and `csr_hook_wrappers_scrubbed`.
+### What stays out of the index
 
-## Follow the enrichment stages
+Loaded skill text and Self-Reflect’s own search pages stay out of the index. So do the blocks its hooks inject. The transcript copy can still hold them.
 
-1. At import, local extraction records requests, errors, tool use and file paths.
-2. At session end or during daemon catch-up, V3 extraction adds a search summary, edit patterns and error recovery. A local session story can record the decisions.
-3. Optional Batch narration sends selected material through the Anthropic API and charges the configured key. Host CLI briefings, stories and ratification have separate controls. See [which caller pays](#/docs/privacy).
+Known kinds of secrets are removed before storage, and so is text you mark `<private>`. See [Privacy](#/docs/privacy) for the limits.
 
-Check `csr-engine status` for `enrichment.heuristic_completed`, `extracted_v3_completed` and `ai_narrative_completed`. The narratives block reports recorded attempts and tokens. Check the provider account for billed usage.
+## What is kept
 
-For Batch, use `csr-engine daemon --no-ai` to disable daemon batching. Host CLI briefings and stories try `CSR_NARRATIVE_MODEL`, then `haiku`, then the CLI default. Ratification has its own model variable. Dream threads use `CSR_DREAM_THREAD_MODEL` or the `CSR_DREAM_EFFORT` tier. A model-not-found error advances the fallback chain. A cached briefing can avoid another request.
+![The life of a transcript: the agent writes its own file, Self-Reflect keeps a cleaned compressed copy, indexes it, and reads the copy back when the original is gone](images/diagrams/transcript.svg)
+
+Everything is stored under `~/.claude-self-reflect/`.
+
+| Store | What it holds |
+|---|---|
+| `mirror/` | A compressed copy of each transcript. It stays after Claude Code deletes its own file. |
+| `csr-engine.db` | Conversation chunks, keyword index, notes, episodes and the code graph (SQLite). |
+| `parts-v1/` | The message index: each part of a message, with its words and vectors. |
+| `csr-companion/bridge.db` | Bridge notes, in a store of their own. |
+
+The copy of a Claude Code transcript has secrets removed and images replaced by a short marker. `CSR_MIRROR_KEEP_IMAGES=1` keeps the images. `CSR_NO_MIRROR=1` turns the copy off. Codex and agy copies hold text, tool calls and tool output, but no reasoning and no images.
+
+To back up a database, use an online backup. A live SQLite file can have recent pages in its write-ahead log.
+
+## How it is searched
+
+`csr_reflect_on_past` searches the **message index**. It looks at your words and the agent’s words, its thinking, its tool calls and their output, each on its own. A re-ranker then reads the top pieces against your question and returns eight results.
+
+Every other search tool and every hook uses the **earlier search** over conversation chunks. It also answers `csr_reflect_on_past` when the message index cannot.
+
+[Search](#/docs/search) follows one question through both.
+
+## What runs in the background
+
+`csr-engine daemon` does the work that no single question should wait for. On macOS, `csr-engine setup` can install it as a launch agent. `CSR_NO_DAEMON=1` skips that.
+
+| Job | When | Switch off |
+|---|---|---|
+| Import new Claude Code transcripts | As files change; a catch-up sweep every 30 minutes when idle | |
+| Copy transcripts to the mirror | First after 1 minute, then every 30 minutes | `CSR_NO_MIRROR=1` |
+| Copy Codex and agy sessions | When their files change, and a sweep every 60 seconds | `CSR_NO_MIRROR=1` |
+| Import Codex sessions into the index | Every 30 minutes | `CSR_NO_CODEX_IMPORT=1` |
+| Build the message index | First after 30 seconds, then as sessions change, with a rest of up to 30 minutes after heavy work | `CSR_MESSAGE_PARTS=0` |
+| Map your code | Polls each active repo every 60 seconds | `CSR_NO_CODEMAP=1` |
+| Check past edits against git | Every 6 hours after an idle wait, or at Claude Code compaction | `CSR_NO_DREAMING=1` |
+| Score how far the choices in each conversation were accepted (ratification), with a Claude call | Paced | `CSR_NO_RATIFICATION=1` |
+| Serve the dream journal page | On 127.0.0.1, port 7373 or another free one | `CSR_NO_JOURNAL_SERVER=1` |
+| Check that recall still finds known items | Every 6 hours, on the earlier search | |
+| Check and repair keyword document and word totals | Weekly; retry the next day if a repair has to wait | |
+| Build missing import indexes | One at a time while idle; after six hours of activity, between imports and at least a minute apart | |
+
+The daemon also extracts summaries from sessions (see [Enrichment](#/docs/enrichment)) and answers the prompt hook over a private socket. It holds the models for message search and frees them 45 seconds after the last question.
+
+The keyword totals check compares the index's document and word totals. It repairs a discrepancy in a short write transaction while ordinary imports continue. A repair that has to wait retries the next day without repeating the full store integrity check.
+
+On battery, the first build of the message index adds words only. Without a daemon, as on Linux and WSL2, an open agent session builds the index and keeps it current. Codex and agy sessions, plans, git checks and nightly backups still need the daemon. See [Without a daemon](#/docs/installation#without-a-daemon).
+
+[Session hooks](#/docs/hooks) lists what runs inside your agent’s session.
 
 ## Check a recorded edit against git
 
-**Works in** Claude Code today.
+![A recorded edit is stamped at a commit, compared with later commits, and the old result gets a mark when the function changed or is gone](images/diagrams/edit-check.svg)
 
-When Claude Code records edits, the git check can compare the stored code spans with repository history. With stamps at two distinct commits for the file and symbol, it can identify the commit that changed or removed the function. It can also abstain. In the deletion test, a later edit to the same file leaves the deletion commit as the receipt. Codex and agy edits do not supply these records.
+Self-Reflect records the code your agent edits. The daemon later compares that code with the committed history of the repository. No model takes part.
 
-## Trace the daemon’s background work
-
-`csr-engine daemon` runs these jobs in the background:
-
-- **Import:** watches `~/.claude/projects` for new and changed transcripts, and sweeps every 30 minutes, when idle, for files a watch event missed.
-- **Plans, Codex rollouts, agy conversations, history and the memory registry**, on the cadences in the table above.
-- **Enrichment:** V3 extraction on imported conversations, and AI narratives through the Batch API when an API key is set.
-- **Dreaming:** the local daemon checks stored evidence against git. Six hours is the default cadence. Idle time and bounded deferral affect the run time. `CSR_DREAM_INTERVAL_SECS` changes the baseline and `CSR_NO_DREAMING=1` disables the cycle.
-- **Ratification:** eligible conversations can trigger a headless model call. The rolling-hour and activity-window controls are `CSR_RATIFICATION_PER_HOUR` and `CSR_RATIFICATION_DAYS`. Either `CSR_NO_RATIFICATION=1` or `CSR_NO_AI_NARRATIVES=1` disables these calls.
-- **Automatic prompt recall (Claude Code only):** it holds the search index in memory and answers the prompt hook over a private Unix socket.
-- **Dream journal:** the HTTP listener uses loopback. Its default port is 7373 and it can select another port.
-
-Run setup again to carry supported daemon settings into launchd. Setup filters reserved build variables and setup-only controls.
-
-The daemon can catch up on eligible files after a deferral. It also runs a known-item recall check on a six-hour loop. A replaced daemon binary lets launchd restart the managed process.
-
-## Trace a hook or companion event
-
-Eight hooks fire on seven events during Claude Code sessions (SessionStart runs two). Each is a `csr-engine hook <name>` process that Claude Code starts. The prompt hook asks the daemon for its context block over a private Unix socket. When the daemon cannot answer in time, the hook falls back to a smaller in-process recall (keyword and identifier lookups, re-ranked with static vectors). It never loads the full index.
-
-![Eight hooks on seven events: three inject context into Claude Code, three record the session into the store, two handle compaction](images/hook-flow-10.svg)
-
-Hook errors normally allow the session to continue. Urgent Bridge delivery can hold Stop once.
-
-Claude Code setup emits a companion relay script and plugin and marketplace manifests. The relay forwards plugin events over a Unix socket. See [Choose your view](#/docs/companion#choose-a-view) for the pane and `/csr` panel.
-
-## Find the source modules
-
-![Selected engine source modules in the 10.x diagram](images/module-map-10.svg)
-
-### Engine orchestrator
-`Engine` owns `Storage`, `EmbeddingEngine`, and `SearchEngine`.
-
-### Thread safety
-- `Storage` uses `Mutex<Connection>` for synchronized access.
-- `EmbeddingEngine::embed` takes `&self` and synchronizes model access internally.
-- `SearchEngine`: `tokio::sync::RwLock` for async access
-
-### Hook error handling
-Hook wrappers handle errors. The Bridge can deliberately hold Stop for urgent delivery.
-
-### HNSW persistence
-SQLite holds source records. The index follows its flush policy and can load an existing compatible generation.
-
-### JSONL parser (`src/import/`)
-Your coding agents can search imported Claude Code JSONL, Codex rollouts and recognized agy workspaces. agy can keep a local mirror without indexing an unenrolled, unknown workspace.
-
-Conversations are embedded in batches.
-
-### Embedding engine (`src/embeddings/`)
-Uses FastEmbed with `all-MiniLM-L6-v2` to generate 384-dimensional vectors locally. Inference runs locally. An uncached model may need a download.
-
-| Property | Value |
-|----------|-------|
-| Model file | Cached locally after the first download |
-| Batching | Import accepts batches. Inference iterates over individual texts. |
-
-### HNSW search index (`src/search/`)
-Hierarchical Navigable Small World graph for approximate nearest neighbor search. Index lives in memory, persisted to disk for fast reload. In 10.1, chunk vectors are served from a USearch generation (`src/index_gen/`, an immutable memory-mapped f16 index) once one is built; reflections stay on the HNSW graph.
-
-| Operation | Latency |
-|-----------|---------|
-| Index lookup (p95) | Timed by `csr-engine eval` on your own index; the target is under 1 ms. It covers the lookup only, not a full recall call. |
-| Cached startup | Loads the saved index; the time grows with index size |
-| Cold startup | Rebuilds the index from SQLite; slower than a cached load |
-
-New data, missing or incompatible caches, corruption and explicit invalidation can trigger a rebuild.
-
-### SQLite storage (`src/storage/`)
-Single database at `~/.claude-self-reflect/csr-engine.db`. Thread-safe via `Mutex<Connection>`. WAL mode for concurrent reads. The Bridge uses its own store, `csr-companion/bridge.db` (SQLite, WAL), separate from the corpus database.
-
-Stores: conversation chunks, vector embeddings, reflections (stored insights), enrichment state, retrieval events (for TAD scoring), import deduplication state.
-
-### MCP server (`src/mcp/`)
-Built on rmcp. Exposes 16 tools via Model Context Protocol. With the Bridge on, it lists 5 more. Your registered coding agents can start it as a stdio server. The MCP server opens no port. The optional `csr-engine daemon` does background work and hosts the loopback-only dream journal.
-
-### AST code analysis (`src/extraction/ast_analysis.rs`)
-Extracts structural metadata from code found in conversations using tree-sitter grammars via ast-grep. Instead of treating code as opaque text, CSR parses it into an AST and extracts function names, type definitions, and imports.
-
-**Pipeline flow:**
-
-```
-source code → language detect → tree-sitter parse → AST → extract nodes → searchable metadata
-```
-
-| What's Extracted | Node Kinds |
-|-----------------|------------|
-| Functions | `function_item`, `function_definition`, `function_declaration` |
-| Types/Structs | `struct_item`, `class_definition`, `class_declaration` |
-| Imports | `use_declaration`, `import_statement` |
-
-**Supported languages:**
-
-| Language | Extension | Grammar |
-|----------|-----------|---------|
-| Rust | `.rs` | tree-sitter-rust |
-| Python | `.py` | tree-sitter-python |
-| TypeScript | `.ts` | tree-sitter-typescript |
-| JavaScript | `.js`, `.mjs`, `.jsx` | tree-sitter-javascript |
-| Go | `.go` | tree-sitter-go |
-| TSX | `.tsx` | tree-sitter-tsx |
-
-AST parsing catches panics at the parser boundary.
-
-### Continuity engine (`src/provenance.rs`, `src/ledger/`, `src/governor/`)
-Retrieval is provenance-aware. Every chunk carries speaker attribution, source conversation, and supersession state. Under `CSR_RETRIEVAL_LEGACY=1`, MCP search's re-ranker demotes assistant scaffold text (proposals, plans) and boosts primary sources (decisions, outcomes), so recall favors what actually happened. A Derivation Ledger tracks where injected context came from, and an Injection Governor applies reuse tracking and an anti-flap budget so repeated prompts don't thrash the same context in and out.
-
-Verified live: `csr-engine eval --continuity-live` probes the real index (not fixtures) against a grep baseline.
-
-### Code graph (`src/storage/codegraph.rs`)
-Conversation-provenance code graph. AST anchors (function-level, body-hashed) link code symbols to the sessions that created or modified them. Queried via the `csr_code_graph` MCP tool.
-
-### Code map (`src/codemap/`)
-A live map of definitions in supported source files in your repos, per worktree. It is keyed by git blob oid: a worktree is a view of file paths and blob oids, and a blob is parsed once per extractor version however many worktrees hold it. Three signals keep it fresh: a 60 s poll of each active repo, a file watcher with a 5 s debounce, and a queue the PostToolUse hook fills with one insert and no parse. It maps the repos your sessions are in (last 24 hours, at most 16). It only reads repos and stores the map in the same SQLite database. `csr_search_by_file` and `csr_code_graph` answer from it for code no conversation touched.
-
-### Injection engine (`src/injection/`)
-Token-budgeted context injection for hooks (the prompt hook's budget is 500 tokens). The score adds five signals, weighted by hook phase (`src/injection/weights.rs`):
-
-| Phase | Semantic | Recency | File overlap | Error match | Phase boost |
-|-------|----------|---------|--------------|-------------|-------------|
-| SessionStart | 25% | 10% | 15% | 10% | 40% |
-| PromptSubmit | 30% | 25% | 20% | 10% | 15% |
-| Stop | 20% | 10% | 10% | 25% | 35% |
-
-## How does recency affect retrieval?
-
-MCP search in 10.1 ranks with a cross-encoder by default, and that policy turns the time decay off: the order comes from the fused vector and keyword hits, re-scored by the cross-encoder (see [Search & Retrieval](#/docs/search)). `CSR_RETRIEVAL_LEGACY=1` brings back the older policy, which time-weights results with:
-
-```
-score = raw_score * ((1 - 0.3) + 0.3 * 2^(-age_days / 90))
-```
-
-That is a 90-day half-life. Under the legacy policy, results that were retrieved and led to successful sessions also get a TAD (Temporal Attention Decay) boost.
-
-The prompt hook has its own recency signal: `2^(-age_days / 14)`, a 14-day half-life, weighted as in the Injection Engine table above.
-
-## Disable a background task
-
-Each one is an environment variable set to `1`. For the daemon, set it and run `csr-engine setup` again (see the daemon jobs above).
-
-| Variable | Stops |
+| Mark on an old result | Meaning |
 |---|---|
-| `CSR_NO_DREAMING` | dreams |
-| `CSR_NO_RECAP` | the session-start recap |
-| `CSR_NO_AI_NARRATIVES` | the `claude -p` calls: briefings, stories, ratification, dream commands |
-| `CSR_NO_RATIFICATION` | ratification only |
-| `CSR_NO_CODEX_IMPORT` | the Codex rollout import |
-| `CSR_NO_MEMORY_REGISTRY` | the memory-file registry |
-| `CSR_NO_CODEMAP` | the code map |
-| `CSR_NO_JOURNAL_SERVER` | the dream journal web page |
-| `CSR_NO_MIRROR` | the transcript mirror |
-| `CSR_NO_DAEMON` | the launch agent, at setup |
+| `[evolved]` | The function changed after this conversation. |
+| `[stale anchor]` | The function is no longer in the current code. The mark names the commit. |
 
-More are in [Configuration](#/docs/configuration). The companion has no variable: `claude plugin disable csr-companion@claude-self-reflect` turns it off.
+- The mark lifts when the same content returns in a later commit.
+- A mark is a label. It does not change the rank by default.
+- The check reads committed Rust, Python, TypeScript, JavaScript and Go. It says nothing when it cannot be sure.
+- Claude Code tracks file edits and recognized `Bash` writes by default. Codex tracks confirmed `apply_patch` edits. agy tracks confirmed `edit_file` and `write_file` edits. Both exclude shell writes from local edit tracking.
+- `CSR_NO_DREAMING=1` stops new marks. `CSR_DREAM_CONSUMPTION=off` hides them.
 
-## Why use these components?
+### The code map
 
-**Why Rust?** One binary runs the MCP server, hooks, daemon and pane without Docker or Python.
+Self-Reflect also maps the definitions in your repos, in five languages: Rust, Python, TypeScript, JavaScript and Go. It covers repos your sessions used in the last 24 hours, at most 16. It skips minified files, files over 512 KB, `.mjs` files and files past 5,000 per project. It only reads your repos. `csr_search_by_file` and `csr_code_graph` answer from the map for code that no conversation touched.
 
-**Why SQLite?** Corpus and Bridge data use separate stores. A live database can have committed pages in its write-ahead log. Use an online backup.
+## With the network off
 
-**Why HNSW?** It searches stored reflections in memory and backs up chunks when no USearch generation is active.
+Import, indexing and search run on your machine. They need no network and no account once the search models are on disk.
 
-**Why FastEmbed?** Initial model acquisition can use the network. Subsequent local embedding uses the downloaded model.
+The models download once from Hugging Face: about 960 MB on a Mac with a supported GPU, about 360 MB on any other machine. It is up to 1.65 GB and 710 MB when many of your prompts are not in English. See [what the first run downloads](#/docs/installation#what-the-first-run-downloads).
+
+Your coding agent still needs its own model. Passages that a search returns go to that model’s provider. Session briefings and ratification call Claude too. Both are on by default, and each has a switch. [Privacy](#/docs/privacy) lists each caller and its switch.
+
+## Where the source lives
+
+![The source folders of csr-engine, grouped by what they do](images/diagrams/modules.svg)
+
+The engine is in `csr-engine/src/`. `parts/` is the message search, `search/` is the earlier search, and `bridge/` is the Bridge. [Project structure](#/docs/structure) names each module.
 
 ## Where to go next
 
-- [Inspect hook behavior](#/docs/hooks) to see which host events record edits or deliver context.
+- [Follow a question through the search](#/docs/search).
+- [See what runs on each session event](#/docs/hooks).
+- [Change a setting](#/docs/configuration).

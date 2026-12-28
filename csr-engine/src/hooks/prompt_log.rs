@@ -8,6 +8,7 @@ use crate::telemetry::timing_scrub::{load_salt, query_fields};
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DecisionReason {
     OnTopic,
+    TrialHoldout,
     LookalikeOnly,
     BelowFloor,
     /// The send gate's score cleared its floor but too few items rendered.
@@ -33,6 +34,7 @@ impl DecisionReason {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::OnTopic => "on_topic",
+            Self::TrialHoldout => "trial_holdout",
             Self::LookalikeOnly => "lookalike_only",
             Self::BelowFloor => "below_floor",
             Self::ThinPool => "thin_pool",

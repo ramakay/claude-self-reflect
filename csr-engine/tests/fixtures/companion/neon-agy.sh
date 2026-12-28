@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+# `agy login --status`: signed in.
+[ "$1" != login ] || exit 0
 echo start >> ../calls
 printf '%s\n' "$@" > ../argv
 printf '%s %s\n' "$CSR_NO_BRIDGE" "$CSR_NO_NEON" > ../child-env

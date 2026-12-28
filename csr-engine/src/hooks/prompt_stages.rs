@@ -57,6 +57,8 @@ impl RenderSteps {
 
 tokio::task_local! {
     static STEPS: RefCell<RenderSteps>;
+    /// The answer's deadline, set by [`measure_until`] only.
+    static DEADLINE: tokio::time::Instant;
 }
 
 /// Run `render` with step timing on. Returns its output and its step times.
@@ -68,6 +70,26 @@ pub(crate) async fn measure<F: std::future::Future>(render: F) -> (F::Output, Re
             (output, steps)
         })
         .await
+}
+
+/// [`measure`], and the render may ask [`expired`]. The daemon drops an answer
+/// that ends past `deadline` (`Outcome::Late`), so a step that would only
+/// start after it is wasted work that holds the one render slot against the
+/// prompts queued behind. The answer's text and its checks are not changed.
+pub(crate) async fn measure_until<F: std::future::Future>(
+    deadline: tokio::time::Instant,
+    render: F,
+) -> (F::Output, RenderSteps) {
+    DEADLINE.scope(deadline, measure(render)).await
+}
+
+/// True only inside [`measure_until`], once its deadline has passed. A render
+/// run anywhere else (the hook's in-process fallback, the MCP tool) is never
+/// expired, so its output is as before.
+pub(crate) fn expired() -> bool {
+    DEADLINE
+        .try_with(|deadline| tokio::time::Instant::now() >= *deadline)
+        .unwrap_or(false)
 }
 
 /// Adds the time from [`time`] until it drops to its step, inside [`measure`]
@@ -214,6 +236,28 @@ mod tests {
 
     const fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[tokio::test]
+    async fn a_render_is_expired_only_inside_measure_until_and_past_its_deadline() {
+        let now = tokio::time::Instant::now();
+        // Outside any scope, and inside plain `measure`: never expired.
+        assert!(!expired());
+        let (inside_plain, _) = measure(async { expired() }).await;
+        assert!(!inside_plain);
+        // A deadline still ahead: not expired.
+        let (ahead, _) = measure_until(now + Duration::from_secs(60), async { expired() }).await;
+        assert!(!ahead);
+        // A deadline already passed: expired, and the step times still come back.
+        let (past, steps) = measure_until(now, async {
+            let _t = time(Stage::Embed);
+            expired()
+        })
+        .await;
+        assert!(past);
+        assert!(steps.embed <= Duration::from_secs(1));
+        // The scope ends with the render.
+        assert!(!expired());
     }
 
     #[test]

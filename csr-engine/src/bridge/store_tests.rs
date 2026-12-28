@@ -1,5 +1,5 @@
 use super::*;
-use crate::bridge::item::room_id;
+use crate::bridge::item::{format_injection, room_id};
 use crate::redact::DisabledForTest;
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
@@ -59,6 +59,9 @@ fn enroll(store: &BridgeStore, provider: Provider, session: &str, room: &str, no
 
 #[path = "store_retention_tests.rs"]
 mod retention_tests;
+
+#[path = "store_offline_delivery_tests.rs"]
+mod offline_delivery_tests;
 
 #[test]
 fn pane_context_updates_never_count_as_unread_or_hide_older_tasks() {
@@ -338,7 +341,7 @@ fn room_isolation_leave_and_mute_prevent_delivery_and_catchup_burst() {
 }
 
 #[test]
-fn three_hop_echo_chain_and_cycle_are_rejected() {
+fn alternating_follow_up_delivers_but_self_echo_and_fourth_hop_are_rejected() {
     let (_dir, _keep, store) = test_store();
     let room = room_id("/repo/.git");
     enroll(&store, Provider::Claude, "A", &room, 100.0);
@@ -370,21 +373,57 @@ fn three_hop_echo_chain_and_cycle_are_rejected() {
         102.0,
     );
     r2.caused_by = Some(h1.item.id.clone());
+    r2.to = Some("A".into());
     let h2 = store.publish(r2, None).unwrap();
     assert_eq!(h2.item.chain, vec!["B", "A"]);
 
-    // A trying to echo B's reply to A back into the loop is rejected.
+    // A cannot reply to its own item.
     let mut loop_req = make_req(
         &room,
         Provider::Claude,
         "A",
         ItemKind::Decision,
-        "Loop back",
+        "Self echo",
         "k-loop",
         103.0,
     );
-    loop_req.caused_by = Some(h2.item.id.clone());
-    assert!(store.publish(loop_req, None).is_err());
+    loop_req.caused_by = Some(h1.item.id);
+    assert!(store
+        .publish(loop_req, None)
+        .unwrap_err()
+        .to_string()
+        .contains("echo loop rejected"));
+
+    let mut follow_up = make_req(
+        &room,
+        Provider::Claude,
+        "A",
+        ItemKind::Ask,
+        "Follow-up",
+        "follow-up",
+        103.0,
+    );
+    follow_up.caused_by = Some(h2.item.id.clone());
+    follow_up.to = Some("B".into());
+    let follow_up = store.publish(follow_up, None).unwrap();
+    assert_eq!(follow_up.item.chain, vec!["A", "B"]);
+    assert_eq!(follow_up.recipients, 1);
+    let mut fourth = make_req(
+        &room,
+        Provider::Agy,
+        "B",
+        ItemKind::Answer,
+        "Fourth hop",
+        "fourth",
+        104.0,
+    );
+    fourth.caused_by = Some(follow_up.item.id);
+    fourth.to = Some("A".into());
+    assert!(store
+        .publish(fourth.clone(), None)
+        .unwrap_err()
+        .to_string()
+        .contains("echo hop limit exceeded"));
 
     // Hop 3 (C) succeeds (chain = [C, B, A], len 3), then Hop 4 (D) is rejected (> MAX_CHAIN_LEN).
     let mut r3 = make_req(
@@ -396,7 +435,7 @@ fn three_hop_echo_chain_and_cycle_are_rejected() {
         "k3",
         104.0,
     );
-    r3.caused_by = Some(h2.item.id);
+    r3.caused_by = Some(h2.item.id.clone());
     let h3 = store.publish(r3, None).unwrap();
     assert_eq!(h3.item.chain.len(), 3);
 
@@ -411,6 +450,19 @@ fn three_hop_echo_chain_and_cycle_are_rejected() {
     );
     r4.caused_by = Some(h3.item.id);
     assert!(store.publish(r4, None).is_err());
+
+    // A retained reply still carries the same depth when its parent is pruned.
+    store
+        .with_conn(|conn| {
+            conn.execute("DELETE FROM bridge_items WHERE id = ?1", [&h2.item.id])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(store
+        .publish(fourth, None)
+        .unwrap_err()
+        .to_string()
+        .contains("echo hop limit exceeded"));
 }
 
 #[test]

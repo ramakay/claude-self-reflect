@@ -17,11 +17,15 @@
 //! imports, and a frame for each commit kept an idle pane drawing about every 8 s. What the
 //! session's own rows show changes with its own transcript and files (both in the snapshot); a
 //! commit that reaches only the database shows at the floor.
-use super::paths::{valid_session_id, Paths};
+use super::paths::{valid_session_id, vendor_session, Paths};
+use crate::bridge::item::Provider;
 use std::{
+    cell::RefCell,
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    rc::Rc,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// The longest a pane goes without reading anything, however quiet the files are: liveness
@@ -29,6 +33,17 @@ use std::{
 pub const FLOOR: f64 = 30.;
 /// How often the cheap checks run.
 pub const PROBE: f64 = 1.;
+
+/// The moment after `at` that all kept sources share, twice a minute: a second past the minute,
+/// when the labels that count minutes have moved too, and half a minute later. Each source is kept
+/// a minute from its own last read, so on their own clocks four of them made a pane at rest read
+/// everything five to seven times a minute.
+pub fn together(at: f64) -> f64 {
+    step_after(at, 30.)
+}
+fn step_after(at: f64, step: f64) -> f64 {
+    ((at - 1.) / step).ceil() * step + 1.
+}
 
 /// A file's or folder's identity and state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -40,13 +55,16 @@ pub struct Stamp {
 }
 impl Stamp {
     pub fn of(path: &Path) -> Option<Self> {
-        let m = fs::metadata(path).ok()?;
-        Some(Self {
+        fs::metadata(path).ok().map(|m| Self::from_metadata(&m))
+    }
+
+    pub(crate) fn from_metadata(m: &fs::Metadata) -> Self {
+        Self {
             dev: m.dev(),
             ino: m.ino(),
             len: m.len(),
             mtime_ns: i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
-        })
+        }
     }
     /// Only which file this is: a database is rewritten all day, but replacing it is news.
     fn identity(path: &Path) -> Option<Self> {
@@ -61,6 +79,58 @@ impl Stamp {
 /// The files a frame reads, as they were.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Snapshot(Vec<(PathBuf, Option<Stamp>)>);
+
+/// A session's files are still probed every second. Only enumeration of the keep directory
+/// can be reused until that directory changes. A symlink's target can change independently,
+/// so those entries still get their directory check on each probe.
+fn session_folders(keep: &Path) -> Option<Vec<(PathBuf, bool)>> {
+    let mut folders = Vec::new();
+    for entry in fs::read_dir(keep).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        if name == "panes" || name.to_string_lossy().starts_with("companion.db") {
+            continue;
+        }
+        let kind = entry.file_type().ok();
+        if kind.is_none_or(|k| k.is_dir() || k.is_symlink()) {
+            folders.push((entry.path(), kind.is_none_or(|k| !k.is_dir())));
+        }
+    }
+    folders.sort_unstable();
+    Some(folders)
+}
+
+type Folders = Rc<Vec<(PathBuf, bool)>>;
+thread_local! {
+    static FOLDERS: RefCell<Option<(PathBuf, Stamp, Folders)>> = const { RefCell::new(None) };
+}
+/// `session_folders`, kept while the keep folder stays as it was, and only when it last changed at
+/// least a second before it was read. Linux writes a file's time in steps of up to 10 ms, so two
+/// changes inside one step leave the same time: a list kept between them would miss the second one
+/// until the folder changes again.
+fn kept_folders(keep: &Path) -> Folders {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    // Stamped before the read: a change during it shows at the next look.
+    let stamp = Stamp::of(keep);
+    let hit = FOLDERS.with_borrow(|kept| match kept {
+        Some((path, was, list)) if path == keep && Some(*was) == stamp => Some(list.clone()),
+        _ => None,
+    });
+    if let Some(list) = hit {
+        return list;
+    }
+    let Some(list) = session_folders(keep).map(Rc::new) else {
+        return Folders::default();
+    };
+    let at_rest = |s: &Stamp| {
+        now.is_ok_and(|now| now.as_nanos() as i128 - s.mtime_ns >= (PROBE * 1e9) as i128)
+    };
+    if let Some(stamp) = stamp.filter(at_rest) {
+        FOLDERS.set(Some((keep.to_path_buf(), stamp, list.clone())));
+    }
+    list
+}
+
 impl Snapshot {
     /// What changes the frame for `sid`, and only that: `<folder>/<sid>.json` (and the drafts
     /// beside it) in each folder of the keep folder, the transcript, the settings and the
@@ -78,19 +148,10 @@ impl Snapshot {
             (path, stamp)
         };
         if valid_session_id(sid) {
-            let mut folders: Vec<PathBuf> = fs::read_dir(&paths.keep)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|e| e.path().is_dir())
-                .filter(|e| {
-                    let name = e.file_name();
-                    name != "panes" && !name.to_string_lossy().starts_with("companion.db")
-                })
-                .map(|e| e.path())
-                .collect();
-            folders.sort();
-            for folder in folders {
+            for (folder, check) in kept_folders(&paths.keep).iter() {
+                if *check && !folder.is_dir() {
+                    continue;
+                }
                 // `handoffs` keeps the session's drafts beside its state.
                 for name in [format!("{sid}.json"), format!("{sid}.drafts.jsonl")] {
                     let own = entry(folder.join(name));
@@ -102,6 +163,9 @@ impl Snapshot {
         }
         if let Some(path) = transcript {
             out.push(entry(path.to_path_buf()));
+        }
+        if matches!(vendor_session(sid), Some((Provider::Codex, _))) {
+            out.push(entry(paths.home.join(".codex/session_index.jsonl")));
         }
         out.push(entry(paths.home.join(".claude/settings.json")));
         out.push(entry(paths.home.join(".claude-self-reflect/daemon.lock")));
@@ -143,8 +207,19 @@ pub struct Seen {
 pub struct Gate {
     seen: Option<Seen>,
     probed: f64,
+    /// Nobody has touched the pane for a while.
+    pub calm: bool,
 }
 impl Gate {
+    /// When a label that changes at `at` is drawn. They count minutes, each from its own start: in
+    /// a pane nobody touches they move together, at most 15 seconds late.
+    pub fn label(&self, at: f64) -> f64 {
+        if self.calm {
+            step_after(at, 15.)
+        } else {
+            at
+        }
+    }
     pub fn saw(&mut self, snapshot: Snapshot, at: f64, settled: bool) {
         self.seen = Some(Seen {
             snapshot,
@@ -194,6 +269,48 @@ mod tests {
     }
 
     #[test]
+    fn session_folders_are_kept_but_new_files_and_directories_are_seen() {
+        let (_d, p) = paths();
+        let before = take(&p);
+        let folder = p.keep.join("new");
+        fs::create_dir(&folder).unwrap();
+        // The folder by itself is not an input. A file for this session is.
+        assert_eq!(take(&p), before);
+        fs::write(folder.join("s.json"), "one").unwrap();
+        let first = take(&p);
+        assert_ne!(first, before);
+        fs::write(folder.join("s.json"), "two more").unwrap();
+        assert_ne!(take(&p), first);
+        fs::remove_dir_all(folder).unwrap();
+        assert_eq!(take(&p), before);
+    }
+
+    /// Two changes in one step of a coarse file clock: the folder has one time for both.
+    #[test]
+    fn a_folder_made_in_the_same_clock_step_as_the_last_look_is_seen() {
+        let (_d, p) = paths();
+        let made_at = |at: SystemTime| {
+            let folder = fs::File::open(&p.keep).unwrap();
+            folder.set_modified(at).unwrap();
+        };
+        let step = SystemTime::now();
+        made_at(step);
+        let before = take(&p);
+        fs::create_dir(p.keep.join("new")).unwrap();
+        fs::write(p.keep.join("new/s.json"), "one").unwrap();
+        made_at(step);
+        assert_ne!(take(&p), before);
+        // At rest the list is kept, and a new folder still shows.
+        made_at(step - std::time::Duration::from_secs(60));
+        let before = take(&p);
+        let list = kept_folders(&p.keep);
+        assert!(Rc::ptr_eq(&list, &kept_folders(&p.keep)));
+        fs::create_dir(p.keep.join("later")).unwrap();
+        fs::write(p.keep.join("later/s.json"), "two").unwrap();
+        assert_ne!(take(&p), before);
+    }
+
+    #[test]
     fn pane_heartbeats_and_the_relays_store_are_not_inputs() {
         let (_d, p) = paths();
         fs::write(p.keep.join("panes/s.json"), "{}").unwrap();
@@ -204,6 +321,26 @@ mod tests {
         fs::write(p.keep.join("panes/other.json"), "{}").unwrap();
         fs::write(p.keep.join("companion.db-wal"), "xyz").unwrap();
         assert_eq!(take(&p), before);
+    }
+
+    #[test]
+    fn codex_thread_rename_invalidates_the_frame() {
+        let (_dir, p) = paths();
+        fs::create_dir_all(p.home.join(".codex")).unwrap();
+        let index = p.home.join(".codex/session_index.jsonl");
+        fs::write(&index, r#"{"id":"session","thread_name":"Initial"}"#).unwrap();
+        let mut gate = Gate::default();
+        let snapshot = || Snapshot::take(&p, "codex:session", None);
+        let claude = take(&p);
+        gate.saw(snapshot(), 100., true);
+        assert!(!gate.due(101., None, snapshot));
+        fs::write(
+            &index,
+            r#"{"id":"session","thread_name":"Renamed Codex thread"}"#,
+        )
+        .unwrap();
+        assert!(gate.due(102., None, snapshot));
+        assert_eq!(take(&p), claude);
     }
 
     #[test]
@@ -279,6 +416,32 @@ mod tests {
         assert_ne!(settings, after, "the settings");
         fs::write(p.home.join(".claude-self-reflect/daemon.lock"), "1").unwrap();
         assert_ne!(at(Some(&transcript)), settings, "the daemon's lock");
+    }
+
+    #[test]
+    fn four_sources_kept_a_minute_are_read_twice_a_minute_and_not_four_times() {
+        let from = 1_792_320_000.;
+        let mut read = [3., 17., 29., 44.].map(|at| from + at - 60.);
+        let (mut reads, mut oldest) = (0, 0_f64);
+        for tick in 0..1200 {
+            let now = from + f64::from(tick) * 0.5;
+            let due = read.map(|at| together(at + 60.));
+            if due.iter().any(|at| now >= *at) {
+                reads += 1;
+                for at in read.iter_mut().filter(|at| now - **at >= 60.) {
+                    oldest = oldest.max(now - *at);
+                    *at = now;
+                }
+            }
+        }
+        assert!(reads <= 21, "{reads} reads in ten minutes");
+        assert!(oldest <= 90.5, "{oldest} s");
+        // A label waits for the others only in a pane that nobody touches.
+        let mut gate = Gate::default();
+        assert_eq!(gate.label(from + 20.), from + 20.);
+        gate.calm = true;
+        assert_eq!(gate.label(from + 20.), from + 31.);
+        assert_eq!(gate.label(from + 60.01), from + 61.);
     }
 
     #[test]

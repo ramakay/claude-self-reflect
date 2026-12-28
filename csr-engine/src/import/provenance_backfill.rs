@@ -3,11 +3,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+use super::provenance_due;
 use crate::provenance::{content_hash, ChunkEvidence, ChunkSpan, ProvenanceEvent, TrustTier};
 use crate::storage::queries::ProvenanceBackfillRow;
 use crate::storage::Storage;
 
 pub const DEFAULT_BATCH_SIZE: usize = 2_000;
+const WRITE_SLICE: usize = 250;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ProvenanceBackfillStats {
@@ -26,29 +28,55 @@ pub fn backfill(
     batch_size: usize,
     dry_run: bool,
 ) -> Result<ProvenanceBackfillStats> {
-    backfill_limited(
-        storage,
-        projects_dir,
-        batch_size,
-        dry_run,
-        None,
-        Retry::Never,
-    )
+    backfill_all(storage, projects_dir, batch_size, dry_run, false)
 }
 
+/// One pass of the daemon: chunks nobody has looked for yet, up to `batch_size`, and those whose
+/// transcript changed since they were not found (see [`super::provenance_due`]).
 pub fn backfill_incremental(
     storage: &Storage,
     projects_dir: &Path,
     batch_size: usize,
 ) -> Result<ProvenanceBackfillStats> {
-    backfill_limited(
-        storage,
-        projects_dir,
-        batch_size,
-        false,
-        Some(1),
-        Retry::NewerSource,
-    )
+    backfill_due(storage, projects_dir, batch_size, chrono::Utc::now())
+}
+
+pub(super) fn backfill_due(
+    storage: &Storage,
+    projects_dir: &Path,
+    batch_size: usize,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<ProvenanceBackfillStats> {
+    anyhow::ensure!(batch_size > 0, "provenance backfill batch must be positive");
+    let mut stats = ProvenanceBackfillStats::default();
+    let own = storage.open_read_lane()?;
+    let reader = own.as_ref().unwrap_or(storage);
+    let due = provenance_due::find(storage, reader, projects_dir, batch_size, now)?;
+    let writes = reconstruct(storage, projects_dir, &due.rows, &mut stats);
+    // Each slice is a transaction: other writers wait for one of them at most.
+    for slice in writes.chunks(WRITE_SLICE) {
+        stats.chunks_written += storage.replace_backfill_evidence_of_few(slice)?;
+    }
+    if !writes.is_empty() {
+        report(&stats);
+    }
+    // What is not a transcript receipt may be looked for again.
+    let missing = due
+        .rows
+        .iter()
+        .zip(&writes)
+        .filter(|(_, evidence)| evidence.events.iter().all(|e| e.receipt_kind != "jsonl"))
+        .filter_map(|(row, evidence)| {
+            let oldest = evidence.events.iter().map(|e| &e.observed_at).min()?;
+            Some(provenance_due::Missing {
+                conversation: row.conversation_id.clone(),
+                file: provenance_due::file_of(projects_dir, row),
+                at: oldest.clone(),
+            })
+        })
+        .collect();
+    due.done(storage, missing, now)?;
+    Ok(stats)
 }
 
 pub fn backfill_with_retry(
@@ -58,34 +86,15 @@ pub fn backfill_with_retry(
     dry_run: bool,
     retry_unknown: bool,
 ) -> Result<ProvenanceBackfillStats> {
-    backfill_limited(
-        storage,
-        projects_dir,
-        batch_size,
-        dry_run,
-        None,
-        if retry_unknown {
-            Retry::All
-        } else {
-            Retry::Never
-        },
-    )
+    backfill_all(storage, projects_dir, batch_size, dry_run, retry_unknown)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Retry {
-    Never,
-    All,
-    NewerSource,
-}
-
-fn backfill_limited(
+fn backfill_all(
     storage: &Storage,
     projects_dir: &Path,
     batch_size: usize,
     dry_run: bool,
-    max_batches: Option<usize>,
-    retry: Retry,
+    retry: bool,
 ) -> Result<ProvenanceBackfillStats> {
     anyhow::ensure!(batch_size > 0, "provenance backfill batch must be positive");
     let mut stats = ProvenanceBackfillStats::default();
@@ -94,7 +103,7 @@ fn backfill_limited(
         let rows = storage.list_provenance_backfill_candidates(
             after.as_ref().map(|(c, i)| (c.as_str(), i.as_str())),
             batch_size,
-            retry != Retry::Never,
+            retry,
         )?;
         if rows.is_empty() {
             break;
@@ -102,62 +111,63 @@ fn backfill_limited(
         after = rows
             .last()
             .map(|row| (row.conversation_id.clone(), row.id.clone()));
-        let rows = rows
-            .into_iter()
-            .filter(|row| {
-                retry != Retry::NewerSource
-                    || row.failure_observed_at.is_none()
-                    || source_is_newer(projects_dir, row)
-            })
-            .collect::<Vec<_>>();
-        if rows.is_empty() {
-            continue;
-        }
-        stats.batches += 1;
-        let mut cache: HashMap<PathBuf, std::result::Result<Reconstructed, &'static str>> =
-            HashMap::new();
-        let mut writes = Vec::with_capacity(rows.len());
-        for row in &rows {
-            stats.chunks_scanned += 1;
-            let receipt_path =
-                source_path(projects_dir, row).map(|path| path.to_string_lossy().into_owned());
-            let reconstructed = reconstruct_chunk(storage, projects_dir, row, &rows, &mut cache);
-            let evidence = match reconstructed {
-                Ok(evidence) => {
-                    stats.chunks_reconstructed += 1;
-                    evidence
-                }
-                Err(reason) => {
-                    stats.chunks_unreconstructible += 1;
-                    failure_evidence(row, receipt_path, reason)
-                }
-            };
-            writes.push(evidence);
-        }
+        let writes = reconstruct(storage, projects_dir, &rows, &mut stats);
         if !dry_run {
             stats.chunks_written += storage.replace_backfill_evidence_batch(&writes)?;
         }
-        eprintln!(
-            "provenance backfill: scanned={} reconstructed={} unknown={} written={}",
-            stats.chunks_scanned,
-            stats.chunks_reconstructed,
-            stats.chunks_unreconstructible,
-            stats.chunks_written,
-        );
-        if max_batches.is_some_and(|limit| stats.batches >= limit) {
-            break;
-        }
+        report(&stats);
     }
     Ok(stats)
 }
 
-fn source_is_newer(projects_dir: &Path, row: &ProvenanceBackfillRow) -> bool {
+fn report(stats: &ProvenanceBackfillStats) {
+    eprintln!(
+        "provenance backfill: scanned={} reconstructed={} unknown={} written={}",
+        stats.chunks_scanned,
+        stats.chunks_reconstructed,
+        stats.chunks_unreconstructible,
+        stats.chunks_written,
+    );
+}
+
+/// The evidence for each of `rows`, in their order.
+fn reconstruct(
+    storage: &Storage,
+    projects_dir: &Path,
+    rows: &[ProvenanceBackfillRow],
+    stats: &mut ProvenanceBackfillStats,
+) -> Vec<ChunkEvidence> {
+    stats.batches += usize::from(!rows.is_empty());
+    let mut cache: HashMap<PathBuf, std::result::Result<Reconstructed, &'static str>> =
+        HashMap::new();
+    let mut writes = Vec::with_capacity(rows.len());
+    for row in rows {
+        stats.chunks_scanned += 1;
+        let receipt_path =
+            source_path(projects_dir, row).map(|path| path.to_string_lossy().into_owned());
+        let reconstructed = reconstruct_chunk(storage, projects_dir, row, rows, &mut cache);
+        let evidence = match reconstructed {
+            Ok(evidence) => {
+                stats.chunks_reconstructed += 1;
+                evidence
+            }
+            Err(reason) => {
+                stats.chunks_unreconstructible += 1;
+                failure_evidence(row, receipt_path, reason)
+            }
+        };
+        writes.push(evidence);
+    }
+    writes
+}
+
+pub(super) fn source_is_newer(projects_dir: &Path, row: &ProvenanceBackfillRow) -> bool {
     source_path(projects_dir, row)
         .as_deref()
         .is_some_and(|p| path_is_newer(p, row.failure_observed_at.as_deref()))
 }
 
-fn path_is_newer(path: &Path, observed: Option<&str>) -> bool {
+pub(super) fn path_is_newer(path: &Path, observed: Option<&str>) -> bool {
     let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
         return false;
     };
@@ -198,7 +208,7 @@ fn reconstruct_chunk(
         .ok_or("source_unmatched")
 }
 
-fn source_path(projects_dir: &Path, row: &ProvenanceBackfillRow) -> Option<PathBuf> {
+pub(super) fn source_path(projects_dir: &Path, row: &ProvenanceBackfillRow) -> Option<PathBuf> {
     if row.source == "plan" || row.conversation_id.starts_with("plan:") {
         let slug = row.conversation_id.strip_prefix("plan:")?;
         return Some(
@@ -484,6 +494,8 @@ mod tests {
             chrono::DateTime::parse_from_rfc3339(&observed).unwrap(),
             mtime
         );
+        // The daemon's first look keeps what it saw.
+        backfill_incremental(&storage, &projects, 1).unwrap();
         let before = storage.with_connection(|c| Ok(c.total_changes())).unwrap();
         assert_eq!(
             backfill_with_retry(&storage, &projects, 1, false, true)
@@ -595,6 +607,15 @@ mod tests {
         );
     }
 
+    /// Every failure is an old one, and the daemon has not looked at the store yet.
+    fn looked_for_long_ago(storage: &Storage) {
+        let statements = "UPDATE provenance_events SET observed_at='2000-01-01T00:00:00Z';
+             DELETE FROM meta WHERE key LIKE 'provenance_backfill_%';";
+        storage
+            .with_connection(|c| Ok(c.execute_batch(statements)?))
+            .unwrap();
+    }
+
     #[test]
     fn daemon_retry_requires_newer_source_and_advances_failed_observation() {
         let (root, storage, path) = fixture(
@@ -608,15 +629,7 @@ mod tests {
                 .chunks_written,
             0
         );
-        storage
-            .with_connection(|c| {
-                c.execute(
-                    "UPDATE provenance_events SET observed_at='2000-01-01T00:00:00Z'",
-                    [],
-                )?;
-                Ok(())
-            })
-            .unwrap();
+        looked_for_long_ago(&storage);
         // Changed but still unmatched: record the new observation only once.
         assert_eq!(
             backfill_incremental(&storage, root.path(), 1)
@@ -640,15 +653,7 @@ mod tests {
             serde_json::json!({"type":"user","message":{"content":"needed"}}).to_string(),
         )
         .unwrap();
-        storage
-            .with_connection(|c| {
-                c.execute(
-                    "UPDATE provenance_events SET observed_at='2000-01-01T00:00:00Z'",
-                    [],
-                )?;
-                Ok(())
-            })
-            .unwrap();
+        looked_for_long_ago(&storage);
         assert_eq!(
             backfill_incremental(&storage, root.path(), 1)
                 .unwrap()

@@ -24,6 +24,43 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
 }
 
 impl BridgeStore {
+    /// Never overwrite a cursor moved by another reader. A real rotation or
+    /// truncation can legitimately lower the offset if the observation is current.
+    pub(in crate::bridge) fn advance_rollout(
+        &self,
+        path: &str,
+        original: Option<(u64, u64)>,
+        inode: u64,
+        offset: u64,
+        cwd: Option<&str>,
+    ) -> Result<()> {
+        self.with_conn(|conn| {
+            let changed = match original {
+                None => conn.execute(
+                    "INSERT INTO bridge_offsets (path, inode, offset, cwd) VALUES (?1,?2,?3,?4)
+                     ON CONFLICT(path) DO NOTHING",
+                    params![path, inode as i64, offset as i64, cwd],
+                )?,
+                Some((old_inode, old_offset)) => conn.execute(
+                    "UPDATE bridge_offsets SET inode=?2, offset=?3, cwd=?4
+                     WHERE path=?1 AND inode=?5 AND offset=?6",
+                    params![
+                        path,
+                        inode as i64,
+                        offset as i64,
+                        cwd,
+                        old_inode as i64,
+                        old_offset as i64
+                    ],
+                )?,
+            };
+            if changed == 0 {
+                tracing::debug!("Another bridge reader moved the rollout cursor. Retry next poll.");
+            }
+            Ok(())
+        })
+    }
+
     /// Read saved `(inode, offset)` for a tailed file.
     pub fn get_offset(&self, path: &str) -> Result<Option<(u64, u64)>> {
         Ok(self.rollout_cursor(path)?.map(|c| (c.inode, c.offset)))

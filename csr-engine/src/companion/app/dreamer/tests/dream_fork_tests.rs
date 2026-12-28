@@ -110,6 +110,28 @@ async fn a_dream_answered_in_the_pane_leaves_the_band_and_is_never_counted_as_ty
     assert!(rows.iter().all(|row| row["answer"] != "ignored"));
 }
 
+/// A rating is written at once now, so the log can hold one that was taken back.
+#[tokio::test]
+async fn a_rating_taken_back_in_the_pane_is_no_answer_here_either() {
+    let r = rig(replies(&[dream_reply()]));
+    r.go(12).await;
+    assert!(r.band_has(NOTES_READ).await);
+    let id = r.dreams()[0]["id"].as_str().unwrap().to_string();
+    let said = json!({ "kind": "dream", "id": id, "line": DREAM_LINE });
+    let answer = json!({ "kind": "answer", "id": id, "answer": "helpful", "at": 1, "by": "pane" });
+    let undo = crate::companion::dreams::undo_row(&id, "helpful", 2.);
+    r.out.set_log(&format!("{said}\n{answer}\n{undo}\n"));
+    answers::settled_in_the_pane(&r.cx()).await.unwrap();
+    assert!(r.band_has(NOTES_READ).await, "it is up still");
+    let kept = r.row(MACHINE, "answers");
+    let rows = kept.as_array().cloned().unwrap_or_default();
+    assert!(rows.iter().all(|row| row["answer"] == "shown"), "{rows:?}");
+    // And one that is rated again after it is.
+    let read = |log: String| answers::LogRead::read(&log).answers_of(&id);
+    assert!(read(format!("{answer}\n{undo}")).is_empty());
+    assert_eq!(read(format!("{answer}\n{undo}\n{answer}")), ["helpful"]);
+}
+
 #[tokio::test]
 async fn a_dream_about_csr_s_own_dream_cycle_still_reaches_you_only_the_pane_and_the() {
     let work = dream_reply().replace(

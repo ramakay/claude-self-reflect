@@ -42,10 +42,12 @@ pub struct Herdr {
     me: String,
     config: PathBuf,
     call: Call,
+    /// herdr's last answer to `pane layout`, kept for `last_layout`.
+    layout: std::cell::RefCell<Option<String>>,
 }
 impl Herdr {
     /// The pane herdr started this process in (`HERDR_PANE_ID`); None outside herdr. Every call
-    /// goes through `send::herdr`.
+    /// uses the read-only socket for layout if available; other calls go through `send::herdr`.
     pub fn from_env(home: &Path) -> Option<Self> {
         let me = std::env::var("HERDR_PANE_ID")
             .ok()
@@ -53,7 +55,13 @@ impl Herdr {
         Some(Self {
             me,
             config: home.join(".config/herdr/config.toml"),
-            call: Box::new(send::herdr),
+            call: Box::new(|args| match args {
+                ["pane", "layout", "--pane", pane] => {
+                    super::herdr_events::pane_layout(pane).or_else(|| send::herdr(args))
+                }
+                _ => send::herdr(args),
+            }),
+            layout: Default::default(),
         })
     }
     /// A herdr that answers through `call`, for tests.
@@ -62,6 +70,7 @@ impl Herdr {
             me: me.into(),
             config: config.into(),
             call,
+            layout: Default::default(),
         }
     }
     fn zoom(&self, on: bool) -> bool {
@@ -78,8 +87,16 @@ impl Herdr {
         let _ = (self.call)(&["pane", "focus", "--pane", &self.me, "--direction", "left"]);
     }
     fn is_phone(&self) -> bool {
-        (self.call)(&["pane", "layout", "--pane", &self.me])
-            .is_some_and(|layout| is_mobile(&layout, mobile_threshold(&self.config)))
+        let said = (self.call)(&["pane", "layout", "--pane", &self.me]);
+        let phone = said
+            .as_ref()
+            .is_some_and(|layout| is_mobile(layout, mobile_threshold(&self.config)));
+        self.layout.replace(said);
+        phone
+    }
+    /// This pane's id, and what herdr last said of its tab's layout (JSON text). No new call.
+    pub fn last_layout(&self) -> Option<(&str, String)> {
+        Some((&self.me, self.layout.borrow().clone()?))
     }
 }
 
@@ -94,6 +111,10 @@ pub struct Phone {
     pub foot: Option<(bool, bool)>,
 }
 impl Phone {
+    /// Read herdr's layout again at the next frame: the pane has another size.
+    pub fn forget(&mut self) {
+        self.seen = None;
+    }
     /// Whether herdr shows this pane on a phone now: read from its layout on a new size, else at
     /// most every `MOBILE_EVERY` seconds. Outside herdr, or on any doubt, a desktop.
     pub fn read(&mut self, herdr: Option<&Herdr>, cols: usize, rows: usize, now: f64) -> bool {

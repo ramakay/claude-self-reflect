@@ -54,6 +54,14 @@ impl Pane {
                 .collect();
         }
         let mut composition = Cow::Borrowed(c);
+        #[cfg(feature = "rune-native")]
+        self.refresh_native_goals(&c.bridge);
+        self.goal_room.clone_from(&c.bridge.room);
+        self.goal_list = c.bridge.goals.clone().unwrap_or_default();
+        if self.open_goals {
+            self.open_goals = false;
+            self.open_goal_sheet();
+        }
         let Some(popup) = self.popup.clone() else {
             self.popup_copy = None;
             self.popup_send = None;
@@ -61,6 +69,15 @@ impl Pane {
             return (composition, None);
         };
         let live = self.popup_place(&popup);
+        if popup.card == ObsCard::Bridge && popup.line == bridge_view::TEAM_ID && live.is_none() {
+            // A Team sheet is live room state, not historical evidence. In particular,
+            // do not keep a pinned invitation after the room or its viewer disappears.
+            self.close_popup();
+            self.popup_copy = None;
+            self.popup_send = None;
+            self.popup_for = None;
+            return (composition, None);
+        }
         let index = live.unwrap_or(popup.index);
         let at = PopupAt {
             card: popup.card,
@@ -75,7 +92,33 @@ impl Pane {
         // The first popup frame can already be missing the turn acknowledged on open.
         // Hydrate its saved stub once. Later missing frames keep the last hydrated body.
         match popup.card {
+            ObsCard::Bridge if popup.line == crate::companion::render::goals::ID => {
+                if let Some(item) = composition.to_mut().bridge_items.get_mut(index) {
+                    *item = self.goal_ui.item(c.bridge.goals.as_deref());
+                }
+            }
             ObsCard::Bridge if live.is_some() || self.popup_for.is_none() => {
+                if !popup.group.is_empty() {
+                    let items = &mut composition.to_mut().bridge_items;
+                    let mut detail = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    for id in &popup.group {
+                        if let Some(item) = items
+                            .iter()
+                            .chain(&self.pinned_items)
+                            .find(|v| v["id"] == *id)
+                        {
+                            for row in array(&item["turn_detail"]) {
+                                if seen.insert(string(&row["id"]).to_owned()) {
+                                    detail.push(row.clone());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(item) = items.get_mut(index) {
+                        item["turn_detail"] = json!(detail);
+                    }
+                }
                 let mut items = bridge_view::hydrate_popup_items(
                     &self.paths.keep,
                     &composition.bridge_items,
@@ -144,6 +187,7 @@ impl Pane {
             copied: false,
             note: None,
             scroll: 0,
+            group: Vec::new(),
         });
         true
     }
@@ -348,6 +392,35 @@ impl Pane {
             .chain(story)
             .collect()
     }
+    /// Recheck a displayed invitation at copy time, even before the next frame. The time is the
+    /// frame's clock carried forward, so a member who left since that frame is still seen to be gone.
+    pub(super) fn team_invitation_current(&self, popup: &Popup) -> bool {
+        if popup.card != ObsCard::Bridge || popup.line != bridge_view::TEAM_ID {
+            return true;
+        }
+        let Some(item) = self.pinned_items.get(popup.index) else {
+            return false;
+        };
+        if item["invitation"].is_null() {
+            return true;
+        }
+        let viewer = crate::bridge::team::Viewer {
+            session: &self.sid,
+            ..Default::default()
+        };
+        let snap = bridge_view::load_for_pane(
+            &self.paths.keep,
+            &self.root,
+            viewer,
+            crate::bridge::store::now_secs() - self.clock_ahead,
+            false,
+            &mut bridge_view::FrameRuns::new(&mut Default::default()),
+        );
+        snap.team_invitation
+            .and_then(|invite| serde_json::to_value(invite).ok())
+            .is_some_and(|invite| invite == item["invitation"])
+    }
+
     /// Whether the frame last drawn is of the popup that is open now.
     pub(super) fn popup_drawn(&self) -> bool {
         self.popup_for.as_ref().map(|(card, line)| (*card, line))

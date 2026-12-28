@@ -19,6 +19,19 @@ mod tests;
 const EVERY: Duration = Duration::from_secs(60);
 const ACTIVE_FOR: u64 = 1800;
 
+static LAST_REQUEST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+pub(crate) fn prompt_contact() {
+    *LAST_REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
+pub(crate) fn prompt_busy() -> bool {
+    LAST_REQUEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+}
+
 /// The file identity seen by the loader. A replaced name must never make the
 /// worker warm a different inode. The serving mapping pins the original inode.
 #[derive(Clone, Debug, PartialEq, Eq)]

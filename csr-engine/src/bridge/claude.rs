@@ -24,21 +24,23 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use anyhow::Result;
 use serde_json::{json, Value};
 
+use super::codex::reader::published;
+use super::edit_spool::{self, Edit, Hook};
+use super::goals::duck::hook as duck;
 use super::item::{
     format_turn_body, truncate_utf8, turn_summary_from_prompt, BodyKind, ItemKind, Origin,
     Provider, Trust, TurnToolBrief,
 };
-use super::scope;
+use super::scope::{self, room_deadline, HOOK_ROOM_BUDGET};
 use super::store::{self, BridgeStore, PublishRequest};
 use super::MAX_BODY_BYTES;
 use crate::companion::private;
 use crate::hooks::HookInput;
-
-const ROOM_BUDGET: Duration = Duration::from_millis(150);
 
 /// Resolve `<keep>` (`<data_dir>/csr-companion`) from a hook's `--db-path`.
 pub fn keep_for_db(db_path: &Path) -> PathBuf {
@@ -317,40 +319,100 @@ pub fn on_post_tool_use_at(
     let Some(cwd_path) = cwd_hint else {
         return 0;
     };
-    let Some((room, worktree)) = scope::resolve_room(&cwd_path, Instant::now() + ROOM_BUDGET)
-    else {
-        return 0;
+    let agent = scope::agent_process_for_hook(Provider::Claude);
+    let hook = Hook {
+        keep,
+        provider: Provider::Claude,
+        session: sid,
+        cwd: &cwd_path,
+        agent,
+        now,
     };
+    let late = |room: Option<(&str, &str)>| {
+        hook.defer(room, Edit::claude(input, touched_paths));
+        0
+    };
+    let deadline = room_deadline(HOOK_ROOM_BUDGET);
+    let Some((room, worktree)) = scope::resolve_room(&cwd_path, deadline) else {
+        // Git was late, or this folder has no room.
+        return if Instant::now() < deadline {
+            0
+        } else {
+            late(None)
+        };
+    };
+    let place = (room.as_str(), worktree.as_str());
     let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) else {
-        return 0;
+        return late(Some(place));
     };
     let origin = Origin {
         provider: Provider::Claude,
         session: sid.to_string(),
         worktree: worktree.clone(),
     };
-    let agent = scope::agent_process_for_hook(Provider::Claude);
-    if !matches!(
-        store::ensure_enrolled(&store, &room, &origin, agent, now),
-        Ok(true)
-    ) {
-        return 0;
+    match super::independent::enroll_hook(&store, &room, &origin, agent, now, None) {
+        Ok(true) => {}
+        Err(error) if store::is_busy_error(&error) => return late(Some(place)),
+        _ => return 0,
     }
-    if !store
-        .has_other_active_peer(&room, sid, now)
-        .unwrap_or(false)
-    {
-        return 0;
+    hook.file_here(&store, place);
+    if hook.waits_for_a_peer(&store, &room) {
+        return late(Some(place));
     }
+    publish_edits(&store, keep, input, touched_paths, place, (now, now))
+        .unwrap_or_else(|_| late(Some(place)))
+}
 
+/// Leave an edit for later without asking git or a database: the hook could not open the main one.
+pub(crate) fn defer_edit(keep: &Path, input: &HookInput, touched_paths: &[String], now: f64) {
+    let session = input.session_id.as_deref().map(str::trim).unwrap_or("");
+    let folder = match input.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
+        Some(cwd) => Some(Path::new(cwd)),
+        None => touched_paths.first().and_then(|p| Path::new(p).parent()),
+    };
+    if let Some(cwd) = folder.filter(|_| !session.is_empty() && !touched_paths.is_empty()) {
+        let provider = Provider::Claude;
+        let hook = Hook {
+            keep,
+            provider,
+            session,
+            cwd,
+            agent: scope::agent_process_for_hook(provider),
+            now,
+        };
+        hook.defer(None, Edit::claude(input, touched_paths));
+    }
+}
+
+/// One `file_changed` note for each touched file, made at `at` and told at `now`. An error means
+/// that the database did not take them all. They can be told again: `at` makes their keys.
+pub(super) fn publish_edits(
+    store: &BridgeStore,
+    keep: &Path,
+    input: &HookInput,
+    touched_paths: &[String],
+    (room, worktree): (&str, &str),
+    (at, now): (f64, f64),
+) -> Result<usize> {
+    let Some(sid) = session_id(input) else {
+        return Ok(0);
+    };
+    if !store.has_other_active_peer(room, sid, now)? {
+        return Ok(0);
+    }
+    let origin = Origin {
+        provider: Provider::Claude,
+        session: sid.to_string(),
+        worktree: worktree.to_owned(),
+    };
     let tool_name = input.tool_name.as_deref().unwrap_or("Edit");
-    let mut published = 0usize;
-    let nonce = (now * 1_000_000.0) as u64;
+    let mut told = 0usize;
+    let nonce = (at * 1_000_000.0) as u64;
     for (idx, raw_path) in touched_paths.iter().enumerate() {
-        let Some(rel) = relative_to_worktree(raw_path, &worktree) else {
+        let Some(rel) = relative_to_worktree(raw_path, worktree) else {
             continue;
         };
-        let _ = store.record_touched_file(sid, &rel, now);
+        let _ = store.record_touched_file(sid, &rel, at);
         let body = if tool_name == "Bash" {
             None
         } else {
@@ -362,7 +424,7 @@ pub fn on_post_tool_use_at(
             "Edited"
         };
         let req = PublishRequest {
-            room: room.clone(),
+            room: room.to_owned(),
             origin: origin.clone(),
             kind: ItemKind::FileChanged,
             summary: format!("{verb} {rel}"),
@@ -373,14 +435,14 @@ pub fn on_post_tool_use_at(
             trust: Trust::Observed,
             event_key: format!("claude:post:{tool_name}:{nonce}:{idx}:{rel}"),
             caused_by: None,
-            observed_at: now,
+            observed_at: at,
             ttl_secs: None,
         };
-        if store.publish(req, Some(keep)).is_ok() {
-            published += 1;
+        if published(store.publish_at(req, Some(keep), None, now))? {
+            told += 1;
         }
     }
-    published
+    Ok(told)
 }
 
 /// Tier 1 (mid-turn `PostToolUse`): deliver at most 1 pending addressed item
@@ -521,14 +583,27 @@ fn prompt_mode(keep: &Path, room: &str, sid: &str, agent: Option<(u32, i64)>) ->
 /// `/clear`, write turn key, capture subscriber-gated `turn` prompt if subscribed,
 /// and emit ≤ 2 items / ≤ 512 B `[[CSR:BRIDGE]]` block (flush BEFORE `mark_pushed`).
 pub fn deliver_on_prompt(db_path: &Path, input: &HookInput) -> bool {
-    deliver_on_prompt_with_source(db_path, input).wrote
+    let keep = keep_for_db(db_path);
+    let names = prompt_names(&keep, input);
+    let delivery = deliver_on_prompt_with_source(&names, input);
+    delivery.finish(&mut std::io::stdout().lock())
 }
 
-pub(crate) fn deliver_on_prompt_with_source(db_path: &Path, input: &HookInput) -> PromptDelivery {
-    let keep = keep_for_db(db_path);
+pub(crate) fn prompt_names<'a>(keep: &'a Path, input: &HookInput) -> super::team::NameLookup<'a> {
+    let mut names = super::team::NameLookup::new(keep);
+    if let Some(sid) = session_id(input) {
+        names.capture_prompt(sid, input.transcript_path.as_deref());
+    }
+    names
+}
+
+pub(crate) fn deliver_on_prompt_with_source(
+    names: &super::team::NameLookup<'_>,
+    input: &HookInput,
+) -> PromptDelivery {
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
-    deliver_prompt(&keep, input, &mut lock, store::now_secs())
+    deliver_prompt(names, input, &mut lock, store::now_secs())
 }
 
 /// Injectable core of [`deliver_on_prompt`] for tests.
@@ -538,21 +613,33 @@ pub fn deliver_on_prompt_at(
     writer: &mut impl Write,
     now: f64,
 ) -> bool {
-    deliver_prompt(keep, input, writer, now).wrote
+    deliver_prompt(&prompt_names(keep, input), input, writer, now).finish(writer)
 }
 
 #[derive(Default)]
 pub(crate) struct PromptDelivery {
     wrote: bool,
     pub herdr_wake: bool,
+    /// Nothing was written: a dream goes with this prompt, and the caller writes it together with
+    /// what else it has to say (`Carrier::write_claude`).
+    pub dream: Option<duck::Carrier>,
+}
+
+impl PromptDelivery {
+    /// For a caller with nothing to add. True when anything was written.
+    fn finish(self, writer: &mut impl Write) -> bool {
+        let mut write = |text: &str| writeln!(writer, "{text}").is_ok() && writer.flush().is_ok();
+        self.wrote || self.dream.is_some_and(|d| d.write_claude("", &mut write))
+    }
 }
 
 fn deliver_prompt(
-    keep: &Path,
+    names: &super::team::NameLookup<'_>,
     input: &HookInput,
     writer: &mut impl Write,
     now: f64,
 ) -> PromptDelivery {
+    let keep = names.keep;
     let Some(sid) = session_id(input) else {
         return PromptDelivery::default();
     };
@@ -567,43 +654,62 @@ fn deliver_prompt(
         .map(str::to_string)
         .unwrap_or_else(|| format!("p:{}", (now * 1_000.0) as u64));
     write_turn_key(keep, sid, &turn_key);
-
     let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) else {
         return PromptDelivery::default();
     };
     let mut result = PromptDelivery::default();
+    let mut person = None;
 
     // Enroll or refresh this session if inside a git repository.
     let agent = scope::agent_process_for_hook(Provider::Claude);
-    if let Some((room, worktree)) = input
-        .cwd
-        .as_deref()
-        .filter(|c| !c.trim().is_empty())
-        .and_then(|c| scope::resolve_room(Path::new(c), Instant::now() + ROOM_BUDGET))
-    {
-        // If this Claude PID previously ran another session (e.g. before `/clear`),
-        // carry forward any active duck subscriptions (Charter r3 Rule 6).
-        if let Some((pid, started)) = agent {
-            if let Ok(prev_rows) = store.sessions_for_pid(pid) {
-                for prev in prev_rows {
-                    if prev.session != sid && prev.agent_started_at == Some(started) {
-                        let _ = store.rebind_subscription_source(&prev.session, sid);
-                    }
-                }
-            }
-        }
+    let cwd = input.cwd.as_deref().filter(|c| !c.trim().is_empty());
+    let hook = Hook {
+        keep,
+        provider: Provider::Claude,
+        session: sid,
+        cwd: Path::new(cwd.unwrap_or_default()),
+        agent,
+        now,
+    };
+    let deadline = room_deadline(HOOK_ROOM_BUDGET);
+    let resolved = cwd.and_then(|c| scope::resolve_room(Path::new(c), deadline));
+    if resolved.is_none() && cwd.is_some() && Instant::now() >= deadline {
+        hook.came();
+    }
+    if let Some((room, worktree)) = resolved {
         let origin = Origin {
             provider: Provider::Claude,
             session: sid.to_string(),
             worktree,
         };
-        let enrolled = matches!(
-            store::ensure_enrolled(&store, &room, &origin, agent, now),
-            Ok(true)
-        );
-        // Every prompt that carries a model records it, so the row follows a `/model` switch.
-        let _ = super::lead::observe_model(&store, &origin, input.model.as_deref());
+        let enrollment = super::independent::enroll_hook(&store, &room, &origin, agent, now, None);
+        if enrollment
+            .as_ref()
+            .is_err_and(|error| error.is::<super::independent::CurrentLead>())
+        {
+            let block = super::brief::goal_block(
+                "This session leads the room. Relay mode waits for a handoff.",
+                now,
+            );
+            result.wrote = writeln!(writer, "{block}").is_ok() && writer.flush().is_ok();
+        }
+        if enrollment.is_ok() {
+            let _ = super::lead::observe_model(&store, &origin, input.model.as_deref());
+        }
+        let enrolled = matches!(enrollment, Ok(true));
         if enrolled {
+            // Before the push below, which can then show an edit that a hook was late with.
+            hook.file_here(&store, (&room, &origin.worktree));
+            // Carry forward any active duck subscriptions on Claude /clear.
+            if let Some((pid, started)) = agent {
+                if let Ok(prev_rows) = store.sessions_for_pid(pid) {
+                    for prev in prev_rows {
+                        if prev.session != sid && prev.agent_started_at == Some(started) {
+                            let _ = store.rebind_subscription_source(&prev.session, sid);
+                        }
+                    }
+                }
+            }
             result.herdr_wake = super::herdr_wake::matches_turn(
                 &store,
                 &room,
@@ -660,8 +766,8 @@ fn deliver_prompt(
             // A handoff or first room brief takes priority over the inbox push below.
             let mode = prompt_mode(keep, &room, sid, agent);
             let human = mode == store::Mode::Interactive && !result.herdr_wake;
-            if super::brief::deliver_prompt(
-                keep,
+            if super::brief::deliver_with_lookup(
+                names,
                 &store,
                 &room,
                 &origin,
@@ -672,10 +778,48 @@ fn deliver_prompt(
                 result.wrote = true;
                 return result;
             }
+            person = human.then(|| duck::Prompt {
+                keep: keep.to_owned(),
+                room,
+                session: sid.to_owned(),
+                provider: Provider::Claude,
+                agent: agent.map(|(pid, _)| pid),
+                turn: turn_key,
+                transcript: input.transcript_path.as_deref().map(PathBuf::from),
+                now,
+            });
         }
     }
 
-    let Ok(Some((block, ids))) = store.prepare_push(sid, now) else {
+    let open = person
+        .as_ref()
+        .map(|prompt| prompt.tidy(&store, input.prompt.as_deref()));
+    let push = if person.is_some() {
+        store.prepare_human_push(sid, now)
+    } else {
+        store.prepare_push(sid, now)
+    };
+    if let (Some(prompt), Ok(push)) = (person, &push) {
+        // A dream that goes with this prompt needs the hook's answer as one JSON object, so the
+        // hook writes it itself, with its recall in it.
+        let entry = std::env::var("CLAUDE_CODE_ENTRYPOINT").ok();
+        let plan = prompt.plan(
+            &store,
+            push.as_ref(),
+            open.unwrap_or_default(),
+            &super::pane_seat::RealHerdr,
+            duck::claude_shows_a_line(entry.as_deref()),
+        );
+        if let Some(plan) = plan {
+            result.dream = Some(duck::Carrier {
+                db: store,
+                prompt,
+                plan,
+            });
+            return result;
+        }
+    }
+    let Ok(Some((block, ids))) = push else {
         return result;
     };
     let line = format!("{block}\n");
@@ -694,6 +838,8 @@ fn deliver_prompt(
 /// subscriber-gated `turn` reply) after `stop::handle_with` finishes in `stop_work`.
 pub fn on_stop_episode(db_path: &Path, input: &HookInput, cwd: &Path) {
     let keep = keep_for_db(db_path);
+    // This worker is detached: git can have the time that the turn's hooks could not give it.
+    edit_spool::file_pending_at(&keep, store::now_secs());
     on_stop_episode_at(&keep, input, cwd, store::now_secs());
 }
 
@@ -705,7 +851,7 @@ pub fn on_stop_episode_at(keep: &Path, input: &HookInput, cwd: &Path, now: f64) 
     if input.bridge_stop_blocked || !scope::is_provider_enabled(keep, Provider::Claude) {
         return 0;
     }
-    let Some((room, worktree)) = scope::resolve_room(cwd, Instant::now() + ROOM_BUDGET) else {
+    let Some((room, worktree)) = scope::resolve_room(cwd, room_deadline(HOOK_ROOM_BUDGET)) else {
         return 0;
     };
     let Ok(store) = BridgeStore::open_for_hook(&store::default_path(keep)) else {

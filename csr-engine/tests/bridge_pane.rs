@@ -75,6 +75,7 @@ fn start(
     exec_script::write_executable(
         &herdr,
         r#"#!/bin/sh
+echo "$(date +%T) $2" >> "$HOME/calls"
 case "$2" in
 get) echo '{"result":{"pane":{"tab_id":"tab","workspace_id":"space"}}}';;
 list) if test -f "$HOME/split"; then echo '{"result":{"panes":[{"tab_id":"tab","label":"CSR"}]}}'; else echo '{"result":{"panes":[]}}'; fi;;
@@ -129,9 +130,12 @@ esac"#,
         cmd.stdin(Stdio::null());
         None
     };
+    let begun = std::time::Instant::now();
     let out = cmd.output().unwrap();
     assert!(out.status.success(), "{out:?}");
     let log = fs::read_to_string(home.join("log")).unwrap_or_default();
+    // What herdr was asked, and when: the reason when no pane came.
+    let calls = fs::read_to_string(home.join("calls")).unwrap_or_default();
     if !log.is_empty() {
         assert!(log.contains(&format!(
             "--repo\n{}\n--watch\n--sid\n{provider}:fixture\n--agent\nparent\n",
@@ -139,7 +143,9 @@ esac"#,
         )));
         assert_eq!(log.lines().filter(|line| *line == "split").count(), 1);
     }
-    (log, String::from_utf8_lossy(&out.stderr).into_owned())
+    let said = String::from_utf8_lossy(&out.stderr);
+    let took = begun.elapsed();
+    (log, format!("{said}\nin {took:?}, herdr calls:\n{calls}"))
 }
 
 #[test]

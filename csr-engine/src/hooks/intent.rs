@@ -164,7 +164,9 @@ impl ProbeSet {
 
         let emb = embeddings.clone();
         let probes = tokio::task::spawn_blocking(move || {
-            INTENT_EXEMPLARS
+            // Without a model every sentence would retry the load and wait for it again.
+            emb.embed_single(INTENT_EXEMPLARS[0].1[0]).ok()?;
+            let probes = INTENT_EXEMPLARS
                 .iter()
                 .map(|(intent, sentences)| {
                     let vecs = sentences
@@ -173,10 +175,11 @@ impl ProbeSet {
                         .collect::<Vec<_>>();
                     (*intent, vecs)
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            Some(probes)
         })
         .await
-        .ok()?;
+        .ok()??;
 
         if probes.iter().all(|(_, vecs)| vecs.is_empty()) {
             return None;

@@ -1,3 +1,4 @@
+claude-sess
 ☾ The dreamer looks as you work.
 dreamer 0 of 40k
 powered by Claude
@@ -56,7 +57,6 @@ Earlier here
 ✓ 1d ago · Verify companion history case 46
 → 2d ago · Verify companion history case 47
 2d ago · Verify companion history case 48
-✓ 2d ago · Verify companion history case 49
 Claude · 48% of the week left · resets in 3d 22h
 Codex · 59% of the week left · resets in 3d 22h
 Gemini · no reading

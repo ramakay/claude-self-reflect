@@ -62,6 +62,8 @@ pub(crate) enum Kind {
     /// Render the UserPromptSubmit injection.
     #[default]
     Prompt,
+    /// Project-local prompt render. Older daemons reject this request kind.
+    HostPrompt,
     /// Store the PostCompact `compact_summary`.
     PostCompact,
 }
@@ -119,6 +121,12 @@ static WATCHDOG_ROW: std::sync::OnceLock<(String, String)> = std::sync::OnceLock
 /// Set by whichever of the hook and the watchdog writes the timing line first.
 static LINE_WRITTEN: AtomicBool = AtomicBool::new(false);
 
+/// The budget; much more for a test of what the hook does, not of how fast it is.
+fn given(budget: Duration) -> Duration {
+    let slow = cfg!(feature = "test-seams") && std::env::var_os("CSR_TEST_SLOW").is_some();
+    budget * if slow { 20 } else { 1 }
+}
+
 /// Start the independent deadline thread: at [`PROCESS_BUDGET`] after
 /// `started` the process is gone. The thread also covers synchronous stdin,
 /// filesystem calls, and runtime shutdown, which no Rust timeout can preempt.
@@ -128,7 +136,7 @@ pub(super) fn spawn_watchdog(started: Instant) -> bool {
     std::thread::Builder::new()
         .name("prompt-deadline".into())
         .spawn(move || {
-            let left = || PROCESS_BUDGET.saturating_sub(started.elapsed());
+            let left = || given(PROCESS_BUDGET).saturating_sub(started.elapsed());
             std::thread::sleep(left().saturating_sub(WATCHDOG_LOG_WAIT));
             if timing_probe {
                 eprintln!(
@@ -221,6 +229,21 @@ fn pre_dispatch(
     )
 }
 
+fn dispatched_names<'a>(
+    db_path: &Path,
+    keep: &'a Path,
+    input: &HookInput,
+) -> Option<crate::bridge::team::NameLookup<'a>> {
+    let names = crate::bridge::claude::prompt_names(keep, input);
+    pre_dispatch(
+        db_path,
+        input.source.as_deref(),
+        input.prompt.as_deref().unwrap_or_default(),
+        input.session_id.as_deref(),
+    )
+    .then_some(names)
+}
+
 /// The timing row for a prompt the client answered silently because a person
 /// did not write it, so the abstain can be counted. `transport=skipped`: no
 /// socket or fallback ran, and delivery shares (which read socket rows) are
@@ -271,20 +294,15 @@ pub fn run_client(db_path: &Path, projects_dir: &Path, started: Instant) {
     if let Some(data_dir) = db_path.parent() {
         crate::companion::ysk::capture_forward(data_dir, &input);
     }
-    let dispatch = pre_dispatch(
-        db_path,
-        input.source.as_deref(),
-        input.prompt.as_deref().unwrap_or_default(),
-        input.session_id.as_deref(),
-    );
-    if !dispatch {
+    let keep = crate::bridge::claude::keep_for_db(db_path);
+    let Some(names) = dispatched_names(db_path, &keep, &input) else {
         if let Some(line) = machine_prompt_line(&input, false) {
             if !LINE_WRITTEN.swap(true, Ordering::SeqCst) {
                 crate::telemetry::append_timing_line(&line);
             }
         }
         return;
-    }
+    };
     // Resolve fallback cwd in the hook process, not in the daemon (whose cwd
     // is unrelated to the session). Carry the same canonical path as dispatch.
     input.cwd = Some(
@@ -294,7 +312,9 @@ pub fn run_client(db_path: &Path, projects_dir: &Path, started: Instant) {
     );
     // Live bridge Tier 3 prompt delivery (opt-in, ≤ 512 B, 10 ms DB timeout,
     // flush-before-mark; no-op when bridge is off or subagent).
-    if crate::bridge::claude::deliver_on_prompt_with_source(db_path, &input).herdr_wake {
+    let bridge = crate::bridge::claude::deliver_on_prompt_with_source(&names, &input);
+    let mut dream = bridge.dream;
+    if bridge.herdr_wake {
         if let Some(line) = machine_prompt_line(&input, true) {
             if !LINE_WRITTEN.swap(true, Ordering::SeqCst) {
                 crate::telemetry::append_timing_line(&line);
@@ -327,15 +347,12 @@ pub fn run_client(db_path: &Path, projects_dir: &Path, started: Instant) {
         projects_dir,
         input,
         started,
-        |output| {
-            use std::io::Write;
-            let mut stdout = std::io::stdout().lock();
-            stdout
-                .write_all(output.as_bytes())
-                .and_then(|_| stdout.flush())
-                .is_ok()
-        },
+        |output| write_answer(&mut dream, output, started),
     ));
+    if dream.is_some() {
+        // There was no recall to stand beside.
+        write_answer(&mut dream, "", started);
+    }
     runtime.shutdown_background();
     let line = format!(
         "CSR hook prompt-submit [{}]: stdin={}ms setup={}ms hook={}ms flush=0ms total={}ms transport={} prompt_id={} includes_startup=1 injected={}",
@@ -350,6 +367,28 @@ pub fn run_client(db_path: &Path, projects_dir: &Path, started: Instant) {
     };
     eprintln!("{line}");
     crate::telemetry::append_timing_line(&line);
+}
+
+/// The recall to stdout, with the dream that goes with this prompt when there is one. A recall
+/// that comes late goes alone: the whole answer has to stay inside [`REQUEST_DEADLINE`].
+fn write_answer(
+    dream: &mut Option<crate::bridge::goals::duck::hook::Carrier>,
+    recall: &str,
+    started: Instant,
+) -> bool {
+    use std::io::Write;
+    const DREAM_BY: Duration = Duration::from_millis(380);
+    let mut write = |text: &str| {
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(text.as_bytes())
+            .and_then(|_| stdout.flush())
+            .is_ok()
+    };
+    match dream.take().filter(|_| started.elapsed() < given(DREAM_BY)) {
+        Some(dream) => dream.write_claude(recall, &mut write) || recall.is_empty(),
+        None => write(recall),
+    }
 }
 
 /// Answer a prompt: the daemon socket first, the in-process fallback when the
@@ -377,7 +416,7 @@ pub(crate) async fn resolve(
     (text, transport)
 }
 
-async fn resolve_decision(
+pub(crate) async fn resolve_decision(
     db_path: &Path,
     projects_dir: &Path,
     input: HookInput,
@@ -389,7 +428,11 @@ async fn resolve_decision(
     let socket = exchange(
         db_path,
         projects_dir,
-        Kind::Prompt,
+        if input.host_memory {
+            Kind::HostPrompt
+        } else {
+            Kind::Prompt
+        },
         input.clone(),
         cutoff.saturating_duration_since(Instant::now()),
         |text| deliver.take().is_some_and(|deliver| deliver(text)),
@@ -433,16 +476,18 @@ async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, bytes: &[
 
 /// Socket-only exchange for a prompt: the daemon's answer or nothing. No fallback.
 pub async fn request(db_path: &Path, projects_dir: &Path, input: HookInput) -> Option<String> {
-    match exchange(
-        db_path,
-        projects_dir,
-        Kind::Prompt,
-        input,
-        SOCKET_BUDGET,
-        |_| true,
-    )
-    .await
-    {
+    request_within(db_path, projects_dir, input, SOCKET_BUDGET).await
+}
+
+/// [`request`] with the client's wait chosen by the caller. The daemon holds the request to
+/// its own deadline too (`request_deadline`).
+pub(crate) async fn request_within(
+    db_path: &Path,
+    projects_dir: &Path,
+    input: HookInput,
+    wait: Duration,
+) -> Option<String> {
+    match exchange(db_path, projects_dir, Kind::Prompt, input, wait, |_| true).await {
         Socket::Answered(text, _) => Some(text),
         _ => None,
     }
@@ -966,38 +1011,6 @@ mod tests {
         shutdown.store(true, Ordering::SeqCst);
         server.await.unwrap();
         assert!(!socket_path(dir.path()).exists());
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // Serializes process-wide policy environment during this test.
-    async fn absent_and_stale_daemons_fail_open_and_stale_socket_recovers() {
-        let _env = crate::daemon::dream_cadence::env_test_guard();
-        let dir = tempfile::tempdir().unwrap();
-        assert!(request(dir.path(), input(dir.path())).await.is_none());
-        let bound = BoundSocket::bind(dir.path()).unwrap();
-        // A second server must not steal an active endpoint.
-        assert!(BoundSocket::bind(dir.path()).is_err());
-        drop(bound);
-        let stale = std::os::unix::net::UnixListener::bind(socket_path(dir.path())).unwrap();
-        drop(stale);
-        assert!(request(dir.path(), input(dir.path())).await.is_none());
-        let recovered = BoundSocket::bind(dir.path()).unwrap();
-        drop(recovered);
-        // Prime the renderer in-process first: the request below measures the
-        // endpoint's recovery, not a cold first render against the budget.
-        let engine = fixture(dir.path());
-        super::super::prompt_submit::render_uncommitted(&input(dir.path()), &engine, dir.path())
-            .await
-            .unwrap();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let server = spawn_for_daemon(engine, shutdown.clone());
-        ready(dir.path()).await;
-        assert!(request(dir.path(), input(dir.path()))
-            .await
-            .unwrap()
-            .contains("CSR PICKUP"));
-        shutdown.store(true, Ordering::SeqCst);
-        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -1949,6 +1962,10 @@ mod endpoint_lock_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "prompt_dispatch_tests.rs"]
+mod dispatch_tests;
 
 #[cfg(test)]
 mod s9r_turn_mark_tests {

@@ -300,7 +300,7 @@ fn qualified_vendor_panes_read_the_selected_session_and_address_its_viewer() {
         pane.frame(35, 30, NOW);
         assert_eq!(fs::read_to_string(pane.transcript().unwrap()).unwrap(), row);
         let home = words(&pane);
-        let who = if label == "Neon" { "AGY" } else { label };
+        let who = if label == "Neon" { "agy" } else { label };
         for expected in [
             format!("1 for {who}"),
             who.to_owned(),
@@ -550,7 +550,7 @@ fn home_and_usage_show_measured_words_in_both_themes_and_heights() {
                     assert!(usage.contains(name), "{name}: {usage}");
                 }
                 assert!(
-                    usage.contains("Send the bulk to agy")
+                    usage.contains("Send big jobs to agy")
                         && usage.contains("Self-Reflect this session")
                 );
                 // The pace lines under the headline are gone: the columns' marks say it.
@@ -776,6 +776,12 @@ fn turn_activity_traffic(interval: i32, bridge_page: bool) {
         shown = Some(next);
         (stream.len(), changed, overlay_uploads)
     };
+    // The lane table is read under a time limit, and before its first good read there is no older
+    // one to stand in: on a crowded machine its rows can come one frame late, once. The traffic is
+    // measured from a full picture, so the pane first gets a few frames to read it.
+    for _ in 0..4 {
+        pane.frame(35, 30, NOW);
+    }
     let initial = pane.frame(35, 30, NOW);
     let initial_bytes = transmit(initial, &pane).0;
     let m = pane.instrument_metrics.as_ref().unwrap();

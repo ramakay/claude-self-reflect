@@ -438,6 +438,27 @@ fn drill_composition(shifts: usize, dreams: usize, figure: bool) -> Composition 
     }
     c
 }
+
+#[test]
+fn classic_dream_delivery_words_follow_the_log() {
+    let mut c = drill_composition(0, 1, false);
+    for (state, word) in [
+        ("in_prompt", "In prompt"),
+        ("draft_cleared", ""),
+        ("expired", "Expired"),
+        ("unsure", "Not confirmed"),
+        ("sent", "Sent"),
+    ] {
+        c.dream.top["duck"] = json!(state);
+        let mut bits = vec![];
+        dream_delivery_meta(&c.dream, &mut bits);
+        assert_eq!(bits.join(""), word, "{state}");
+    }
+    c.dream.top["verdict"] = json!({"verdict":"accepted"});
+    let mut bits = vec![];
+    dream_delivery_meta(&c.dream, &mut bits);
+    assert_eq!(bits, ["Answered"]);
+}
 fn drill_keys() -> [(&'static str, Open); 3] {
     [
         (

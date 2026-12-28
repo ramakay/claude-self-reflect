@@ -2,6 +2,12 @@
 
 #[derive(clap::Subcommand, Debug)]
 pub enum MirrorAction {
+    /// Internal daemonless transcript copy; requires an inherited reservation.
+    #[command(hide = true)]
+    CopyWorker {
+        #[arg(long)]
+        source: Option<String>,
+    },
     /// One full pass: mirror new transcript bytes, seal quiet transcripts, flag
     /// mirrors whose source is gone. Prints files, bytes and errors.
     Sync,
@@ -23,6 +29,15 @@ pub async fn run(
     db_path: &std::path::Path,
     projects_dir: &std::path::Path,
 ) -> anyhow::Result<()> {
+    if let MirrorAction::CopyWorker { source } = action {
+        #[cfg(unix)]
+        return crate::mirror::run_worker(db_path, projects_dir, source.as_deref());
+        #[cfg(not(unix))]
+        {
+            let _ = source;
+            return Ok(());
+        }
+    }
     let data_dir = db_path
         .parent()
         .unwrap_or(std::path::Path::new("."))
@@ -84,7 +99,9 @@ pub async fn run(
                     );
             }
         }
-        MirrorAction::Agents | MirrorAction::Status => unreachable!("handled above"),
+        MirrorAction::Agents | MirrorAction::Status | MirrorAction::CopyWorker { .. } => {
+            unreachable!("handled above")
+        }
     }
     Ok(())
 }

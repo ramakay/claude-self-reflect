@@ -7,8 +7,8 @@ import type { Block, Card } from './cards'
 import { currentFacts, refresh } from './engine'
 import type { Seat } from './engine'
 import { piecesOf, tokens } from './pieces'
-import { HERDR_GRACE_MS, lookForHerdr, standsDown } from './herdr'
-import type { HerdrSight, PaneChoice } from './herdr'
+import { HERDR_GRACE_MS, lookForHerdr, NOWHERE, placeOf, standsDown, UNSEEN } from './herdr'
+import type { HerdrSight, PaneChoice, Place } from './herdr'
 import type { Facts } from './transcript'
 import type { Pieces } from './pieces'
 import { cellsWanted, compacted, drawBand, drawCards, motionFor, noPictures, paletteFor, recalled, schemeFrom, setBanding, setMotion, setPlaced, shapeFor, wake } from './picture'
@@ -129,23 +129,50 @@ let isTermRead = false
 let flipped: 'light' | 'dark' | undefined
 // One pane per session: what the mod saw of the herdr pane, when the session started, and
 // whether the person asked for this pane (an ask always wins over standing down).
-let herdr: HerdrSight = { inHerdr: false, live: false }
+let place: Place = NOWHERE
+let herdr: HerdrSight = UNSEEN
 let startedAt = 0
 let isAsked = false
+// False until the session's start has looked for the herdr pane. Claude Code draws the first band
+// before that, and a band drawn then stays until something asks for a new drawing.
+let hasLooked = false
 
-/** Whether the mod stays quiet now: no pane by itself, no band. */
+/** Whether the mod stays quiet now: no pane by itself. */
 async function quiet($: EngineInterface): Promise<boolean> {
   if (isAsked) return false
   return standsDown(paneChoiceOf(options), herdr, (await $.clock.now()) - startedAt)
 }
 
+/**
+ * Whether the band stays away: a pane of this session's is in view, or may still be opening. A pane
+ * that runs where nobody sees it (another tab, zoomed away) keeps no band off.
+ */
+async function bandless($: EngineInterface): Promise<boolean> {
+  if (!hasLooked || herdr.visible) return true
+  if (isAsked) return false
+  return standsDown(paneChoiceOf(options), { ...herdr, live: false }, (await $.clock.now()) - startedAt)
+}
+
+/** Looks for the herdr pane now. The band follows: gone while the pane is in view, else back. */
+async function look($: EngineInterface): Promise<void> {
+  const was = herdr.visible
+  herdr = await lookForHerdr($, place, await $.session.id().catch(() => ''), herdr)
+  if (herdr.visible === was) return
+  $.ui.invalidate('ui.render')
+  // Nothing was asked for the band while it was away: its sentence is read again.
+  if (!herdr.visible) void kick($).catch(() => undefined)
+}
+
 /** Looks again for the herdr pane; opens this pane once the mod no longer stands down. */
 async function lookAgain($: EngineInterface): Promise<void> {
-  const sid = await $.session.id().catch(() => '')
-  herdr = await lookForHerdr($, sid)
-  if (await quiet($)) return
-  const opened = await $.ui.open({ id: PANE, title: TITLE, columns: DOCK_COLUMNS, rows: INLINE_ROWS })
-  await update($, placedAtom, () => opened.isPlaced)
+  await look($)
+  if (!(await quiet($))) {
+    const opened = await $.ui.open({ id: PANE, title: TITLE, columns: DOCK_COLUMNS, rows: INLINE_ROWS })
+    await update($, placedAtom, () => opened.isPlaced)
+  }
+  // The hold-back is over: a band that waited for it is drawn now.
+  $.ui.invalidate('ui.render')
+  await kick($)
 }
 // What the next run needs: 'full' (frame and summary) or 'json' (the band's status only).
 let mode: 'full' | 'json' = 'full'
@@ -158,13 +185,10 @@ function seat(): Seat | null {
 /** Refreshes. Unforced, a pane that is not placed costs nothing, or one --json call when the band shows. */
 async function kick($: EngineInterface, force = false): Promise<void> {
   if (force || (await read($, placedAtom))) mode = 'full'
-  else if ((await read($, hiddenAtom)) || (await quiet($))) return
+  else if ((await read($, hiddenAtom)) || (await bandless($))) return
   else mode = 'json'
 
   await refresh($, options, seat)
-  // The engine says whether the herdr pane runs for this session (schema 1): no pid file read.
-  const live = (await read($, summaryAtom))?.herdrPaneLive
-  if (live !== undefined && herdr.inHerdr) herdr = { ...herdr, live }
   await readAgents($)
   setPlaced(await read($, placedAtom))
 }
@@ -206,8 +230,9 @@ async function openAsked($: EngineInterface) {
   return opened
 }
 
-// Follows a pane the person closed or opened by hand.
+// Follows a pane the person closed or opened by hand, the herdr pane and this one.
 async function watch($: EngineInterface): Promise<void> {
+  await look($).catch(() => undefined)
   const panes = await $.ui.panes().catch(() => [])
   const placed = panes.some(p => p.id === PANE && p.isPlaced)
   if (placed === (await read($, placedAtom))) return
@@ -511,7 +536,9 @@ export const register: Register = (on, given) => {
     await update($, hiddenAtom, () => hidden)
     startedAt = await $.clock.now()
     isAsked = false
-    herdr = await lookForHerdr($, await $.session.id().catch(() => '')).catch(() => ({ inHerdr: false, live: false }))
+    place = await placeOf($)
+    herdr = await lookForHerdr($, place, await $.session.id().catch(() => ''), UNSEEN).catch(() => UNSEEN)
+    hasLooked = true
     if (await quiet($)) {
       // Inside herdr: the herdr pane is live or may still be opening. Look again after the grace.
       if (paneChoiceOf(options) === 'auto') $.clock.after(HERDR_GRACE_MS + 500, () => void lookAgain($).catch(() => undefined))
@@ -519,6 +546,7 @@ export const register: Register = (on, given) => {
       const opened = await $.ui.open({ id: PANE, title: TITLE, columns: DOCK_COLUMNS, rows: INLINE_ROWS })
       await update($, placedAtom, () => opened.isPlaced)
     }
+    $.ui.invalidate('ui.render')
     $.clock.after(0, () => void kick($))
     $.clock.every(MINUTE, () => void kick($))
     $.clock.every(WATCH_MS, () => void watch($))
@@ -586,7 +614,7 @@ export const register: Register = (on, given) => {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    if (e.props.hasSurvey || (await read($, hiddenAtom)) || (await read($, placedAtom)) || (await quiet($))) return next(e)
+    if (e.props.hasSurvey || (await read($, hiddenAtom)) || (await read($, placedAtom)) || (await bandless($))) return next(e)
     const { Box, Button, Text } = $.ui.resolve(e)
     const summary = await read($, summaryAtom)
     const status = summary?.status || 'Self-Reflect has a pane for this session.'

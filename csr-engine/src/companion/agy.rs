@@ -1,29 +1,29 @@
 //! The Antigravity CLI's (`agy`) plan quota, for the pane's limit bars beside Claude's and Codex's.
 //!
-//! `agy -p /usage --output-format json` prints the account's quota groups (Gemini models, Claude
-//! and GPT models), each with a weekly and a five-hour bucket that says what fraction is left and
-//! when it resets; `agy -p /credits` prints the AI credit balance. Each call takes about 3 s and
-//! goes to the network. The frame reads `<keep>/agy-usage.json`. The daemon refreshes it and
-//! records quota history. A pane can also refresh it in the background. The daemon and panes
-//! share a stamp so only one reader asks at a time.
+//! `agy usage --json` prints the account's quota groups (Gemini models, Claude and GPT models),
+//! each with a weekly and a five-hour bucket that says what fraction is left and when it resets;
+//! `agy -p /credits` prints the AI credit balance. Each call takes about 3 s and goes to the
+//! network. The frame reads `<keep>/agy-usage.json`. The daemon refreshes it and records quota
+//! history. A pane can also refresh it in the background. The daemon and panes share a stamp so
+//! only one reader asks at a time.
 //!
-//! The reading only runs when `<home>/.gemini/antigravity-cli` exists and an `agy` binary is found
-//! (`CSR_AGY_BIN`, then `PATH`, then `~/.local/bin/agy`): a home with no Antigravity login never
-//! starts it. `CSR_NO_AGY=1` turns it off. A reading older than `SHOWN_FOR` is not drawn: unknown
-//! is not zero.
+//! The reading only runs when a person has used agy in this home (`agy_login::used`) and an `agy`
+//! binary is found (`CSR_AGY_BIN`, then `PATH`, then `~/.local/bin/agy`). `agy_login` asks, so
+//! that a signed-out agy opens no browser, and holds the next question back after a refusal.
+//! `CSR_NO_AGY=1` turns it off. A reading older than `SHOWN_FOR` is not drawn: unknown is not
+//! zero.
 use super::contract::Limit;
 use super::paths::Paths;
-use super::{forecast, private};
+use super::{agy_login, forecast, private};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const FILE: &str = "agy-usage.json";
 const HISTORY: &str = "agy-usage-history.jsonl";
@@ -60,24 +60,32 @@ pub(super) fn with_meter(
     if ask && due(at, now) {
         ask_later(paths, now);
     }
-    if at.is_some_and(|at| now >= at - 60. && (retain_old || now - at < SHOWN_FOR))
-        && kept["groups"].is_array()
+    let age = at
+        .filter(|_| kept["groups"].is_array())
+        .map(|at| now - at)
+        .filter(|age| *age >= -60.);
+    let (key, shown) = if age.is_some_and(|age| age < SHOWN_FOR) {
+        ("agy", kept)
+    } else if let Some(why) =
+        agy_login::words(&paths.keep).filter(|_| binary(&paths.home).is_some())
     {
-        if !limits.is_object() {
-            limits = json!({});
-        }
-        if at.is_some_and(|at| now - at < SHOWN_FOR) {
-            limits["agy"] = kept;
-        } else {
-            limits["agy_bridge"] = kept;
-        }
+        // An old reading says less than why there is no new one.
+        ("agy_login", json!(why))
+    } else if age.is_some() && retain_old {
+        ("agy_bridge", kept)
+    } else {
+        return limits;
+    };
+    if !limits.is_object() {
+        limits = json!({});
     }
+    limits[key] = shown;
     limits
 }
 
-/// The agy binary to run, if this home has an Antigravity login and the binary is found.
+/// The agy binary to run, if a person has used agy in this home and the binary is found.
 pub(super) fn binary(home: &Path) -> Option<PathBuf> {
-    if !home.join(".gemini/antigravity-cli").is_dir() {
+    if !agy_login::used(home) {
         return None;
     }
     if let Some(bin) = std::env::var_os("CSR_AGY_BIN").filter(|b| !b.is_empty()) {
@@ -141,20 +149,34 @@ fn ask_later(paths: &Paths, now: f64) {
 }
 
 fn claim_refresh(paths: &Paths, now: f64) -> Option<impl FnOnce() + use<>> {
-    let bin = binary(&paths.home)?;
+    claim_refresh_with(paths, binary(&paths.home)?, now)
+}
+
+pub(super) fn claim_refresh_with(
+    paths: &Paths,
+    bin: PathBuf,
+    now: f64,
+) -> Option<impl FnOnce() + use<>> {
+    if agy_login::waits(paths, now) {
+        return None;
+    }
     private::ensure_dir(&paths.keep, &paths.keep).ok()?;
     let stamp = paths.keep.join(STAMP);
     if !claim(&stamp, now) {
         return None;
     }
-    let keep = paths.keep.clone();
+    let paths = paths.clone();
     Some(move || {
-        // Another reader may have refreshed the snapshot before we claimed the stamp.
-        let at = super::paths::read_json(&keep.join(FILE))["at"].as_f64();
+        // Another reader may have had its answer before we claimed the stamp.
+        let at = super::paths::read_json(&paths.keep.join(FILE))["at"].as_f64();
         let now = now_secs();
-        if due(at, now) {
-            if let Some(reading) = read_agy(&bin, &keep) {
-                persist(&keep, &reading);
+        if due(at, now) && !agy_login::waits(&paths, now) {
+            match read_agy(&bin, &paths.keep) {
+                Ok(reading) => {
+                    persist(&paths.keep, &reading);
+                    agy_login::forget(&paths.keep);
+                }
+                Err(trouble) => agy_login::remember(&paths, trouble, now_secs()),
             }
         }
         let _ = std::fs::remove_file(stamp);
@@ -240,45 +262,14 @@ pub(super) fn claim(stamp: &Path, now: f64) -> bool {
     age > STAMP_STALE && std::fs::remove_file(stamp).is_ok() && open().is_ok()
 }
 
-/// One `agy -p <command> --output-format json` run's `command.data`, or nothing on any failure.
-fn run(bin: &Path, keep: &Path, command: &str) -> Option<Value> {
-    let mut child = Command::new(bin)
-        .args(["-p", command, "--output-format", "json", "--log-file"])
-        .arg(keep.join(LOG))
-        .current_dir(keep)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut out = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        std::io::Read::read_to_string(&mut out, &mut text).ok()?;
-        Some(text)
-    });
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() < TIMEOUT => std::thread::sleep(Duration::from_millis(100)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let text = reader.join().ok()??;
-    let reply: Value = serde_json::from_str(&text).ok()?;
-    (reply["status"] == "SUCCESS").then(|| reply["command"]["data"].clone())
-}
-
-fn read_agy(bin: &Path, keep: &Path) -> Option<Value> {
-    let usage = run(bin, keep, "/usage")?;
+fn read_agy(bin: &Path, keep: &Path) -> Result<Value, agy_login::Trouble> {
     let at = now_secs();
-    let credits = run(bin, keep, "/credits");
-    Some(reading(&usage, credits.as_ref(), at))
+    let (usage, credits) = agy_login::quota(bin, keep, &keep.join(LOG), TIMEOUT)?;
+    let reading = reading(&usage, credits.as_ref(), at);
+    if quota_figures(&reading).is_empty() {
+        return Err(agy_login::Trouble::Failed);
+    }
+    Ok(reading)
 }
 
 pub(super) fn now_secs() -> f64 {

@@ -1,0 +1,37 @@
+Self-Reflect (csr-engine)
+
+csr-engine is MIT licensed (see LICENSE). This file names work of others that
+parts of the engine are built from.
+
+funes 1.14.0 (https://github.com/huggingface/funes), Copyright Hugging Face,
+licensed under the Apache License, Version 2.0.
+
+  The message-part search (csr-engine/src/parts/) follows funes's retrieval
+  method: one row per message part, the piece size and overlap, a hybrid search
+  for each kind of part with equal shares of the pool, the re-ranker, and the
+  exchange shown around a hit. It is written again for this engine's store.
+
+  Ported from funes source files, with changes named in each file's header:
+    csr-engine/src/parts/metal.rs         from src/inference/metal.rs
+    csr-engine/src/parts/metal_rerank.rs  from src/inference/metal/modernbert.rs
+                                          and src/inference/blas/modernbert.rs
+    csr-engine/src/parts/metal_embed.rs   from src/inference/metal/bert.rs
+
+  funes's license is in csr-engine/assets/licenses/funes-1.14.0/LICENSE and in
+  THIRD_PARTY_LICENSES.txt.
+
+Models the message-part search downloads from Hugging Face on first use. They
+are not part of the binary and stay under their own licences:
+
+  Alibaba-NLP/gte-reranker-modernbert-base  Apache-2.0
+  BAAI/bge-small-en-v1.5                    MIT
+  intfloat/multilingual-e5-small            MIT
+
+The lists of common words a question is looked up without
+(csr-engine/assets/stopwords/):
+
+  english.txt      from stop-words 0.10.0, MIT, Copyright Chris McComb
+  all-but-cjk.txt  that list, the same crate's ar, el, ro, ta and tr lists, and
+                   the stop word lists of lance-tokenizer 13.0.0 (da, nl, fi,
+                   fr, de, hu, it, no, pt, ru, es, sv): MIT, adapted from
+                   Tantivy; Lance is Apache-2.0

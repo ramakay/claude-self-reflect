@@ -1,44 +1,20 @@
 {
   "0": {
-    "key": "instrument:dreams"
+    "key": "instrument:team"
   },
   "1": {
     "key": "instrument:dreams"
   },
-  "10": {
+  "11": {
     "key": "instrument:threads"
   },
-  "12": {
+  "13": {
     "key": "instrument:changes"
   },
   "2": {
-    "dream": "newest",
-    "key": "dream:newest",
-    "send": "Self-Reflect's dreamer asked this while you worked, quoted: “What if a frame failed while the agent was busy?” Its reasoning: “Keep the pane alive. - Catch a failing frame without losing the terminal. - Keep the heartbeat independent of the renderer. - Retry after a short backoff.”",
-    "spans": [
-      [
-        0,
-        11,
-        "helpful"
-      ],
-      [
-        11,
-        23,
-        "thought_of_it"
-      ],
-      [
-        23,
-        34,
-        "not_relevant"
-      ],
-      [
-        34,
-        46,
-        "ask_claude"
-      ]
-    ]
+    "key": "instrument:dreams"
   },
-  "23": {
+  "24": {
     "key": "instrument:agents"
   },
   "29": {
@@ -71,10 +47,37 @@
       ]
     ]
   },
-  "7": {
-    "key": "observe:3:0"
+  "3": {
+    "dream": "newest",
+    "key": "dream:newest",
+    "send": "Self-Reflect's dreamer asked this while you worked, quoted: “What if a frame failed while the agent was busy?” Its reasoning: “Keep the pane alive. - Catch a failing frame without losing the terminal. - Keep the heartbeat independent of the renderer. - Retry after a short backoff.”",
+    "spans": [
+      [
+        0,
+        11,
+        "helpful"
+      ],
+      [
+        11,
+        23,
+        "thought_of_it"
+      ],
+      [
+        23,
+        34,
+        "not_relevant"
+      ],
+      [
+        34,
+        46,
+        "ask_claude"
+      ]
+    ]
   },
   "8": {
+    "key": "observe:3:0"
+  },
+  "9": {
     "key": "observe:3:0"
   }
 }

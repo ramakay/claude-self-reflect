@@ -16,6 +16,223 @@ use crate::search::retire::{chunk_graph_files, retire_chunk_graph_until, StopAt}
 use crate::search::{cleanup_stale_index_files, SearchEngine};
 use crate::storage::Storage;
 
+fn add_regen_rows(storage: &Storage, search: &RwLock<SearchEngine>, rows: std::ops::Range<usize>) {
+    for i in rows {
+        let id = format!("chunk-{i}");
+        let bytes: Vec<u8> = vg_vector(i)
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        storage.with_connection(|conn| {
+            conn.execute("INSERT INTO chunks(id,conversation_id,project_name,timestamp,content,message_count) VALUES(?1,'conv','project','2026-12-25','content',1)", [&id])?;
+            conn.execute("INSERT INTO chunk_embeddings(chunk_id,embedding) VALUES(?1,?2)", rusqlite::params![id, bytes])?;
+            Ok(())
+        }).unwrap();
+    }
+    crate::daemon::index_sync::replay_for_test(storage, search);
+}
+
+fn regen_reader(index_dir: &Path, storage: &Storage) -> RwLock<SearchEngine> {
+    RwLock::new(
+        load_reconciled_gated(
+            true,
+            storage,
+            index_dir,
+            storage.count_chunk_embeddings().unwrap(),
+            storage.count_reflection_embeddings().unwrap(),
+            true,
+            None,
+        )
+        .unwrap()
+        .unwrap()
+        .search,
+    )
+}
+
+#[test]
+fn regen_rule_writes_during_build_alone_cannot_trigger_the_next_build() {
+    let (_tmp, index_dir, storage) = vg_fixture(true);
+    let search = regen_reader(&index_dir, &storage);
+    add_regen_rows(&storage, &search, VG_N..VG_N + 2);
+    let config = RegenCfg {
+        threshold: 2,
+        floor: std::time::Duration::ZERO,
+    };
+    let builder = || {
+        let mut vectors = Vec::new();
+        let mut ids = Vec::new();
+        let seq = storage.latest_embedding_change_seq()?;
+        for i in 0..VG_N + 2 {
+            ids.push(format!("chunk-{i}"));
+            vectors.extend(vg_vector(i));
+        }
+        let manifest = index_gen::build(&vectors, index_gen::DIMS, &ids, &index_dir, 2, seq, 2)?;
+        // The builder has taken its snapshot, but has yet to publish.
+        add_regen_rows(&storage, &search, VG_N + 2..VG_N + 5);
+        index_gen::write_watermark(&storage, &manifest)?;
+        Ok(manifest)
+    };
+    assert_eq!(
+        regen_tick(&storage, &search, &index_dir, &config, false, &builder).unwrap(),
+        Tick::Regenerated(2)
+    );
+    assert_eq!(search.blocking_read().delta_stats(), Some((3, 3)));
+    assert_eq!(
+        search
+            .blocking_read()
+            .search_chunks(&vg_vector(VG_N + 4), 1, 0.0)[0]
+            .id,
+        format!("chunk-{}", VG_N + 4)
+    );
+    drop(search);
+    let restarted = regen_reader(&index_dir, &storage);
+    let builder = || rg::build_next_generation(&storage, &index_dir, 2);
+    assert_eq!(
+        regen_tick(&storage, &restarted, &index_dir, &config, false, &builder).unwrap(),
+        Tick::Idle
+    );
+    add_regen_rows(&storage, &restarted, VG_N + 5..VG_N + 6);
+    assert_eq!(
+        regen_tick(&storage, &restarted, &index_dir, &config, false, &builder).unwrap(),
+        Tick::Regenerated(3)
+    );
+}
+
+#[test]
+fn regen_rule_wall_clock_jump_cannot_end_rest_even_after_restart() {
+    let (_tmp, index_dir, storage) = vg_fixture(true);
+    let search = regen_reader(&index_dir, &storage);
+    add_regen_rows(&storage, &search, VG_N..VG_N + 2);
+    let config = RegenCfg {
+        threshold: 2,
+        floor: std::time::Duration::from_secs(3600),
+    };
+    let builder = || rg::build_next_generation(&storage, &index_dir, 2);
+    assert_eq!(
+        regen_tick(&storage, &search, &index_dir, &config, true, &builder).unwrap(),
+        Tick::Regenerated(2)
+    );
+    add_regen_rows(&storage, &search, VG_N + 2..VG_N + 4);
+    let mut state = rg::read_state(&index_dir).unwrap();
+    state.last_regen_unix -= 86_400;
+    rg::write_state(&index_dir, &state).unwrap();
+    drop(search);
+    let restarted = regen_reader(&index_dir, &storage);
+    assert_eq!(
+        regen_tick(&storage, &restarted, &index_dir, &config, false, &builder).unwrap(),
+        Tick::Idle
+    );
+}
+
+#[test]
+fn regen_rule_small_generation_does_not_wait_for_ten_thousand_changes() {
+    let (_tmp, index_dir, storage) = vg_fixture(true);
+    let search = regen_reader(&index_dir, &storage);
+    add_regen_rows(&storage, &search, VG_N..VG_N + 20);
+    let mut config = RegenCfg::from_env();
+    config.floor = std::time::Duration::ZERO;
+    let builder = || rg::build_next_generation(&storage, &index_dir, 2);
+    assert_eq!(
+        regen_tick(&storage, &search, &index_dir, &config, false, &builder).unwrap(),
+        Tick::Regenerated(2)
+    );
+}
+
+#[test]
+fn regen_rule_small_stores_first_generation_and_restart_remain_searchable() {
+    for rows in [500, 5_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("small.db");
+        let index = dir.path().join("index-v3");
+        let storage = Storage::open(&db).unwrap();
+        let search = RwLock::new(SearchEngine::new(rows + 200));
+        add_regen_rows(&storage, &search, 0..rows);
+        let mut config = RegenCfg::from_env();
+        let build = || rg::build_next_generation(&storage, &index, 2);
+        assert_eq!(
+            regen_tick(&storage, &search, &index, &config, false, &build).unwrap(),
+            Tick::Regenerated(1)
+        );
+        let pending = rows / 10;
+        add_regen_rows(&storage, &search, rows..rows + pending);
+        assert_eq!(
+            regen_tick(&storage, &search, &index, &config, false, &build).unwrap(),
+            Tick::Idle
+        );
+        drop(search);
+        drop(storage);
+        let storage = Storage::open(&db).unwrap();
+        let search = regen_reader(&index, &storage);
+        let build = || rg::build_next_generation(&storage, &index, 2);
+        let last = rows + pending - 1;
+        assert_eq!(
+            search
+                .blocking_read()
+                .search_chunks(&vg_vector(last), 1, 0.0)[0]
+                .id,
+            format!("chunk-{last}")
+        );
+        assert_eq!(
+            regen_tick(&storage, &search, &index, &config, false, &build).unwrap(),
+            Tick::Idle
+        );
+        // Advance through the rest without sleeping for hours in a unit test.
+        config.floor = std::time::Duration::ZERO;
+        assert_eq!(
+            regen_tick(&storage, &search, &index, &config, false, &build).unwrap(),
+            Tick::Regenerated(2)
+        );
+        assert_eq!(search.blocking_read().delta_stats(), Some((0, 0)));
+    }
+}
+
+#[test]
+fn regen_rule_malformed_watermark_repairs_despite_rest() {
+    let (_tmp, index, storage) = vg_fixture(true);
+    let search = regen_reader(&index, &storage);
+    storage
+        .set_meta(index_gen::WATERMARK_KEY, "broken json")
+        .unwrap();
+    let config = RegenCfg::from_env();
+    let builder = || rg::build_next_generation(&storage, &index, 2);
+    assert_eq!(
+        regen_tick(&storage, &search, &index, &config, false, &builder).unwrap(),
+        Tick::Regenerated(2)
+    );
+}
+
+#[test]
+fn regen_rule_changed_model_and_format_bypass_the_rest_and_threshold() {
+    let (_tmp, index, storage) = vg_fixture(true);
+    let search = regen_reader(&index, &storage);
+    let config = RegenCfg::from_env();
+    let builder = || rg::build_next_generation(&storage, &index, 2);
+    let key = "vector_generation_completion";
+    let mut completion: serde_json::Value =
+        serde_json::from_str(&storage.get_meta(key).unwrap().unwrap()).unwrap();
+    completion["model"] = serde_json::json!("previous model");
+    storage.set_meta(key, &completion.to_string()).unwrap();
+    assert_eq!(
+        regen_tick(&storage, &search, &index, &config, false, &builder).unwrap(),
+        Tick::Regenerated(2)
+    );
+    let mut manifest = index_gen::read_watermark(&storage).unwrap().unwrap();
+    manifest.scalar = "previous format".into();
+    index_gen::write_watermark(&storage, &manifest).unwrap();
+    assert_eq!(
+        regen_tick(&storage, &search, &index, &config, false, &builder).unwrap(),
+        Tick::Regenerated(3)
+    );
+    std::fs::remove_file(index_gen::ids_path(&index, "chunks-g3")).unwrap();
+    let mut state = rg::read_state(&index).unwrap();
+    state.last_verify_unix = rg::unix_now(); // Daily verification is not due yet.
+    rg::write_state(&index, &state).unwrap();
+    assert_eq!(
+        regen_tick(&storage, &search, &index, &config, false, &builder).unwrap(),
+        Tick::Regenerated(4)
+    );
+}
+
 const GRACE: i64 = 3600;
 
 fn manifest_json(index_dir: &Path) -> serde_json::Value {
@@ -23,10 +240,92 @@ fn manifest_json(index_dir: &Path) -> serde_json::Value {
 }
 
 fn corrupt_ids(index_dir: &Path, generation: u64) {
-    let ids = index_gen::ids_path(index_dir, &index_gen::basename(generation));
+    index_gen::damage_in_place(&index_gen::ids_path(
+        index_dir,
+        &index_gen::basename(generation),
+    ));
+}
+
+#[test]
+fn timer9_full_hash_daily_and_clock_reversal() {
+    let (_tmp, index, storage) = vg_fixture(true);
+    let search = regen_reader(&index, &storage);
+    for (age, checked) in [(7200, false), (86400, true), (-3600, true)] {
+        let mut state = rg::read_state(&index).unwrap_or_default();
+        let previous = rg::unix_now() - age;
+        state.last_verify_unix = previous;
+        rg::write_state(&index, &state).unwrap();
+        regen_tick(&storage, &search, &index, &cfg(), false, &|| {
+            panic!("unexpected build")
+        })
+        .unwrap();
+        // Only the full verification branch advances this persisted timestamp.
+        assert_eq!(
+            rg::read_state(&index).unwrap().last_verify_unix != previous,
+            checked
+        );
+    }
+}
+
+#[test]
+fn timer9_changed_stamp_checks_and_repairs_at_once() {
+    let (_tmp, index, storage) = vg_fixture(true);
+    let search = regen_reader(&index, &storage);
+    let mut state = rg::read_state(&index).unwrap_or_default();
+    state.last_verify_unix = rg::unix_now();
+    rg::write_state(&index, &state).unwrap();
+    let manifest = index_gen::read_watermark(&storage).unwrap().unwrap();
+    let stamp = index_gen::stamp_path(&index, &manifest.basename);
+    let ids = index_gen::ids_path(&index, &manifest.basename);
     let mut bytes = std::fs::read(&ids).unwrap();
-    bytes[0] = b'X';
+    bytes.push(b'X');
     std::fs::write(&ids, bytes).unwrap();
+    let builder = || {
+        assert!(!stamp.exists(), "damaged generation must lose its stamp");
+        rg::build_next_generation(&storage, &index, 2)
+    };
+    assert_eq!(
+        regen_tick(&storage, &search, &index, &cfg(), false, &builder).unwrap(),
+        Tick::Regenerated(2)
+    );
+}
+
+#[test]
+fn timer9_changed_mtime_checks_once_and_refreshes_stamp() {
+    let (_tmp, index, storage) = vg_fixture(true);
+    let search = regen_reader(&index, &storage);
+    let manifest = index_gen::read_watermark(&storage).unwrap().unwrap();
+    let ids = index_gen::ids_path(&index, &manifest.basename);
+    let old = std::fs::metadata(&ids).unwrap().modified().unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(ids)
+        .unwrap()
+        .set_modified(old - std::time::Duration::from_secs(1))
+        .unwrap();
+    let mut state = rg::read_state(&index).unwrap_or_default();
+    state.last_verify_unix = rg::unix_now() - 7200;
+    state.last_stamp_check_unix = state.last_verify_unix;
+    rg::write_state(&index, &state).unwrap();
+    assert!(!index_gen::stamp_is_current(&index, &manifest));
+    let tick = || {
+        regen_tick(&storage, &search, &index, &cfg(), false, &|| {
+            panic!("intact files")
+        })
+        .unwrap()
+    };
+    tick();
+    let mut state = rg::read_state(&index).unwrap();
+    assert!(state.last_verify_unix > rg::unix_now() - 10);
+    assert!(index_gen::stamp_is_current(&index, &manifest));
+    state.last_verify_unix = rg::unix_now() - 7200;
+    state.last_stamp_check_unix = state.last_verify_unix;
+    rg::write_state(&index, &state).unwrap();
+    tick();
+    assert_eq!(
+        rg::read_state(&index).unwrap().last_verify_unix,
+        state.last_verify_unix
+    );
 }
 
 fn serving(generation: u64, since: i64) -> rg::RegenState {
@@ -269,6 +568,45 @@ fn a_damaged_reflection_file_does_not_cost_the_healthy_chunk_generation() {
     };
     let tick = regen_tick(&storage, &search, &index_dir, &cfg(), false, &builder).unwrap();
     assert_eq!((tick, built.get()), (Tick::Idle, 0));
+}
+
+/// The step runs every 30 seconds. While no build is due it does not go through the vectors to
+/// count them: it goes well without the table.
+#[test]
+fn a_step_with_nothing_due_does_not_count_the_vectors() {
+    let (_tmp, index_dir, storage) = vg_fixture(true);
+    let loaded = load_reconciled_gated(true, &storage, &index_dir, VG_N, 1, true, None)
+        .unwrap()
+        .unwrap();
+    let search = RwLock::new(loaded.search);
+    let away = "ALTER TABLE chunk_embeddings RENAME TO chunk_embeddings_away";
+    storage
+        .with_connection(|conn| Ok(conn.execute_batch(away)?))
+        .unwrap();
+    let builder = || -> anyhow::Result<GenManifest> { unreachable!("nothing is due") };
+    let tick = regen_tick(&storage, &search, &index_dir, &cfg(), false, &builder).unwrap();
+    assert_eq!(tick, Tick::Idle);
+}
+
+/// A store without a generation is always due, so there the count still decides.
+#[test]
+fn a_step_on_an_empty_store_builds_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = Storage::open(&tmp.path().join("csr-engine.db")).unwrap();
+    let index_dir = tmp.path().join("index");
+    std::fs::create_dir_all(&index_dir).unwrap();
+    assert!(rg::should_regen(
+        false,
+        0,
+        None,
+        cfg().threshold,
+        cfg().floor,
+        None
+    ));
+    let search = RwLock::new(SearchEngine::new(8));
+    let builder = || -> anyhow::Result<GenManifest> { unreachable!("there is nothing to build") };
+    let tick = regen_tick(&storage, &search, &index_dir, &cfg(), false, &builder).unwrap();
+    assert_eq!(tick, Tick::Idle);
 }
 
 #[test]

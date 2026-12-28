@@ -1,3 +1,4 @@
+claude-sess
 ☾ What if one of Fable's three
 prototypes made the what-if question
 the star of the pane, as you wanted on
@@ -17,7 +18,6 @@ Lost and found
 Cut off before Claude finished
 answering: “wait, hold that”
 3 notes kept · 2 findings confirmed
-1 fact retired
 Claude · no reading
 Codex · 59% of the week left · resets
 in 3d 22h

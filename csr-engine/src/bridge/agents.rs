@@ -211,13 +211,16 @@ pub fn scan_claude(keep: &Path, store: &BridgeStore, room: Option<&str>, now: f6
 /// written. Opens nothing when the bridge is off, and never creates `bridge.db`.
 pub fn scan_default() -> usize {
     let keep = crate::companion::private::default_root();
-    if !super::scope::is_provider_enabled(&keep, Provider::Claude) {
+    let Some(projects) = claude_scan_projects(&keep) else {
         return 0;
-    }
+    };
     let db = super::store::default_path(&keep);
     if !db.is_file() {
         return 0;
     }
+    let Ok(Some(_reader)) = super::codex::reader::claude_scan(&keep, &projects) else {
+        return 0;
+    };
     match BridgeStore::open_for_hook(&db) {
         Ok(store) => scan_claude(&keep, &store, None, super::store::now_secs()),
         Err(_) => 0,

@@ -27,22 +27,56 @@ fn headless(provider: Provider, pid: u32) -> Option<bool> {
     }))
 }
 
+/// The file that `pid` has open as stdin; `None` when it is no file (a pipe) or not ours to see.
+/// Asked of the kernel: `lsof` took longer than its half second on a busy Mac, and then no pane
+/// opened at a session's start.
+#[cfg(target_os = "macos")]
+fn stdin_path(pid: u32) -> Option<String> {
+    // `PROC_PIDFDVNODEPATHINFO` and `struct vnode_fdinfowithpath` of <sys/proc_info.h>; the libc
+    // crate has only the second half of the struct.
+    const VNODE_PATH: libc::c_int = 2;
+    #[repr(C)]
+    struct Fd {
+        openflags: u32,
+        status: u32,
+        offset: libc::off_t,
+        kind: i32,
+        guardflags: u32,
+        vnode: libc::vnode_info_path,
+    }
+    let size = libc::c_int::try_from(std::mem::size_of::<Fd>()).ok()?;
+    // SAFETY: plain old data, for which all zeros is a value.
+    let mut fd: Fd = unsafe { std::mem::zeroed() };
+    // SAFETY: the kernel writes at most `size` bytes into `fd`.
+    let got = unsafe {
+        libc::proc_pidfdinfo(
+            libc::c_int::try_from(pid).ok()?,
+            libc::STDIN_FILENO,
+            VNODE_PATH,
+            std::ptr::from_mut(&mut fd).cast(),
+            size,
+        )
+    };
+    if got < size {
+        return None;
+    }
+    let bytes: Vec<u8> = fd
+        .vnode
+        .vip_path
+        .iter()
+        .flatten()
+        .map(|c| c.to_ne_bytes()[0])
+        .take_while(|b| *b != 0)
+        .collect();
+    String::from_utf8(bytes).ok()
+}
+
 /// Whether the agent process holds a terminal on stdin. A Codex 0.172.0 TUI on the shared
 /// app-server daemon does not: the daemon runs its hooks (CODEX-FACTS C1). That is no longer a
 /// stop; the seat finder then asks herdr instead of trusting the inherited `HERDR_*`.
 fn owns_tty(pid: u32) -> Option<bool> {
     #[cfg(target_os = "macos")]
-    let path = {
-        let out = Command::new("/usr/sbin/lsof")
-            .args(["-nP", "-a", "-p", &pid.to_string(), "-d", "0", "-Fn"])
-            .output_with_deadline(Duration::from_millis(500))
-            .ok()?;
-        String::from_utf8(out.stdout)
-            .ok()?
-            .lines()
-            .find_map(|s| s.strip_prefix('n'))?
-            .to_owned()
-    };
+    let path = stdin_path(pid)?;
     #[cfg(not(target_os = "macos"))]
     let path = std::fs::read_link(format!("/proc/{pid}/fd/0"))
         .ok()?
@@ -96,6 +130,7 @@ pub(super) fn start(keep: &Path, provider: Provider, sid: Option<&str>, cwd: Opt
                     )
                     .ok()?;
                     lock.try_lock_exclusive().ok()?;
+                    let _lock = super::HeldFlock::new(lock);
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -125,5 +160,30 @@ pub(super) fn start(keep: &Path, provider: Provider, sid: Option<&str>, cwd: Opt
         });
     if result.recv_timeout(Duration::from_secs(3)).is_err() {
         eprintln!("CSR pane lookup did not finish during session start");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+
+    /// A terminal as stdin is the case of `tests/bridge_pane.rs`.
+    #[test]
+    fn the_kernel_says_what_a_process_reads_from() {
+        let sleeper = |stdin: Stdio| {
+            let mut child = Command::new("/bin/sleep")
+                .arg("30")
+                .stdin(stdin)
+                .spawn()
+                .unwrap();
+            let seen = (stdin_path(child.id()), owns_tty(child.id()));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            seen
+        };
+        let file = Some("/dev/null".to_owned());
+        assert_eq!(sleeper(Stdio::null()), (file, Some(false)));
+        assert_eq!(sleeper(Stdio::piped()), (None, None), "a pipe is no file");
     }
 }

@@ -1,0 +1,26 @@
+[package]
+name = "csr-deep-reader-trial"
+version = "0.1.0"
+publish = false
+edition = "2021"
+
+[[bin]]
+name = "csr-deep-reader-replay"
+path = "match31.rs"
+
+[dependencies]
+regex = "1"
+serde_json = {version = "1", features = ["raw_value"]}
+rusqlite = {version="0.41",features=["bundled"]}
+
+[lib]
+name = "csr_deep_reader"
+path = "lib33.rs"
+
+[[bin]]
+name = "verify-snapshot"
+path = "verify33.rs"
+
+[[bin]]
+name="scoped-reader-eval"
+path="driver33.rs"

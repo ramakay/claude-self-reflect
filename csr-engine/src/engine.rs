@@ -450,11 +450,10 @@ impl Engine {
         self.proxied
     }
 
-    /// The background loops an MCP server runs. The enrichment loops (embedding,
-    /// narration, consolidation) are the daemon's when this engine is proxied to
-    /// one. The graph drain is not tied to that: a plist on disk does not mean a
-    /// daemon is up, and a daemon from before the drain existed never drains, so
-    /// the drain always runs here, as a follower that yields to a drainer with a
+    /// The background loops an MCP server runs. Enrichment (embedding, narration,
+    /// consolidation) and the message index are the daemon's when this engine is
+    /// proxied to one. The graph drain always runs: a plist on disk does not mean
+    /// a daemon is up, or one new enough to drain. It yields to a drainer with a
     /// fresh heartbeat (`extraction::graph_drain::another_drainer_is_live`).
     pub(crate) fn background_handles(&self) -> Vec<tokio::task::JoinHandle<()>> {
         let mut handles = if self.proxied {
@@ -467,6 +466,7 @@ impl Engine {
                 self.projects_dir().to_path_buf(),
             )
         };
+        handles.extend((!self.proxied).then(|| crate::parts::follow::stand_in(&self.storage)));
         handles.extend(crate::daemon::spawn_graph_drain(self.storage.clone()));
         handles
     }
@@ -539,8 +539,7 @@ impl Engine {
 
     /// Import a single JSONL file: parse, embed, store chunks, enrich.
     /// Supports incremental import — when a transcript grows mid-session,
-    /// only new chunks are embedded (chunks beyond prev_count are new).
-    /// Returns the number of NEW chunks imported (0 if nothing new).
+    /// only new or changed chunks are embedded. Returns their number.
     pub async fn import_file(&self, file_path: &Path, project_name: &str) -> Result<usize> {
         let mut attribution =
             import::derive_conversation_attribution(&self.projects_dir, file_path);
@@ -559,7 +558,7 @@ impl Engine {
         // Mirror first, ahead of the early return below, so a transcript that is
         // already imported but never mirrored still gets its copy. Outside the
         // operation lock and opportunistic: a lock another process holds is not
-        // waited for and a big backlog is left to the daemon pass, so the mirror
+        // waited for and a big backlog goes to the daemon or a detached child, so it
         // never holds up an import or a maintenance run. A no-op (one stat, a 4 KB
         // read, one indexed lookup) when the mirror is current; errors are counted
         // inside and never fail the import.
@@ -653,31 +652,18 @@ impl Engine {
         // failing the import costs the corpus.
         import::dream_marker::bind_markers(&self.storage, &conversation_id, &chunks);
 
-        // Incremental: skip chunks we already embedded
         let prev_count = self.storage.get_imported_chunk_count(file_path)?;
-        let new_chunks: Vec<&import::ConversationChunk> =
-            if resume.is_some() {
-                // Every parsed chunk is past the stored rows; write those that are
-                // new or grew, the way the watcher does.
-                let mut pending = Vec::new();
-                for batch in chunks.chunks(10) {
-                    let ids: Vec<String> = batch.iter().map(|c| c.id.clone()).collect();
-                    let stored: std::collections::HashMap<String, import::ConversationChunk> = self
-                        .storage
-                        .get_chunks_by_ids(&ids)?
-                        .into_iter()
-                        .map(|chunk| (chunk.id.clone(), chunk))
-                        .collect();
-                    pending.extend(batch.iter().filter(|chunk| {
-                        import::watcher::needs_reindex(chunk, stored.get(&chunk.id))
-                    }));
-                }
-                pending
-            } else {
-                chunks.iter().skip(prev_count).collect()
-            };
+        let reindexed = import::watcher::reindex_chunks(
+            &self.storage,
+            &self.embeddings,
+            &self.search,
+            attribution,
+            &chunks,
+            &evidence,
+        )
+        .await?;
         let recorded = stored_chunks + chunks.len();
-        if new_chunks.is_empty() {
+        if reindexed == 0 {
             // Nothing new — just update mtime
             self.storage.mark_file_imported_with_suppression_at(
                 file_path,
@@ -689,80 +675,6 @@ impl Engine {
             self.index_queued_prompts(&conversation_id, attribution, &queued)
                 .await;
             return Ok(0);
-        }
-
-        const BATCH_SIZE: usize = 10;
-
-        for batch in new_chunks.chunks(BATCH_SIZE) {
-            let texts: Vec<String> = batch.iter().map(|c| c.content.clone()).collect();
-            let emb = self.embeddings.clone();
-            let embeddings = tokio::task::spawn_blocking(move || {
-                let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
-                emb.embed(&refs)
-            })
-            .await??;
-
-            // SQLite first, the index after: a prompt's search needs the index
-            // read lock, and a waiting writer blocks new readers, so the write
-            // guard must never be held across a call that can wait on the
-            // storage mutex or a database writer.
-            let mut stored_now: Vec<(String, Vec<f32>)> = Vec::with_capacity(batch.len());
-            let mut failure = None;
-            // Read before the commits: the index sync may replay past them
-            // (and past another connection's delete of one) before the guard
-            // is taken; see `SearchEngine::defers_to_sync`.
-            let fence = self.storage.change_fence()?;
-            for (chunk, embedding) in batch.iter().zip(embeddings) {
-                let stored = (|| -> Result<()> {
-                    self.storage
-                        .insert_chunk_with_source(chunk, &embedding, attribution.source)?;
-                    // Persist provenance: who authored this chunk + its source conv.
-                    // Supersession detection is deferred (None) — recall still gains
-                    // from author-authority weighting. Non-fatal on error.
-                    if let Err(e) = self.storage.insert_chunk_provenance(
-                        &chunk.id,
-                        &crate::provenance::ChunkProvenance {
-                            author: chunk.author,
-                            source_conv_id: attribution
-                                .parent_conversation_id
-                                .clone()
-                                .unwrap_or_else(|| chunk.conversation_id.clone()),
-                            supersedes: None,
-                        },
-                    ) {
-                        eprintln!("CSR: chunk provenance persist error (non-fatal): {e}");
-                    }
-                    if let Some(chunk_evidence) = evidence.get(&chunk.id) {
-                        self.storage.replace_chunk_evidence(chunk_evidence)?;
-                    }
-                    Ok(())
-                })();
-                match stored {
-                    Ok(()) => stored_now.push((chunk.id.clone(), embedding)),
-                    Err(error) => {
-                        failure = Some(error);
-                        break;
-                    }
-                }
-            }
-            #[cfg(test)]
-            crate::storage::lock_probe::before_index_apply(
-                &stored_now
-                    .iter()
-                    .map(|(id, _)| id.clone())
-                    .collect::<Vec<_>>(),
-            );
-            {
-                let mut idx = self.search.write().await;
-                if !idx.defers_to_sync(false, fence) {
-                    for (id, embedding) in stored_now {
-                        idx.insert_chunk(id, embedding);
-                    }
-                }
-            }
-            if let Some(error) = failure {
-                return Err(error);
-            }
         }
 
         self.storage.mark_file_imported_with_suppression_at(
@@ -806,7 +718,7 @@ impl Engine {
             }
         }
 
-        Ok(new_chunks.len())
+        Ok(reindexed)
     }
 
     /// Index the prompts typed while Claude was busy that this conversation's
@@ -1212,18 +1124,20 @@ impl Engine {
         watcher.spawn()
     }
 
-    /// Start the MCP server on stdio with background enrichment loops.
-    ///
-    /// `stdout` is fd 1 already claimed for the JSON-RPC transport by
-    /// `main.rs`, before this engine's own construction had a chance to run
-    /// `hnsw_rs` through its index rebuild path. `Some` on unix routes the
-    /// transport's write half through that claimed descriptor instead of
-    /// `rmcp::transport::io::stdio()`'s own fd 1, so anything the process
-    /// still writes to fd 1 directly (the enrichment loops and `--watch`
-    /// importer started below, both of which insert into the same HNSW index)
-    /// lands on stderr rather than corrupting the protocol stream. `None`
-    /// (claim failed, or non-unix) falls back to the unmodified stdio
-    /// transport — the pre-existing behaviour.
+    /// The engine of a plain MCP server: a proxied one where a daemon is configured, else the
+    /// full one. A proxied server reads a few rows per tool call: a small page cache (see
+    /// `storage::MCP_READ_CACHE_KIB`). The full engine keeps the default.
+    pub fn new_for_server(db_path: &Path, projects_dir: &Path) -> Result<Self> {
+        crate::storage::set_read_cache_kib(crate::storage::MCP_READ_CACHE_KIB);
+        if let Some(proxied) = Self::new_proxied(db_path, projects_dir)? {
+            return Ok(proxied);
+        }
+        crate::storage::set_read_cache_kib(crate::storage::DEFAULT_READ_CACHE_KIB);
+        Self::new(db_path, projects_dir)
+    }
+
+    /// This engine as an MCP server, with its background loops started and the
+    /// process recorded; `mcp::late` serves it.
     ///
     /// `startup_identity`/`startup_exe_path` are this process's own exe
     /// identity and path, both captured together by `main()` before
@@ -1235,16 +1149,15 @@ impl Engine {
     /// `current_exe()` call made after that window can return a `(deleted)`
     /// path (see `binary_identity::current_exe_path_and_identity`'s doc,
     /// gap-G2 review finding 4).
-    pub async fn serve_mcp(
+    pub(crate) async fn into_server(
         self,
-        stdout: Option<crate::hooks::ClaimedStdout>,
         startup_identity: Option<crate::binary_identity::FileIdentity>,
         startup_exe_path: Option<std::path::PathBuf>,
-    ) -> Result<()> {
+    ) -> (CsrServer, crate::mcp::late::ServerRun) {
         let proxy = self.search.read().await.proxy().cloned();
-        // Spawn enrichment loops as background tasks (extraction, narrator,
-        // consolidation) — unless the daemon is live and already runs them.
-        let enrichment_handles = self.background_handles();
+        crate::search::cross_project::record_server_folder();
+        // Enrichment loops (extraction, narrator, consolidation), unless the daemon runs them.
+        let background = self.background_handles();
 
         let server = CsrServer::new(
             self.storage,
@@ -1275,35 +1188,11 @@ impl Engine {
                 ),
             }
         }
-        #[cfg(unix)]
-        let service = match stdout {
-            Some(claimed) => {
-                server
-                    .serve_io(tokio::io::stdin(), claimed.into_async_writer())
-                    .await?
-            }
-            None => {
-                let (stdin, stdout) = rmcp::transport::io::stdio();
-                server.serve_io(stdin, stdout).await?
-            }
+        let run = crate::mcp::late::ServerRun {
+            background,
+            run_record_path,
         };
-        #[cfg(not(unix))]
-        let service = {
-            let _ = stdout;
-            let (stdin, stdout) = rmcp::transport::io::stdio();
-            server.serve_io(stdin, stdout).await?
-        };
-        service.waiting().await?;
-
-        // Clean up enrichment loops on MCP server exit
-        for handle in enrichment_handles {
-            handle.abort();
-        }
-        if let Some(path) = run_record_path {
-            crate::binary_identity::remove_run_record(&path);
-        }
-
-        Ok(())
+        (server, run)
     }
 }
 
@@ -1711,7 +1600,6 @@ pub(crate) fn follow_generation(
     Ok(Follow::Swapped(watermark.generation))
 }
 
-/// When and how much to regenerate.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RegenCfg {
     pub threshold: usize,
@@ -1721,7 +1609,7 @@ pub(crate) struct RegenCfg {
 impl RegenCfg {
     pub(crate) fn from_env() -> Self {
         Self {
-            threshold: crate::index_gen::regen::regen_rows(),
+            threshold: 0, // Resolve the default against the current watermark each tick.
             floor: std::time::Duration::from_secs(crate::index_gen::regen::regen_min_secs()),
         }
     }
@@ -1736,166 +1624,14 @@ pub(crate) enum Tick {
     Followed(u64),
     /// Built, but the swap waits for the next tick.
     Deferred,
+    /// An ordinary build is due but its start was deferred by other heavy work.
+    WaitingForHeavyWork,
     Failed(String),
 }
 
-/// Index directories with a regeneration step running in this process.
-static REGEN_BUSY: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-
-struct RegenBusy(PathBuf);
-
-impl RegenBusy {
-    fn try_enter(dir: &Path) -> Option<Self> {
-        let mut busy = REGEN_BUSY.lock().unwrap_or_else(|e| e.into_inner());
-        if busy.iter().any(|d| d == dir) {
-            return None;
-        }
-        busy.push(dir.to_path_buf());
-        Some(Self(dir.to_path_buf()))
-    }
-}
-
-impl Drop for RegenBusy {
-    fn drop(&mut self) {
-        let mut busy = REGEN_BUSY.lock().unwrap_or_else(|e| e.into_inner());
-        busy.retain(|d| d != &self.0);
-    }
-}
-
-/// One regeneration step: follow a newer watermark, then build a new
-/// generation (with `builder`) when one is due, then follow that. `force`
-/// builds regardless of threshold, floor and backoff (a compaction request).
-/// Every outcome is written to `regen-state.json` for `status`. Failure never
-/// touches the serving engine: the old generation and its delta keep serving.
-pub(crate) fn regen_tick(
-    storage: &Storage,
-    search: &RwLock<SearchEngine>,
-    index_dir: &Path,
-    cfg: &RegenCfg,
-    force: bool,
-    builder: &dyn Fn() -> Result<crate::index_gen::GenManifest>,
-) -> Result<Tick> {
-    use crate::index_gen::regen as rg;
-    if vector_gen_disabled() {
-        return Ok(Tick::Idle);
-    }
-    // One step per index directory at a time. A forced step (compaction) waits.
-    let _busy = loop {
-        if let Some(guard) = RegenBusy::try_enter(index_dir) {
-            break guard;
-        }
-        if !force {
-            return Ok(Tick::Idle);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    };
-    let now = rg::unix_now();
-    let mut state = rg::read_state(index_dir).unwrap_or_default();
-    state.threshold = cfg.threshold;
-    let mut outcome = Tick::Idle;
-    let fail = |state: &mut rg::RegenState, message: String| {
-        state.failures += 1;
-        state.last_error = Some(message.clone());
-        state.next_attempt_unix = now + rg::backoff_secs(state.failures);
-        tracing::warn!(error = %message, failures = state.failures, "vector generation step failed");
-        Tick::Failed(message)
-    };
-    let in_backoff = !force && state.next_attempt_unix > now;
-
-    if !in_backoff {
-        // A watermark this engine is not serving yet (built by another
-        // process, or an earlier swap deferred): follow it first.
-        // A watermark that cannot be opened (damaged files, a failed hash) is
-        // repaired by building a new generation in this tick, not by failing
-        // and waiting: the follow would fail the same way after every backoff.
-        match follow_generation(storage, search, index_dir) {
-            Ok(Follow::Swapped(g)) => outcome = Tick::Followed(g),
-            Ok(Follow::Deferred) => outcome = Tick::Deferred,
-            Ok(Follow::Current) => {}
-            Err(e) => {
-                state.repair_pending = true;
-                state.last_error = Some(format!("follow failed: {e:#}"));
-                tracing::warn!(error = %e, "published generation does not open; rebuilding");
-            }
-        }
-    }
-    // Maintenance: hot-path opens trust a stamp, so the full blake3 check of the
-    // serving generation's files runs here, hourly, off the request path. A
-    // generation that fails it loses its stamp (no process trusts it again
-    // without hashing) and is replaced by a forced build in this tick; if that
-    // build fails, `repair_pending` retries it after the backoff.
-    let mut damaged = false;
-    if now - state.last_verify_unix >= crate::runtime::scaled_secs(3600) {
-        if let Some(manifest) = crate::index_gen::read_watermark(storage).ok().flatten() {
-            state.last_verify_unix = now;
-            if let Err(e) = crate::index_gen::verify_files(index_dir, &manifest) {
-                crate::index_gen::drop_verified_stamp(index_dir, &manifest);
-                damaged = true;
-                state.repair_pending = true;
-                state.last_error = Some(format!("generation verify failed: {e:#}"));
-                tracing::warn!(error = %e, generation = manifest.generation, "serving generation failed its full check; rebuilding");
-            }
-        }
-    }
-    if !matches!(outcome, Tick::Failed(_) | Tick::Deferred) {
-        let has_gen = crate::index_gen::read_watermark(storage)?.is_some();
-        let pending = search
-            .blocking_read()
-            .delta_stats()
-            .map(|(_, pending)| pending)
-            .unwrap_or(0);
-        let since_last = (state.last_regen_unix > 0)
-            .then(|| std::time::Duration::from_secs((now - state.last_regen_unix).max(0) as u64));
-        let backoff_left = (state.next_attempt_unix > now)
-            .then(|| std::time::Duration::from_secs((state.next_attempt_unix - now) as u64));
-        let repair = damaged || (state.repair_pending && !in_backoff);
-        let due = force
-            || repair
-            || (storage.count_chunk_embeddings()? > 0
-                && rg::should_regen(
-                    has_gen,
-                    pending,
-                    since_last,
-                    cfg.threshold,
-                    cfg.floor,
-                    backoff_left,
-                ));
-        if due {
-            match builder() {
-                Ok(manifest) => {
-                    state.last_regen_unix = rg::unix_now();
-                    state.repair_pending = false;
-                    state.failures = 0;
-                    state.last_error = None;
-                    state.next_attempt_unix = 0;
-                    outcome = match follow_generation(storage, search, index_dir) {
-                        Ok(Follow::Deferred) => Tick::Deferred,
-                        Ok(_) => Tick::Regenerated(manifest.generation),
-                        Err(e) => fail(
-                            &mut state,
-                            format!("built g{} but the swap failed: {e:#}", manifest.generation),
-                        ),
-                    };
-                }
-                Err(e) => outcome = fail(&mut state, format!("{e:#}")),
-            }
-        }
-    }
-    // Serving a verified generation: retire the index-v3 chunk graph, and the
-    // previous generation once the grace period has passed (index_gen::retire).
-    let serving = search.blocking_read().serving_generation();
-    crate::index_gen::retire::sweep(storage, index_dir, serving, &mut state, rg::unix_now());
-    {
-        let index = search.blocking_read();
-        state.generation = index.serving_generation().unwrap_or(0);
-        let (delta, pending) = index.delta_stats().unwrap_or((0, 0));
-        state.delta_rows = delta;
-        state.pending_rows = pending;
-    }
-    state.updated_unix = rg::unix_now();
-    let _ = rg::write_state(index_dir, &state);
-    Ok(outcome)
-}
+#[path = "engine_regen_tick.rs"]
+mod engine_regen_tick;
+pub(crate) use engine_regen_tick::{regen_tick, regen_tick_with_start};
 
 /// The database file behind `storage` (None for an in-memory one).
 pub(crate) fn storage_db_path(storage: &Storage) -> Option<PathBuf> {
@@ -3734,14 +3470,7 @@ mod tests {
         assert_eq!(search.blocking_read().serving_generation(), Some(1));
         // Same length, same inode: only the hash can tell.
         let ids_file = crate::index_gen::ids_path(&index_dir, "chunks-g1");
-        let mut bytes = std::fs::read(&ids_file).unwrap();
-        bytes[0] ^= 0x01;
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&ids_file)
-            .unwrap();
-        std::io::Write::write_all(&mut &file, &bytes).unwrap();
-        drop(file);
+        crate::index_gen::damage_in_place(&ids_file);
         let builder = || crate::index_gen::regen::build_next_generation(&storage, &index_dir, 2);
         // No rows pending and a high threshold: only the failed check makes it due.
         let tick =
@@ -3760,22 +3489,15 @@ mod tests {
         let (_tmp, index_dir, storage) = vg_fixture(true);
         let search = regen_search(&index_dir, &storage);
         let builder = || crate::index_gen::regen::build_next_generation(&storage, &index_dir, 2);
-        // Another process published g2, then its ids file was rewritten in
-        // place. This engine has never opened g2, so the follow must hash it.
+        // Another process published g2 then rewrote its ids. The follow must hash it.
         let g2 = builder().unwrap();
         assert_eq!(g2.generation, 2);
         let ids_file = crate::index_gen::ids_path(&index_dir, &g2.basename);
-        let mut bytes = std::fs::read(&ids_file).unwrap();
-        bytes[0] ^= 0x01;
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&ids_file)
-            .unwrap();
-        std::io::Write::write_all(&mut &file, &bytes).unwrap();
-        drop(file);
-        // The hourly full check is not due, so only the failed follow can start the repair.
+        crate::index_gen::damage_in_place(&ids_file);
+        // Neither maintenance check is due, so only the failed follow can start the repair.
         let state = crate::index_gen::regen::RegenState {
             last_verify_unix: crate::index_gen::regen::unix_now(),
+            last_stamp_check_unix: crate::index_gen::regen::unix_now(),
             ..Default::default()
         };
         crate::index_gen::regen::write_state(&index_dir, &state).unwrap();

@@ -218,7 +218,7 @@ async fn take_moves_three_live_runs_and_delivers_once_at_the_next_turn() {
             &Value::Null,
             now,
         );
-        assert_eq!(view.card.room_lead_label.as_deref(), Some("AGY (Neon)"));
+        assert_eq!(view.card.room_lead_label.as_deref(), Some("agy (Neon)"));
         assert_eq!(view.card.viewer_is_lead, is_lead);
     }
     let inject = || {

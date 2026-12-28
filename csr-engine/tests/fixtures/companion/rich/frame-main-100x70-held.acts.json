@@ -1,14 +1,17 @@
 {
   "0": {
+    "key": "instrument:team"
+  },
+  "1": {
     "key": "instrument:dreams"
   },
-  "10": {
+  "11": {
     "key": "instrument:changes"
   },
-  "15": {
+  "16": {
     "key": "instrument:agents"
   },
-  "2": {
+  "3": {
     "dream": "arrived",
     "key": "dream:arrived",
     "send": "Self-Reflect's dreamer asked this while you worked, quoted: “What if the export queue paged its output?” Its reasoning: “Page the export. - Page the output. - Keep each page small.”",
@@ -34,9 +37,6 @@
         "ask_claude"
       ]
     ]
-  },
-  "6": {
-    "key": "observe:3:0"
   },
   "69": {
     "key": "legend",
@@ -78,7 +78,10 @@
       ]
     ]
   },
-  "8": {
+  "7": {
+    "key": "observe:3:0"
+  },
+  "9": {
     "key": "instrument:threads"
   }
 }

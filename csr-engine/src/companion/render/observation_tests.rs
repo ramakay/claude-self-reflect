@@ -449,6 +449,19 @@ const LONG: &str = "Fresh Studio trees have no pre-commit hook, so workers must 
         repo before committing, and a commit on a tree without the hook would skip the quality gate \
         unnoticed until a reviewer found it. A second sentence follows it, to be its own item.";
 
+#[test]
+fn goal_sheet_reserves_header_rows_only_for_visible_text() {
+    let mut d = popup_detail(ObsCard::Bridge);
+    let item = super::super::goals::Screen::default().item(Some(&[]));
+    d.handed = Some((super::super::goals::view(&item), 0));
+    let height = |d: &Detail| handed_plan(&[], d, 1000., 0).h;
+    let compact = height(&d);
+    d.handed.as_mut().unwrap().0.kicker = "Source".into();
+    assert_eq!(height(&d), compact + POP_CAPTION_LINE);
+    d.handed.as_mut().unwrap().0.caption = "Context".into();
+    assert_eq!(height(&d), compact + 2. * POP_CAPTION_LINE);
+}
+
 fn popup_detail(card: ObsCard) -> Detail {
     use crate::companion::handoff::{Section, View};
     let lost = (card == ObsCard::Lost).then(|| View {
@@ -486,6 +499,7 @@ fn popup_detail(card: ObsCard) -> Detail {
         mix: Some(([0., 0.36, 0.64], "mixed")),
     });
     Detail {
+        can_make_goal: false,
         same_page: false,
         card,
         viewer: crate::bridge::item::Provider::Claude,

@@ -3,7 +3,7 @@
 //!
 //! Freshness gate (FINAL.md):
 //! - A handoff offer fires ONLY when Fable's weekly reading is ≥ 90% used AND
-//!   at least one target lane (`Codex` weekly or `agy Gemini` weekly) is < 75%
+//!   at least one target lane (`Codex` weekly or `agy Gemini` weekly) is <= 75%
 //!   used, AND BOTH readings have observation timestamps `at` within 600 s of
 //!   `now`. Stale (> 600 s) or undated (`at: None`) readings produce 0 offers.
 //! - Accepting an offer (pane `h` key or click) publishes a `task` item into
@@ -20,6 +20,7 @@ use serde_json::json;
 use super::item::{ItemKind, Origin, Provider, Trust};
 use super::store::{BridgeStore, PublishOutcome, PublishRequest};
 use crate::companion::contract::Limit;
+use crate::companion::forecast_head::{compare_room, window_has_room, RoomWeight};
 
 /// Maximum reading age (seconds) eligible to drive a meter handoff offer.
 pub const MAX_READING_AGE_SECS: f64 = 600.0;
@@ -27,7 +28,7 @@ pub const MAX_READING_AGE_SECS: f64 = 600.0;
 /// Source (Fable weekly) threshold at or above which handoff is offered.
 pub const SOURCE_HIGH_PCT: f64 = 90.0;
 
-/// Target lane threshold strictly below which a lane is considered open for handoff.
+/// Maximum usage for a target lane to be considered open for handoff.
 pub const TARGET_HEADROOM_MAX_USED_PCT: f64 = 75.0;
 
 /// Context window thresholds for edge-triggered `context_state` advisories.
@@ -65,7 +66,7 @@ fn target_lane(l: &Limit) -> Option<(Provider, &'static str)> {
     if l.group == "agy Gemini"
         && (l.code.eq_ignore_ascii_case("AGY-GEMINI-7D") || l.label.eq_ignore_ascii_case("Weekly"))
     {
-        return Some((Provider::Agy, "agy Gemini"));
+        return Some((Provider::Agy, "Gemini"));
     }
     None
 }
@@ -100,11 +101,24 @@ pub fn evaluate_handoff_offer(limits: &[Limit], now: f64) -> Option<HandoffOffer
 
 /// Evaluate current pane `Limit` readings at `now` with an optional current
 /// session task label. Returns `None` if Fable is below 90%, no target lane
-/// is below 75%, or either reading is missing/older than 600 s.
+/// has at least 25 points left, or either reading is missing/older than 600 s.
 pub fn evaluate_handoff_offer_for_task(
     limits: &[Limit],
     current_task: Option<&str>,
     now: f64,
+) -> Option<HandoffOffer> {
+    evaluate_with_weights(limits, current_task, now, |l| RoomWeight {
+        open: window_has_room(l.used, l.tick.is_some_and(|n| n >= 100.)),
+        week_reset: None,
+        week_left: Some(100. - l.used),
+    })
+}
+
+pub(crate) fn evaluate_with_weights(
+    limits: &[Limit],
+    current_task: Option<&str>,
+    now: f64,
+    weight: impl Fn(&Limit) -> RoomWeight,
 ) -> Option<HandoffOffer> {
     let source = limits
         .iter()
@@ -115,10 +129,10 @@ pub fn evaluate_handoff_offer_for_task(
         .filter_map(|l| {
             let (prov, label) = target_lane(l)?;
             // An unknown meter's `used` is no reading: it is never headroom.
-            (!l.unknown && l.used < TARGET_HEADROOM_MAX_USED_PCT && is_fresh(l.at, now))
+            (!l.unknown && l.used <= TARGET_HEADROOM_MAX_USED_PCT && is_fresh(l.at, now))
                 .then_some((l, prov, label))
         })
-        .min_by(|a, b| a.0.used.total_cmp(&b.0.used))?;
+        .min_by(|a, b| compare_room(weight(a.0), weight(b.0)))?;
 
     let src_pct = source.used.round().clamp(0.0, 100.0) as i64;
     let left_pct = (100.0 - target_limit.used).round().clamp(0.0, 100.0) as i64;
@@ -322,7 +336,7 @@ mod tests {
         ];
         let offer = evaluate_handoff_offer(&limits, NOW).expect("expected handoff offer");
         assert_eq!(offer.target_provider, Provider::Agy);
-        assert_eq!(offer.target_label, "agy Gemini");
+        assert_eq!(offer.target_label, "Gemini");
         assert!(offer.summary.contains("100%"), "{}", offer.summary);
         assert!(offer.summary.contains("85% left"), "{}", offer.summary);
         assert!(
@@ -355,6 +369,17 @@ mod tests {
             "{}",
             offer2.summary
         );
+    }
+
+    #[test]
+    fn mock_week_prefers_gemini_to_codex_that_runs_out() {
+        let mut codex = codex(22., Some(NOW - 30.));
+        codex.tick = Some(100.);
+        let mut gemini = agy_gemini(55.8, Some(NOW - 30.));
+        gemini.tick = Some(60.);
+        let offer = evaluate_handoff_offer(&[fable(94., Some(NOW - 30.)), codex, gemini], NOW)
+            .expect("mock offer");
+        assert_eq!(offer.target_provider, Provider::Agy);
     }
 
     #[test]
@@ -391,7 +416,7 @@ mod tests {
         )
         .is_none());
 
-        // Below 90% source or >= 75% target -> 0 offers.
+        // Below 90% source or over 75% target -> 0 offers.
         assert!(evaluate_handoff_offer(
             &[
                 fable(89.0, Some(NOW - 10.0)),
@@ -403,7 +428,7 @@ mod tests {
         assert!(evaluate_handoff_offer(
             &[
                 fable(100.0, Some(NOW - 10.0)),
-                agy_gemini(75.0, Some(NOW - 10.0)),
+                agy_gemini(75.1, Some(NOW - 10.0)),
             ],
             NOW
         )

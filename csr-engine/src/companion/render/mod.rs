@@ -1,9 +1,11 @@
 pub(crate) mod bridge_card;
 pub(crate) mod bridge_section;
 mod bufpool;
+mod card_registry;
 pub mod cards;
 mod dream_score_page;
 mod dreamer_heading;
+pub(crate) mod goals;
 pub(super) mod header;
 mod home_meters;
 pub mod instrument;
@@ -23,6 +25,31 @@ pub mod text_cards;
 pub mod theme;
 mod time_label;
 mod vendor_marks;
+#[cfg(feature = "rune-native")]
+pub use resample::unseen_page;
+
+/// Reuse the pane's SVG paths and paints. tiny-skia's RGBA is premultiplied,
+/// whereas the native viewer samples straight-alpha sRGB. One 3x mark per paint.
+#[cfg(feature = "rune-native")]
+pub fn native_vendor_rgba(provider: &str, dark: bool) -> Option<Vec<u8>> {
+    use vendor_marks::Vendor;
+    let vendor = match provider {
+        "codex" => Vendor::Codex,
+        "claude" => Vendor::Claude,
+        "agy" => Vendor::Antigravity,
+        _ => return None,
+    };
+    let mut data = vendor_marks::mark(vendor, 96, dark)?.take();
+    for px in data.as_chunks_mut::<4>().0 {
+        let a = u32::from(px[3]);
+        if a > 0 && a < 255 {
+            for channel in &mut px[..3] {
+                *channel = ((u32::from(*channel) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    Some(data)
+}
 
 /// How long a pane paints no picture before its frame caches go.
 pub const FRAME_CACHE_QUIET: std::time::Duration = std::time::Duration::from_secs(5);

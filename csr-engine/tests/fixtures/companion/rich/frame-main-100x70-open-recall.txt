@@ -36,7 +36,7 @@
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
 [48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
-[48;2;18;20;23m[38;2;242;244;246m                                                                                                    [0m
+[48;2;18;20;23m[38;2;242;244;246mclaude-sess                                                                                         [0m
 [48;2;18;20;23m[38;2;242;244;246mMonologue · the session thinking out loud                                                           [0m
 [48;2;18;20;23m[38;2;242;244;246m1 min ago · ☾ wondered · What if a frame failed while the agent was busy?                           [0m
 [48;2;18;20;23m[38;2;242;244;246m2 min ago · ↳ asked · Confirm the retry limit with you, awaiting your approval. · handed            [0m

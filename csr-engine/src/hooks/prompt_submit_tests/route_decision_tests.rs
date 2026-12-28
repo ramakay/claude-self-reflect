@@ -4,6 +4,7 @@ use crate::hooks::prompt_log::DecisionReason;
 
 pub(super) fn effects(engine: &Engine) -> PendingEffects {
     PendingEffects {
+        trial_line: None,
         reason: None,
         storage: engine.storage().clone(),
         receipts: engine.storage().clone(),

@@ -39,9 +39,16 @@ fn init_git_repo(dir: &Path) {
         .status()
         .unwrap()
         .success());
+    ask_git_once(dir);
+}
+
+/// The hooks give git 150 ms, which a busy host can use up. The answer is remembered from here on.
+fn ask_git_once(dir: &Path) {
+    let _ = scope::resolve_room_in(dir, dir, Instant::now() + Duration::from_secs(30));
 }
 
 fn codex_root_hook(dir: &Path, sid: &str, originator: &str) -> CodexHookInput {
+    ask_git_once(dir);
     let rollout = dir.join(format!("rollout-{sid}.jsonl"));
     fs::write(
         &rollout,
@@ -894,6 +901,8 @@ fn install_codex_merges_idempotently_preserves_foreign_hooks_and_never_writes_ho
         ("PostToolUse", "post-tool-use"),
         ("Stop", "stop"),
         ("PreToolUse", "pre-tool-use"),
+        ("PreCompact", "pre-compact"),
+        ("PostCompact", "post-compact"),
     ] {
         let expected = format!("{} companion bridge hook codex {arg}", bin.display());
         let commands = merged["hooks"][name]

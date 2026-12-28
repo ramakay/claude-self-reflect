@@ -1,6 +1,6 @@
 {
   "name": "claude-self-reflect",
-  "version": "10.1.5",
+  "version": "10.1.6",
   "description": "Claude Code reflects on its own work: recaps, receipts and dreams, built on a searchable index of your past sessions. Single binary, zero dependencies.",
   "keywords": [
     "claude",
@@ -33,6 +33,7 @@
     "installer/statusline-setup.js",
     "README.md",
     "LICENSE",
+    "NOTICE",
     "THIRD_PARTY_LICENSES.txt"
   ],
   "scripts": {

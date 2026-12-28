@@ -1,7 +1,7 @@
 //! The thin header on every page (HEADER1, release bar T1.6). Positions are in the
 //! instrument's layout points.
 //!
-//! Row 1, always: this pane's session (vendor mark, work name and address) and `ctx N%` at the right, plain
+//! Row 1, always: this pane's session (vendor mark, work name and handle) and `ctx N%` at the right, plain
 //! under `CC_CTX_AMBER_TOKENS`, amber from it, red from `CC_CTX_RED_TOKENS`; `ctx --` with no
 //! reading. Row 2, with the bridge on or a worker running: the workers by vendor
 //! (`Claude 0 · Codex 1 · API 1 · agy 0`), the room's peers, and asks waiting for you in the
@@ -41,7 +41,7 @@ const FULL_FROM: f32 = 1000.;
 const SLIM_TOP: f32 = 1.;
 const SLIM_H: f32 = 15.;
 
-/// A work name is cut at the end with "…"; a registry address keeps its number at the end.
+/// Reserve the quiet handle's width before fitting the work name.
 fn draw_name(
     canvas: &mut Canvas,
     f: &Fonts,
@@ -51,36 +51,63 @@ fn draw_name(
     room: f32,
     t: &Tokens,
 ) {
-    let (name, address) = work_name::display_name(m);
-    let fitted = if !address.is_empty() || m.name_source == "dream" {
-        f.fit(&name, st, room)
-    } else {
-        fit_middle(f, &name, st, room)
-    };
-    let used = canvas.text(f, &fitted, x, base, st, t.ink, A::L);
-    if !address.is_empty() && fitted == name {
-        let address = format!("· {address}");
-        let st = sans(theme::CAPTION_SIZE, t.medium);
-        if used + S1 + f.width(&address, st) <= room {
-            canvas.text(f, &address, x + used + S1, base, st, t.quiet, A::L);
-        }
+    let (name, handle) = work_name::masthead_name(m);
+    if handle.is_empty() {
+        let fitted = if m.name_source == "dream" {
+            f.fit(name, st, room)
+        } else {
+            fit_middle(f, name, st, room)
+        };
+        canvas.text(f, &fitted, x, base, st, t.ink, A::L);
+        return;
     }
+
+    let caption = sans(theme::CAPTION_SIZE, t.medium);
+    let tail = format!("· {handle}");
+    let name_room = room - S1 - f.width(&tail, caption);
+    if name_room < f.width("…", st) {
+        let fitted = fit_middle(f, handle, caption, room);
+        canvas.text(f, &fitted, x, base, caption, t.quiet, A::L);
+        return;
+    }
+    let fitted = f.fit(name, st, name_room);
+    let used = canvas.text(f, &fitted, x, base, st, t.ink, A::L);
+    canvas.text(f, &tail, x + used + S1, base, caption, t.quiet, A::L);
 }
 
-/// Text panes show one line for a named session. An unnamed session keeps its existing layout.
+/// Text panes reserve a session handle on the same line as the work name.
 pub(in crate::companion) fn text_row(c: &Composition, cols: usize) -> Option<String> {
     let m = me(c)?;
-    let (name, address) = work_name::display_name(m);
-    if cols == 0 || name.is_empty() || (m.name_source == "fallback" && name == m.name) {
+    let (name, handle) = work_name::masthead_name(m);
+    if cols == 0 || name.is_empty() {
         return None;
     }
-    let fits = super::text::len(&name) + 3 + super::text::len(&address) <= cols;
-    let row = if !address.is_empty() && fits {
-        format!("{name} · {address}")
-    } else {
-        super::text::fit(&name, cols)
-    };
-    Some(row)
+    if handle.is_empty() {
+        return Some(fit_cells(name, cols));
+    }
+    let name_cols = cols.saturating_sub(cell_width(handle) + cell_width(" · "));
+    if name_cols == 0 {
+        return Some(fit_cells(handle, cols));
+    }
+    Some(format!("{} · {handle}", fit_cells(name, name_cols)))
+}
+
+fn cell_width(s: &str) -> usize {
+    ratatui::text::Span::raw(s).width()
+}
+
+fn fit_cells(s: &str, cols: usize) -> String {
+    if cell_width(s) <= cols {
+        return s.to_owned();
+    }
+    let available = cols.saturating_sub(cell_width("…"));
+    let end = s
+        .char_indices()
+        .map(|(i, _)| i)
+        .take_while(|&i| cell_width(&s[..i]) <= available)
+        .last()
+        .unwrap_or(0);
+    format!("{}…", &s[..end])
 }
 
 /// The header this pane draws.
@@ -277,12 +304,9 @@ impl Counts {
     /// "Claude 0 · Codex 1 · API 1 · agy 0 · 2 peers", and the asks apart (" · 1 ask").
     pub(crate) fn words(&self) -> (String, String) {
         let mut words = self.vendors(true);
-        if self.peers > 0 {
-            words.push_str(&format!(
-                " \u{b7} {} peer{}",
-                self.peers,
-                if self.peers == 1 { "" } else { "s" }
-            ));
+        if let Some(peers) = self.peer_words() {
+            words.push_str(" · ");
+            words.push_str(&peers);
         }
         let asks = if self.asks == 0 {
             String::new()
@@ -294,6 +318,28 @@ impl Counts {
             )
         };
         (words, asks)
+    }
+    fn peer_words(&self) -> Option<String> {
+        (self.peers > 0).then(|| {
+            format!(
+                "{} peer{}",
+                self.peers,
+                if self.peers == 1 { "" } else { "s" }
+            )
+        })
+    }
+    fn active_words(&self) -> Vec<String> {
+        [
+            ("Claude", self.claude),
+            ("Codex", self.codex),
+            ("API", self.api.unwrap_or(0)),
+            ("agy", self.agy),
+        ]
+        .into_iter()
+        .filter(|&(_, n)| n > 0)
+        .map(|(vendor, n)| format!("{vendor} {n}"))
+        .chain(self.peer_words())
+        .collect()
     }
     /// "Claude 0 · Codex 1 · API 1 · agy 0". With no API source: "API off" when `say_off`,
     /// else no API word (it is not a count).
@@ -315,14 +361,72 @@ impl Counts {
     }
 }
 
-/// Row 2's parts: the lead when another session leads, then the counts; the asks apart, in
-/// the accent colour (empty with none).
-pub(super) fn team_words(c: &Composition) -> (String, String) {
-    let (words, asks) = counts(c).words();
-    match c.bridge.team.iter().find(|m| m.is_lead()) {
-        Some(l) if !l.you => (format!("lead {} \u{b7} {words}", l.name), asks),
-        _ => (words, asks),
+/// Drop zero counts before shortening the lead title. Keep each count that fits whole.
+fn fit_team_words(
+    f: &Fonts,
+    st: St,
+    room: f32,
+    lead: Option<&TeamMember>,
+    counts: &Counts,
+) -> (String, String) {
+    const SEP: &str = " · ";
+    let (words, asks) = counts.words();
+    let mut asks = asks.trim_start_matches(SEP).to_owned();
+    if f.width(&asks, st) > room {
+        asks.clear();
     }
+    let ask_room = if asks.is_empty() {
+        0.
+    } else {
+        f.width(&format!("{SEP}{asks}"), st)
+    };
+    let available = room - ask_room;
+    let all = lead.map_or_else(
+        || words.clone(),
+        |member| format!("lead {}{SEP}{words}", member.name),
+    );
+    if f.width(&all, st) <= available {
+        if !asks.is_empty() {
+            asks.insert_str(0, SEP);
+        }
+        return (all, asks);
+    }
+    let active = counts.active_words();
+    let mut visible = String::new();
+    // Reserve a recognizable beginning of the lead title even when several counts are active.
+    let lead_min = lead.map_or(0., |member| {
+        let first_words = member
+            .name
+            .split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        f.width(&format!("lead {first_words}…{SEP}"), st)
+            .min(available.max(0.))
+    });
+    for count in &active {
+        let part = if visible.is_empty() {
+            count.to_owned()
+        } else {
+            format!("{SEP}{count}")
+        };
+        if f.width(&visible, st) + f.width(&part, st) <= available - lead_min {
+            visible.push_str(&part);
+        }
+    }
+    if let Some(member) = lead {
+        let join = if visible.is_empty() { "" } else { SEP };
+        let title_room =
+            available - f.width(&visible, st) - f.width(join, st) - f.width("lead ", st);
+        if title_room >= f.width("…", st) {
+            let title = f.fit(&member.name, st, title_room);
+            visible = format!("lead {title}{join}{visible}");
+        }
+    }
+    if !visible.is_empty() && !asks.is_empty() {
+        asks.insert_str(0, SEP);
+    }
+    (visible, asks)
 }
 
 /// The one-line header of a short pane, inside the top margin: mark, name, `ctx N%`.
@@ -397,14 +501,11 @@ fn draw(
         let row_st = sans(theme::row_body_size(), t.regular);
         let mid2 = TOP + ROW1 + ROW2 / 2.;
         let base = mid2 + f.cap(row_st) / 2.;
-        // The lead's mark only when another session leads: a mark before "Claude 0" would read
-        // as part of the count.
-        if let Some(lead) = c.bridge.team.iter().find(|m| m.is_lead() && !m.you) {
+        let lead = c.bridge.team.iter().find(|m| m.is_lead() && !m.you);
+        let (words, asks) = fit_team_words(f, row_st, right - x, lead, &counts(c));
+        if let Some(lead) = lead.filter(|_| words.starts_with("lead ")) {
             vendor_marks::centered(canvas, vendor(&lead.provider), IX + MARK / 2., mid2, 14., t);
         }
-        let (words, asks) = team_words(c);
-        let asks_w = f.width(&asks, row_st);
-        let words = fit_middle(f, &words, row_st, right - x - asks_w);
         let used = canvas.text(f, &words, x, base, row_st, t.quiet, A::L);
         if !asks.is_empty() {
             canvas.text(f, &asks, x + used, base, row_st, t.dream, A::L);

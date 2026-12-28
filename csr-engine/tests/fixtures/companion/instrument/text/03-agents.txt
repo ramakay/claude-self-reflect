@@ -1,3 +1,4 @@
+claude-sess
 ☾ What if one of Fable's three prototypes made the what-if question the star
 of the pane, as you wanted on 10-09?
 0.82 · pane redesign · ⌗6ca2a4d5 10-09 · +2 more · dreamer 14k of 40k
@@ -27,7 +28,6 @@ Claude Code (Sonnet) · this session · context 19%
 Codex · +1 more · idle
 Bridge off · w turns it on
 3 in flight · 2 stalled
-
 
 
 

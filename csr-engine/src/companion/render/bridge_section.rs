@@ -26,7 +26,36 @@ const ROUTING_TEXT: f32 = 12.;
 fn routing_card_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
     let mut lines: Vec<String> = b.card.balance.first().cloned().into_iter().collect();
     lines.extend(b.card.routing_lines.iter().cloned());
-    lines.extend(b.card.balance.iter().skip(1).cloned());
+    for line in b.card.balance.iter().skip(1) {
+        if super::instrument::material() && line.starts_with("Week left · ") {
+            let mut meters = Vec::new();
+            let mut unknown = Vec::new();
+            for (name, reading) in ["Claude", "Codex", "Gemini"].into_iter().zip(b.card.weekly) {
+                if let Some(r) = reading.filter(|r| {
+                    !r.stale()
+                        && r.resets_at.is_none_or(|t| t > now)
+                        && (0.0..=100.).contains(&r.percent)
+                }) {
+                    meters.push(format!("{name} {:.0}%", 100. - r.percent));
+                } else {
+                    unknown.push(name)
+                }
+            }
+            if !unknown.is_empty() {
+                meters.push(format!("{} unknown", unknown.join("/")))
+            }
+            lines.push(format!("Pane now · Week left · {}", meters.join(" · ")));
+            if let Some(g) = b
+                .card
+                .gemini_five_hour
+                .filter(|g| !g.stale() && g.resets_at.is_none_or(|t| t > now))
+            {
+                lines.push(format!("Gemini · {:.0}% left in 5 hours", 100. - g.percent));
+            }
+        } else {
+            lines.push(line.clone())
+        }
+    }
     // Context windows that belong to no node close the card, so no text sits outside it.
     lines.extend(window_lines(b, now));
     lines
@@ -38,16 +67,43 @@ fn routing_card_height(lines: usize) -> f32 {
     29. + ROUTING_STEP * lines.saturating_sub(1) as f32
 }
 
+/// Share rows between routes to keep the helper tally and both call types within the
+/// original height budget for the turns below.
+fn routing_card_rows(lines: &[String]) -> Vec<(&str, Option<&str>)> {
+    let mut rows = Vec::new();
+    let tally = lines.iter().any(|line| line.starts_with("Today: "));
+    let mut lines = lines.iter().peekable();
+    while let Some(line) = lines.next() {
+        let beside = if (tally
+            && line.starts_with("Browser → ")
+            && lines
+                .peek()
+                .is_some_and(|next| next.starts_with("Review / install → ")))
+            || (line.starts_with("Build → ")
+                && lines
+                    .peek()
+                    .is_some_and(|next| next.starts_with("Architecture → ")))
+        {
+            lines.next().map(String::as_str)
+        } else {
+            None
+        };
+        rows.push((line.as_str(), beside));
+    }
+    rows
+}
+
 /// The routing card, drawn like a node card. Its first line (the load balancer) is the
 /// bold title, so there is no separate heading. Returns the height used.
 fn draw_routing_card(canvas: &mut Canvas, f: &Fonts, lines: &[String], at: f32, t: &Tokens) -> f32 {
     if lines.is_empty() {
         return 0.;
     }
-    let h = routing_card_height(lines.len());
+    let rows = routing_card_rows(lines);
+    let h = routing_card_height(rows.len());
     canvas.rrect(IX - 3., at, IW + 6., h - 6., 8., al(t.quiet, 0.08));
     canvas.rrect(IX + 4., at + 6., 3., h - 18., 1.5, t.quiet);
-    for (i, line) in lines.iter().enumerate() {
+    for (i, (line, beside)) in rows.into_iter().enumerate() {
         let y = at + 15. + ROUTING_STEP * i as f32;
         if i == 0 {
             let style = sans(ROUTING_TEXT, t.bold);
@@ -59,6 +115,30 @@ fn draw_routing_card(canvas: &mut Canvas, f: &Fonts, lines: &[String], at: f32, 
                 style,
                 t.ink,
                 A::L,
+            );
+        } else if let Some(beside) = beside {
+            let width = (IW - 36.) / 2.;
+            single(
+                canvas,
+                f,
+                line,
+                IX + 14.,
+                y,
+                width,
+                ROUTING_TEXT,
+                t.quiet,
+                t,
+            );
+            single(
+                canvas,
+                f,
+                beside,
+                IX + 14. + width + 12.,
+                y,
+                width,
+                ROUTING_TEXT,
+                t.quiet,
+                t,
             );
         } else {
             single(
@@ -140,6 +220,9 @@ fn status(turn: &BridgeTurnView, b: &BridgeSnapshot) -> &'static str {
         BridgeTurnStatus::Read => "read",
         BridgeTurnStatus::NotReadYet => "not read yet",
         BridgeTurnStatus::NotAnswered => "not answered",
+        BridgeTurnStatus::Sent => "sent",
+        BridgeTurnStatus::Queued => "queued",
+        BridgeTurnStatus::NotConfirmed => "not confirmed",
     }
 }
 
@@ -205,7 +288,7 @@ fn window_lines(b: &BridgeSnapshot, now: f64) -> Vec<String> {
 
 fn strip_height_with(b: &BridgeSnapshot, mode: BranchMode) -> f32 {
     // The number of lines does not depend on the clock.
-    let routing = routing_card_lines(b, 0.).len();
+    let routing = routing_card_rows(&routing_card_lines(b, 0.)).len();
     node_map::PAGE_INSET
         + node_map::map_height_with(b, mode)
         + if routing > 0 {

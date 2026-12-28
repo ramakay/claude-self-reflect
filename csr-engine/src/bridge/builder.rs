@@ -171,8 +171,13 @@ fn builder_status(cmd: &mut Command, input: Option<&str>) -> Result<()> {
             .map_err(|_| anyhow::anyhow!("builder stdout reader failed"))??;
         err.join()
             .map_err(|_| anyhow::anyhow!("builder stderr reader failed"))??;
-        write.transpose()?;
-        Ok(code?)
+        let code = code?;
+        // A command that fails before it reads its input closes the pipe. Its exit is the
+        // reason then, not the write.
+        if code.success() {
+            write.transpose()?;
+        }
+        Ok(code)
     })?;
     ensure!(code.success(), "builder command exited {code}");
     Ok(())
@@ -584,8 +589,14 @@ fn local_commit(r: &Run, msg: &str, files: &[PathBuf]) -> Result<()> {
     state::scrub_git_repo_env(&mut cmd);
     let out = (|| -> Result<std::process::Output> {
         let mut child = cmd.spawn()?;
-        child.stdin.take().unwrap().write_all(msg.as_bytes())?;
-        Ok(child.wait_with_output()?)
+        let told = child.stdin.take().unwrap().write_all(msg.as_bytes());
+        let out = child.wait_with_output()?;
+        // Git runs the pre-commit hook before it reads the message. A hook that blocks at once
+        // closes the pipe, and the reason is in the output, not in the write.
+        if out.status.success() {
+            told?;
+        }
+        Ok(out)
     })();
     let out = match out {
         Ok(o) => o,
@@ -660,7 +671,6 @@ fn run_command(keep: &Path, cmd: &Commands) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
     fn git_ok(repo: &Path, args: &[&str]) -> String {
@@ -701,12 +711,10 @@ mod tests {
         let tip = git_ok(&repo, &["rev-parse", "HEAD"]);
 
         let fake_cargo = bin_dir.join("cargo");
-        fs::write(
+        crate::exec_script::write_executable(
             &fake_cargo,
             "#!/bin/sh\nset -eu\nmkdir -p \"$CARGO_TARGET_DIR/release\"\nprintf 'built-binary\\n' > \"$CARGO_TARGET_DIR/release/csr-engine\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         ReleaseFixture {
             _tmp: tmp,
@@ -799,6 +807,47 @@ mod tests {
         let out = run_release_script(&f, &f.repo.join("csr-engine"), &f.tip);
         assert!(!out.status.success());
         assert!(!f.dest.exists());
+    }
+
+    /// More text than a pipe holds, so a reader that stops first always breaks the write.
+    fn long_text() -> String {
+        format!("feat: long message\n\n{}\n", "x".repeat(400_000))
+    }
+
+    #[test]
+    fn a_commit_blocked_before_git_reads_the_message_reports_the_hook_not_the_pipe() {
+        let f = init_release_fixture();
+        crate::exec_script::write_executable(
+            &f.repo.join(".git/hooks/pre-commit"),
+            "#!/bin/sh\necho 'blocked by the hook' >&2\nexit 1\n",
+        );
+        fs::write(f.repo.join("new.txt"), "new\n").unwrap();
+        let run: Run = serde_json::from_value(serde_json::json!({
+            "id": "run", "lane": "plain", "worktree": f.repo, "directory": f.repo,
+            "label": "run", "room": "room",
+            "lead": {"provider":"claude","session":"lead","worktree":"/tmp"},
+            "task_key": "task", "conversation": null, "provider": "codex",
+            "model": "test-model", "created": 1.0, "pid": 0, "start": 0,
+            "argv": "", "state": "done", "detail": "", "last_item": "",
+            "grants": [], "before": [], "after": [], "attempt": 1
+        }))
+        .unwrap();
+        let error = local_commit(&run, &long_text(), &[PathBuf::from("new.txt")])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("blocked by the hook"), "{error}");
+        assert_eq!(git_ok(&f.repo, &["rev-parse", "HEAD"]), f.tip);
+        assert!(git_ok(&f.repo, &["diff", "--cached", "--name-only"]).is_empty());
+    }
+
+    #[test]
+    fn a_builder_command_that_fails_before_it_reads_its_input_reports_its_exit() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exit 7"]);
+        let error = builder_status(&mut cmd, Some(&long_text()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("builder command exited"), "{error}");
     }
 
     #[test]

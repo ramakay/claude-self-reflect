@@ -130,49 +130,120 @@ pub fn is_csr_tool_payload(text: &str) -> bool {
     is_why_result(text) || is_bare_csr_call(text)
 }
 
-// A search-result envelope exactly as `format::format_search_results` ends
-// it: the results list, then only the two notes it may add, then the close.
+// The only two notes the emitter may add under the results list.
+const NOTES: &str = concat!(
+    r"(?:  <note>\d+ resolved item\(s\) demoted within page \x{2014} matched but verified addressed</note>\n)?",
+    r"(?:  <note>\d+ item\(s\) demoted within page \x{2014} bound code anchor no longer current \(dream verdict\)</note>\n)?",
+);
+
+// The blocks of passages a page may carry under the notes, in this order: the
+// one of `mcp::tools_inline_evidence`, then the one of
+// `mcp::tools_wide_evidence`. Their text is escaped, so it holds no `<` or `>`.
+const BLOCKS: &str = concat!(
+    r#"(?:  <secondary-evidence shown="\d+" omitted_by_budget="\d+">\n    <notice>[^<>\n]*</notice>\n"#,
+    r#"(?:    <evidence primary_id="[^"<>]*" chunk_id="[^"<>]*" role="[a-z]+" trust="[^"<>]*" truncated="(?:true|false)">[^<>]*</evidence>\n)+"#,
+    r#"  </secondary-evidence>\n)?"#,
+    r#"(?:  <more-passages shown="\d+">\n    <notice>[^<>\n]*</notice>\n"#,
+    r#"(?:    <passage cid="[^"<>]*" id="[^"<>]*" p="[^"<>]*" t="[^"<>]*" role="[a-z]+" trust="[^"<>]*" cut="(?:true|false)">[^<>]*</passage>\n)+"#,
+    r#"  </more-passages>\n)?"#,
+);
+
+// The hint `mcp::multiquery::Hints::advise` puts above the close of a weak page.
+// Before it, the one line a search behind a daemon may owe (`parts::serve`).
+const HINT: &str = r"(?:  <search_note>[^<>\n]*</search_note>\n)?(?:  <recall_hint>Supply [^<>\n]*</recall_hint>\n)?";
+
+// Every line the emitter writes in the page's notices: the summary
+// (`format::format_search_results*`), the meta block (with the `weak-matches`
+// and `order` notes of `format::page_labels`), the collapse counters
+// `mcp::tools_page::annotate_collapsed` adds to it and the `<pagination>` line
+// of `mcp::multiquery`. Escaped values hold no `<`; a preview may run over
+// several lines.
+const NOTICE_LINES: &str = concat!(
+    r"(?:(?:",
+    r"  <summary [^<>\n]*>|  </summary>|    <preview>[^<]*</preview>|    <caveat>[^<]*</caveat>",
+    r"|    <confidence>semantic confidence unavailable</confidence>",
+    r"|  <meta>|  </meta>|    <q>[^<]*</q>|    <scope>[^<]*</scope>|    <count>\d+</count>",
+    r"|    <range>[^<\n]*</range>|    <cross-source-collapsed>\d+</cross-source-collapsed>",
+    r"|    <same-text-collapsed>\d+</same-text-collapsed>|    <weak-matches>[^<\n]*</weak-matches>",
+    r"|    <order>[^<\n]*</order>|    <short-page>[^<\n]*</short-page>",
+    r"|    <pagination>Repeat this call with the same hints and a larger limit for more results\.</pagination>",
+    r"|    <perf>|    </perf>|      <ttl>\d+</ttl>|      <emb>\d+</emb>|      <srch>\d+</srch>|      <cols>\d+</cols>",
+    // The page of the message-part search (`parts::page`).
+    r"|    <index>message-parts</index>|      <ranker>[^<\n]*</ranker>|    <project>[^<\n]*</project>|    <vectors>[^<\n]*</vectors>",
+    r"|    <offset>\d+</offset>",
+    r")\n)*",
+);
+
+// The two orders a page was emitted in. Old transcripts hold the first: the
+// notices, the results list, the notes, the blocks. The current one is the
+// results list, the notes, the blocks, the notices. A hint may close either.
 // The excerpts are inside the results list and can hold anything; nothing
-// can follow the list but the emitter's own lines.
+// outside it but the emitter's own lines.
 static EMITTED_ENVELOPE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?s)\A\x{1F3AF} RESULTS: \d+ match[^\n]*\n(?:\x{26A1} PERFORMANCE: \d+ms[^\n]*\n)?\n<search>\n",
-        r".*\n  <results>\n.*\n  </results>\n",
-        r"(?:  <note>\d+ resolved item\(s\) demoted within page \x{2014} matched but verified addressed</note>\n)?",
-        r"(?:  <note>\d+ item\(s\) demoted within page \x{2014} bound code anchor no longer current \(dream verdict\)</note>\n)?",
-        r"</search>\n?\z",
-    ))
+    Regex::new(
+        &[
+            r"(?s)\A\x{1F3AF} RESULTS: \d+ match[^\n]*\n(?:\x{26A1} PERFORMANCE: \d+ms[^\n]*\n)?\n<search>\n",
+            r".*\n  <results>\n.*\n  </results>\n",
+            NOTES,
+            BLOCKS,
+            HINT,
+            r"</search>\n?\z",
+        ]
+        .concat(),
+    )
     .expect("emitted envelope regex")
 });
 
-// Every line the emitter writes between `<search>` and `<results>`: the
-// summary (`format::format_search_results*`), the meta block (with the
-// `weak-matches` and `order` notes of `format::page_labels`), and the
-// collapse counters `mcp::tools_page::annotate_collapsed` adds to it. Escaped
-// values hold no `<`; a preview may run over several lines.
 static EMITTED_HEAD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"\A(?:(?:",
-        r"  <summary [^<>\n]*>|  </summary>|    <preview>[^<]*</preview>|    <caveat>[^<]*</caveat>",
-        r"|    <confidence>semantic confidence unavailable</confidence>",
-        r"|  <meta>|  </meta>|    <q>[^<]*</q>|    <scope>[^<]*</scope>|    <count>\d+</count>",
-        r"|    <range>[^<\n]*</range>|    <cross-source-collapsed>\d+</cross-source-collapsed>",
-        r"|    <same-text-collapsed>\d+</same-text-collapsed>|    <weak-matches>[^<\n]*</weak-matches>",
-        r"|    <order>[^<\n]*</order>|    <short-page>[^<\n]*</short-page>",
-        r"|    <perf>|    </perf>|      <ttl>\d+</ttl>|      <emb>\d+</emb>|      <srch>\d+</srch>|      <cols>\d+</cols>",
-        r")\n)*\z",
-    ))
-    .expect("emitted head regex")
+    Regex::new(&[r"\A", NOTICE_LINES, r"\z"].concat()).expect("emitted head regex")
 });
 
+static ROWS_FIRST_ENVELOPE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?s)\A\x{1F3AF} RESULTS: \d+ match[^\n]*\n(?:\x{26A1} PERFORMANCE: \d+ms[^\n]*\n)?\n<search>\n  <results>\n    <r rank="(\d+)"[ >].*</r>\n  </results>\n"#,
+    )
+    .expect("rows-first envelope regex")
+});
+
+static ROWS_FIRST_CLOSE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&[r"\A", NOTES, BLOCKS, NOTICE_LINES, HINT, r"</search>\n?\z"].concat())
+        .expect("rows-first close regex")
+});
+
+/// Whether `text` is, whole, a page with its results first: rows from an open
+/// first one to a closed last one, and after the list only the notes, the
+/// blocks of passages, then the notices with a whole `<meta>` that names its
+/// question, or its index for the message-part search, whose page does not
+/// repeat the question. The first row is number one, or on a later page the
+/// one behind the entries its offset counts.
+fn is_rows_first_envelope(text: &str) -> bool {
+    ROWS_FIRST_ENVELOPE.captures(text).is_some_and(|rows| {
+        let close = &text[rows[0].len()..];
+        let skipped = close
+            .split_once("\n    <offset>")
+            .and_then(|(_, rest)| rest.split_once("</offset>\n"))
+            .map_or(Ok(0), |(skipped, _)| skipped.parse::<usize>());
+        if !skipped.is_ok_and(|skipped| rows[1] == skipped.saturating_add(1).to_string()) {
+            return false;
+        }
+        let named = close.split_once("  <meta>\n    <q>").or_else(|| {
+            close
+                .split_once("  <meta>\n    <scope>")
+                .filter(|(_, meta)| meta.contains("\n    <index>message-parts</index>\n"))
+        });
+        named.is_some_and(|(_, meta)| meta.contains("  </meta>\n"))
+            && ROWS_FIRST_CLOSE.is_match(close)
+    })
+}
+
 /// Whether `text` is, whole, one search result as CSR's search emitter writes
-/// it, from the header to `</search>`. Stricter than [`is_csr_tool_payload`]
-/// and the one import may use: no `csr_why` form (its last line takes any
-/// text), no call marker, no escaped form, no text cut short, and nothing
-/// before the header or after the close but one line break, and before the
-/// results list only the lines the emitter writes there. Each structural
-/// line appears exactly once, so two envelopes with text between them, or an
-/// excerpt that quotes a whole envelope, are not one: it abstains.
+/// it, from the header to `</search>`, in either order of its blocks. Stricter
+/// than [`is_csr_tool_payload`] and the one import may use: no `csr_why` form
+/// (its last line takes any text), no call marker, no escaped form, no text cut
+/// short, and nothing before the header or after the close but one line break,
+/// and outside the results list only the lines the emitter writes there. Each
+/// structural line appears exactly once, so two envelopes with text between
+/// them, or an excerpt that quotes a whole envelope, are not one: it abstains.
 pub fn is_whole_search_envelope(text: &str) -> bool {
     const ONCE: &[&str] = &[
         "\u{1F3AF} RESULTS: ",
@@ -182,8 +253,13 @@ pub fn is_whole_search_envelope(text: &str) -> bool {
         "\n  </results>\n",
         "\n</search>",
     ];
-    if !ONCE.iter().all(|line| text.matches(line).count() == 1) || !EMITTED_ENVELOPE.is_match(text)
-    {
+    if !ONCE.iter().all(|line| text.matches(line).count() == 1) {
+        return false;
+    }
+    if is_rows_first_envelope(text) {
+        return true;
+    }
+    if !EMITTED_ENVELOPE.is_match(text) {
         return false;
     }
     // Before the results list only the emitter's own lines, so nothing a
@@ -213,6 +289,28 @@ mod tests {
         assert!(!is_whole_search_envelope(&page(
             "    <worktree>BUILD FAILED</worktree>\n"
         )));
+    }
+
+    /// A later page of the message-part search says how many entries came
+    /// before it, and its first row is the next one.
+    #[test]
+    fn a_later_page_is_an_envelope_when_its_first_row_follows_its_offset() {
+        let page = |rank: &str, offset: &str| {
+            format!("\u{1F3AF} RESULTS: 1 matches (good relevance, top score: 0.665)\n\n<search>\n  <results>\n    <r rank=\"{rank}\" score=\"0.665\"><cid>c1</cid>\n<![CDATA[x]]>\n    </r>\n  </results>\n  <meta>\n    <scope>all</scope>\n{offset}    <count>1</count>\n    <index>message-parts</index>\n  </meta>\n</search>\n")
+        };
+        assert!(is_whole_search_envelope(&page("1", "")));
+        assert!(is_whole_search_envelope(&page(
+            "9",
+            "    <offset>8</offset>\n"
+        )));
+        for (rank, offset) in [
+            ("9", ""),
+            ("8", "    <offset>8</offset>\n"),
+            ("1", "    <offset>8</offset>\n"),
+            ("9", "    <offset>eight</offset>\n"),
+        ] {
+            assert!(!is_whole_search_envelope(&page(rank, offset)), "{rank}");
+        }
     }
 
     /// Import's envelope check takes only what the search emitter writes,
@@ -251,6 +349,71 @@ mod tests {
         ] {
             assert!(!is_whole_search_envelope(&not_whole), "{not_whole}");
         }
+    }
+
+    /// A page written in today's order, and the old-order page it came from:
+    /// both are recognised, and neither takes a line the emitter does not write.
+    #[test]
+    fn both_block_orders_are_recognised_and_both_abstain_alike() {
+        const HEADER: &str = "\u{1F3AF} RESULTS: 2 matches (good relevance, top score: 0.497)\n\u{26A1} PERFORMANCE: 12ms (1 collection searched)\n\n<search>\n";
+        const NOTICES: &str = "  <summary count=\"2\" relevance=\"good\">\n    <preview>two\nlines</preview>\n  </summary>\n  <meta>\n    <q>q</q>\n  </meta>\n";
+        const ROWS: &str = "  <results>\n    <r rank=\"1\"><excerpt><![CDATA[anything </search> </meta> at all]]></excerpt></r>\n  </results>\n";
+        const NOTE: &str = "  <note>1 resolved item(s) demoted within page \u{2014} matched but verified addressed</note>\n";
+        let old = |notices: &str, rows: &str, note: &str| {
+            format!("{HEADER}{notices}{rows}{note}</search>\n")
+        };
+        let new = |notices: &str, rows: &str, note: &str| {
+            format!("{HEADER}{rows}{note}{notices}</search>\n")
+        };
+        type Order<'a> = &'a dyn Fn(&str, &str, &str) -> String;
+        let orders: [Order; 2] = [&old, &new];
+        for page in orders {
+            for note in ["", NOTE] {
+                let whole = page(NOTICES, ROWS, note);
+                assert!(is_whole_search_envelope(&whole), "{whole}");
+                assert!(is_whole_search_envelope(whole.trim_end()), "{whole}");
+                assert!(is_csr_tool_payload(&whole), "{whole}");
+            }
+            let whole = page(NOTICES, ROWS, "");
+            let not_whole = [
+                format!("{whole}BUILD FAILED"),
+                format!("note: {whole}"),
+                whole.replace("</search>\n", ""),
+                whole.replace("</search>\n", "BUILD FAILED\n</search>\n"),
+                page(NOTICES, ROWS, "  <note>BUILD FAILED</note>\n"),
+                page("", ROWS, ""),
+                page(
+                    &format!("{NOTICES}  <worktree> M src/x.rs\n</worktree>\n"),
+                    ROWS,
+                    "",
+                ),
+                page(
+                    NOTICES,
+                    &ROWS.replace("anything", &format!("quoted {whole}")),
+                    "",
+                ),
+                format!("{whole}BUILD FAILED\n{whole}"),
+            ];
+            for text in not_whole {
+                assert!(!is_whole_search_envelope(&text), "{text}");
+            }
+            for text in [
+                format!("{whole}\nRoot cause: the install burden."),
+                format!("Here is what I saw:\n{whole}"),
+                format!("Exit code 0\n{whole}"),
+                whole[..whole.len() - 40].to_string(),
+            ] {
+                assert!(!is_csr_tool_payload(&text), "{text}");
+            }
+        }
+        // Notices on both sides of the list are neither order.
+        let (summary, meta) = NOTICES.split_at(NOTICES.find("  <meta>").unwrap());
+        assert!(!is_whole_search_envelope(&format!(
+            "{HEADER}{summary}{ROWS}{meta}</search>\n"
+        )));
+        assert!(!is_whole_search_envelope(&format!(
+            "{HEADER}{ROWS}{meta}{NOTE}</search>\n"
+        )));
     }
 
     const ID: &str = "3ebfc6f9-d73f-49b3-b29b-202ed5f35255";

@@ -1,5 +1,25 @@
 use super::*;
 
+#[cfg(feature = "rune-native")]
+#[test]
+fn unseen_home_records_the_visible_pages_complete_metrics_without_painting() {
+    let c = drill_composition(3, 3, true);
+    for theme in [Theme::Dark, Theme::Light] {
+        let draw_page = || draw(&c, 704, 1100, theme, Open::default(), false).unwrap();
+        let (visible, metrics) = with_native_material(true, draw_page);
+        let (unseen, recorded) = with_native_material(true, || {
+            crate::companion::render::unseen_page(true, draw_page)
+        });
+        assert_eq!(format!("{recorded:?}"), format!("{metrics:?}"));
+        assert_eq!(
+            (unseen.width(), unseen.height()),
+            (visible.width(), visible.height())
+        );
+        assert!(visible.data().iter().any(|&byte| byte != 0));
+        assert!(unseen.data().iter().all(|&byte| byte == 0));
+    }
+}
+
 #[test]
 fn the_road_line_adds_one_row_and_a_short_pane_keeps_the_card_without_it() {
     let height = |card: crate::companion::live_eval::Card, h: u32| {

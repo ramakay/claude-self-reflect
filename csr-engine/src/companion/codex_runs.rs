@@ -78,15 +78,16 @@ fn percent_of(value: &Value) -> Option<f64> {
     let n = value.as_f64().filter(|_| value.is_number())?;
     (0. ..=1000.).contains(&n).then_some(n)
 }
-/// (time, percent, resets_at) from a token_count's rate_limits when it is the codex limit with a
-/// 10080-minute window, in `primary` or `secondary`; else None.
-fn week_reading(limits: &Value, at: Option<f64>) -> Option<(f64, f64, Option<f64>)> {
+/// (time, percent, resets_at) from the Codex limit in `primary` or `secondary`.
+type QuotaSample = (f64, f64, Option<f64>);
+
+fn quota_reading(limits: &Value, at: Option<f64>, minutes: f64) -> Option<QuotaSample> {
     if limits["limit_id"] != LIMIT_ID {
         return None;
     }
     for name in ["primary", "secondary"] {
         let window = &limits[name];
-        if !window.is_object() || window["window_minutes"].as_f64() != Some(WEEK_MINUTES) {
+        if !window.is_object() || window["window_minutes"].as_f64() != Some(minutes) {
             continue;
         }
         let Some(percent) = percent_of(&window["used_percent"]) else {
@@ -119,7 +120,9 @@ struct Run {
     meta_cwd: Option<String>,
     tokens: Option<u64>,
     /// (record time, percent, resets_at or None)
-    week: Option<(f64, f64, Option<f64>)>,
+    week: Option<QuotaSample>,
+    five_hour: Option<QuotaSample>,
+    credits: Option<(f64, bool)>,
     /// The scan's budget ran out before the end of the file.
     behind: bool,
 }
@@ -159,9 +162,23 @@ impl Run {
                     // cumulative: the latest is the run's, never a sum
                     self.tokens = Some(tokens);
                 }
-                if let Some(reading) = week_reading(&payload["rate_limits"], at) {
-                    if self.week.is_none_or(|w| reading.0 >= w.0) {
-                        self.week = Some(reading);
+                for (minutes, window) in
+                    [(WEEK_MINUTES, &mut self.week), (300., &mut self.five_hour)]
+                {
+                    if let Some(reading) = quota_reading(&payload["rate_limits"], at, minutes) {
+                        if window.is_none_or(|w| reading.0 >= w.0) {
+                            *window = Some(reading);
+                        }
+                    }
+                }
+                let limits = &payload["rate_limits"];
+                let credits = &limits["credits"];
+                if limits["limit_id"] == LIMIT_ID && credits.is_object() {
+                    let at = at.unwrap_or_default();
+                    if self.credits.is_none_or(|(prior, _)| at >= prior) {
+                        let can_spend =
+                            credits["has_credits"] == true || credits["unlimited"] == true;
+                        self.credits = Some((at, can_spend));
                     }
                 }
             }
@@ -353,10 +370,32 @@ impl CodexRolloutIndex {
             .filter(|cwd| Path::new(cwd).is_absolute())
     }
 
+    pub(super) fn session_model(&self, sid: &str) -> Option<&str> {
+        let (_, id) = super::paths::vendor_session(sid)?;
+        self.runs
+            .values()
+            .filter(|run| run.identity.as_deref() == Some(id))
+            .max_by(|a, b| a.mtime.total_cmp(&b.mtime))
+            .and_then(|run| run.model.as_deref().or(run.meta_model.as_deref()))
+    }
+
     /// {rows: the live runs, live: K, week: {percent, resets_at, level} or null}
     fn snapshot(&self, now: f64) -> Value {
         let mut newest: BTreeMap<String, &Run> = BTreeMap::new();
         for (path, run) in &self.runs {
+            if run
+                .meta_cwd
+                .as_deref()
+                .or(run.cwd.as_deref())
+                .is_some_and(|cwd| {
+                    crate::bridge::scope::is_neon_workspace(
+                        &crate::companion::private::default_root(),
+                        Path::new(cwd),
+                    )
+                })
+            {
+                continue;
+            }
             let key = run
                 .identity
                 .clone()
@@ -390,24 +429,23 @@ impl CodexRolloutIndex {
                 })
             })
             .collect();
-        let mut week: Option<(f64, f64, Option<f64>)> = None;
         // a newest file read in part holds an older reading than its end: the gauge would climb
         // a scan at a time, and each step repaints the pane's whole picture
         let newest = self
             .runs
             .values()
             .max_by(|a, b| a.mtime.total_cmp(&b.mtime));
-        let readings = if newest.is_some_and(|run| run.behind) {
-            vec![]
-        } else {
-            self.runs.values().filter_map(|run| run.week).collect()
-        };
-        for reading in readings {
-            if week.is_none_or(|w| reading.0 > w.0) {
-                week = Some(reading);
+        let latest = |window: fn(&Run) -> Option<QuotaSample>| {
+            if newest.is_some_and(|run| run.behind) {
+                return None;
             }
-        }
-        let reading = week
+            self.runs
+                .values()
+                .rev() // Keep the first rollout in path order when sample timestamps tie.
+                .filter_map(window)
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+        };
+        let reading = latest(|run| run.week)
             // past its reset the figure is the last week's: unavailable
             .filter(|w| w.2.is_none_or(|resets| resets > now))
             .map(|(at, percent, resets)| {
@@ -424,7 +462,16 @@ impl CodexRolloutIndex {
                     },
                 })
             });
-        json!({"rows": rows, "live": live.len(), "week": reading})
+        let five_hour = latest(|run| run.five_hour)
+            .map(|(at, percent, resets)| json!({"at":at,"percent":percent,"resets_at":resets}));
+        let paid_credits = self
+            .runs
+            .values()
+            .filter_map(|run| run.credits)
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .is_some_and(|(_, available)| available);
+        json!({"rows": rows, "live": live.len(), "week": reading, "five_hour": five_hour,
+            "paid_credits": paid_credits})
     }
 }
 /// A date folder (year, then month, then day, by depth) wholly before `floor`; any other folder

@@ -415,6 +415,8 @@ pub(crate) fn open_threads(lost: &Value) -> Vec<Value> {
         .into_iter()
         .flatten()
         .filter(|t| matches!(t["state"].as_str(), Some("lost" | "open" | "carried")))
+        // Dropped, set aside for later, or done by the agent it was handed to.
+        .filter(|t| t["hidden"].as_str().is_none_or(str::is_empty))
         .filter(|t| !super::lost::is_summary_footer(t["text"].as_str().unwrap_or("")))
         .map(|t| {
             let mut item = t.clone();
@@ -826,6 +828,14 @@ mod tests {
             .map(|t| t["line"].as_str().unwrap())
             .collect();
         assert_eq!(texts, ["new carried", "mid open", "old lost"]);
+        // An answered thread leaves the list.
+        let mut lost = s["lost"].clone();
+        lost[0]["hidden"] = json!("drop");
+        lost[2]["hidden"] = json!("later");
+        lost[4]["hidden"] = json!(null);
+        let open = open_threads(&lost);
+        let texts: Vec<_> = open.iter().map(|t| t["line"].as_str().unwrap()).collect();
+        assert_eq!(texts, ["mid open"]);
     }
 
     #[test]

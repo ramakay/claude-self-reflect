@@ -76,6 +76,32 @@ impl TestHome {
 }
 
 #[test]
+fn uninstall_cleans_up_independently_registered_local_host_hooks() {
+    let env = TestHome::new();
+    let binary = Path::new(bin());
+    let codex_hooks = env.codex_home.join("hooks.json");
+    let agy_hooks = env.home.join(".gemini/config/hooks.json");
+    let foreign = json!({"PostalHook":[{"type":"command","command":"/fixture/other"}]});
+    fs::write(&codex_hooks, json!({"foreign":foreign}).to_string()).unwrap();
+    fs::write(&agy_hooks, json!({"foreign":foreign}).to_string()).unwrap();
+    csr_engine::hooks::install_codex::install_memory_into(&env.codex_home, binary).unwrap();
+    csr_engine::bridge::setup_agy::install_memory_into(&env.home, binary).unwrap();
+
+    let output = env.run_uninstall(&["--yes"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let codex: Value = serde_json::from_slice(&fs::read(codex_hooks).unwrap()).unwrap();
+    let agy: Value = serde_json::from_slice(&fs::read(agy_hooks).unwrap()).unwrap();
+    assert_eq!(codex["foreign"], foreign);
+    assert_eq!(agy["foreign"], foreign);
+    assert_eq!(codex["hooks"], json!({}));
+    assert!(agy.get("csr-bridge").is_none());
+}
+
+#[test]
 fn uninstall_removes_only_csr_bridge_codex_and_agy_entries_preserving_foreign_configs() {
     let env = TestHome::new();
     let codex_hooks = env.codex_home.join("hooks.json");
@@ -105,29 +131,26 @@ fn uninstall_removes_only_csr_bridge_codex_and_agy_entries_preserving_foreign_co
     .unwrap();
     fs::write(&codex_hooks, &codex_before).unwrap();
 
-    let agy_hooks_before = serde_json::to_string_pretty(&json!({
+    let user_hooks = serde_json::to_string_pretty(&json!({
         "foreign-linter": {
             "PostToolUse": [
                 {"matcher": "run_command", "hooks": [{"type": "command", "command": "./scripts/lint.sh"}]}
             ]
-        },
-        "csr-bridge": {
-            "PreInvocation": [
-                {"hooks": [{"type": "command", "command": "'/Users/me/.local/bin/csr-engine' companion bridge hook agy pre-invocation"}]}
-            ]
         }
     }))
     .unwrap();
-    fs::write(&agy_hooks, &agy_hooks_before).unwrap();
+    fs::write(&agy_hooks, &user_hooks).unwrap();
 
-    let agy_mcp_before = serde_json::to_string_pretty(&json!({
+    let user_servers = serde_json::to_string_pretty(&json!({
         "mcpServers": {
-            "other-server": {"command": "/usr/local/bin/other-mcp", "args": []},
-            "claude-self-reflect": {"command": "/Users/me/.local/bin/csr-engine", "args": []}
+            "other-server": {"command": "/usr/local/bin/other-mcp", "args": []}
         }
     }))
     .unwrap();
-    fs::write(&agy_mcp, &agy_mcp_before).unwrap();
+    fs::write(&agy_mcp, &user_servers).unwrap();
+    csr_engine::bridge::setup_agy::install_into(&env.home, Path::new(bin())).unwrap();
+    let agy_hooks_before = fs::read_to_string(&agy_hooks).unwrap();
+    let agy_mcp_before = fs::read_to_string(&agy_mcp).unwrap();
 
     // 1. Dry-run plans removals and changes zero bytes.
     let dry = env.run_uninstall(&["--dry-run"]);

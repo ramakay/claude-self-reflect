@@ -988,6 +988,7 @@ mod tests {
     async fn a_queued_prompt_chunk_points_at_its_line_and_long_ones_split() {
         let rig = Rig::new();
         let engine = rig.engine();
+        while engine.storage().import_index_step().unwrap() {}
         let src = rig.source("sess-long.jsonl");
         let long = format!("{} {}", "wombatsprawl".repeat(40), "tail ".repeat(300));
         let head = [user(0, "start"), assistant(1, "ok")].concat();
@@ -1004,6 +1005,7 @@ mod tests {
         assert_eq!(engine.storage().queued_prompt_counts().unwrap().indexed, 1);
         let parts = scalar(&engine, "SELECT COUNT(*) FROM queued_prompt_chunks");
         assert!(parts >= 2, "{parts}");
+        assert_eq!(scalar(&engine, "SELECT COUNT(*) FROM relink_dirty"), 0);
         let (kind, receipt, offset): (String, String, i64) = engine
             .storage()
             .with_connection(|conn| {

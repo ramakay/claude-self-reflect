@@ -1,0 +1,236 @@
+/* The machine, part by part. Everything here starts with "an-" and uses the page's own tokens
+   (--ground --well --halo --shade --ink --muted --accent --accent-lit --accent-text --raise --raise-sm --press-sm --display --mono).
+   Three layouts, one markup:
+     wide    text | machine | picture, machine and picture stand still, the text moves
+     mid     text with its picture under it | machine stands still
+     narrow  machine stands still at the top, text and picture move under it            */
+
+.an {
+  --an-nav: 78px;                       /* free space for the page's bar */
+  --an-gut: clamp(20px, 4vw, 64px);
+  --an-side: max(var(--an-gut), calc((100vw - 1720px) / 2));
+  --an-ratio: 960 / 1440; --an-w: .667; /* the pictures' shape; anatomy.js sets both from data-size */
+  --an-fade: 1.8s;                      /* light to dark, and back: the eye sees about 0.8 s of it */
+  --an-soft: cubic-bezier(.4, .05, .6, .95);  /* soft ends, quicker middle: a line of text is faint for about 0.2 s */
+  --an-out: cubic-bezier(.22, .8, .24, 1);
+  --an-day: #f0efeb; --an-night: #262421;  /* the pictures' own two grounds */
+  position: relative; display: grid; grid-template-columns: minmax(0, 1fr);
+}
+.an > * { grid-area: 1 / 1; min-width: 0; }
+.an-anchor { position: absolute; top: 0; }
+
+/* ------------------------------------------------------------ stage: what stands still */
+.an-stage { position: sticky; top: 0; z-index: 0; align-self: start; height: 100svh; overflow: hidden; display: grid; }
+.an-stage[hidden] { display: none; }
+.an-draw { position: absolute; inset: 0; opacity: 0; transition: opacity .5s ease; }
+.an-stage[data-drawn] .an-draw { opacity: 1; }
+.an-stage::before, .an-stage::after { content: ""; position: absolute; z-index: 1; inset: 0; pointer-events: none; opacity: 0; transition: opacity .7s ease; }
+.an-free { position: relative; z-index: 2; min-width: 0; min-height: 0; pointer-events: none; }
+.an-read { z-index: 2; color: var(--muted); font-size: 15px; line-height: 1.35; text-wrap: balance; }
+.an-kicker { color: var(--accent-text); font-weight: 640; font-size: 16px; }
+
+/* ------------------------------------------------------------ text */
+.an-list { position: relative; z-index: 2; pointer-events: none; }
+.an-ch > * { pointer-events: auto; }
+.an-text h2 { margin-top: 12px; font: 400 clamp(32px, 2.95vw, 50px)/1.05 var(--display); letter-spacing: -.045em; text-wrap: balance; }
+.an-text p:not(.an-kicker) { margin-top: 18px; max-width: 42ch; text-wrap: pretty; }
+.an-text .an-small { font-size: 15px; line-height: 1.5; color: var(--muted); }
+.an-text code { font-size: .92em; overflow-wrap: anywhere; }
+
+/* ------------------------------------------------------------ the picture: one panel in two lights */
+.an-panel { position: relative; aspect-ratio: var(--an-ratio); border-radius: clamp(18px, 1.8vw, 26px); overflow: hidden; background: var(--ground); }
+.an-panel img { position: absolute; inset: 0; width: 100%; height: 100%; padding-bottom: var(--an-tail, 0); object-fit: cover; object-position: top; background: var(--an-day); }
+.an-panel .an-dark { background: var(--an-night); }
+/* The light picture never leaves; the dark one lies on top of it behind a very soft slanted edge. The dark comes in from the
+   lower right and goes out the same way, because the page's light stands at the top left. A plain cross-fade would turn the
+   whole panel grey for a moment and take the words away. */
+.an-panel .an-dark {
+  -webkit-mask: linear-gradient(to bottom right, transparent 38.5%, #000 61.5%) 0 0 / 260% 260% no-repeat;
+  mask: linear-gradient(to bottom right, transparent 38.5%, #000 61.5%) 0 0 / 260% 260% no-repeat;
+  transition: -webkit-mask-position 0s, mask-position 0s;
+}
+.an-fig[data-light="dark"] .an-dark { -webkit-mask-position: 100% 100%; mask-position: 100% 100%; }
+.an-fig[data-how="ease"] .an-dark { transition: -webkit-mask-position var(--an-fade) var(--an-soft), mask-position var(--an-fade) var(--an-soft); }
+.an-fig[data-how="pick"] .an-dark { transition: -webkit-mask-position .5s var(--an-soft), mask-position .5s var(--an-soft); }
+.an-panel img { visibility: hidden; }
+.an-fig[data-ready] img { visibility: visible; }
+/* At rest in the dark the light picture steps out, or its edge would show around the corners. */
+.an-fig[data-ready][data-light="dark"] .an-light { visibility: hidden; }
+.an-fig[data-how="ease"][data-light="dark"] .an-light { transition: visibility 0s var(--an-fade); }
+.an-fig[data-how="pick"][data-light="dark"] .an-light { transition: visibility 0s .5s; }
+.an-note { font-size: 14px; line-height: 1.45; color: var(--muted); text-wrap: pretty; }
+
+/* ------------------------------------------------------------ the control */
+.an-pick { display: flex; align-items: center; gap: 12px; margin: 0; padding: 0; border: 0; min-width: 0; font-size: 15px; }
+.an-pick[hidden] { display: none; }
+.an-pick legend { float: left; padding: 0; color: var(--muted); }
+.an-seg { display: flex; padding: 4px; border-radius: 999px; background: var(--well); box-shadow: var(--press-sm); }
+.an-seg label { position: relative; display: grid; place-items: center; min-width: 58px; min-height: 36px; padding: 0 13px; border-radius: 999px; font-weight: 620; cursor: pointer; }
+.an-seg label[hidden] { display: none; }
+.an-seg label::after { content: ""; position: absolute; inset: -4px 0; }  /* 44 px to hit */
+.an-seg input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
+.an-seg label:has(:checked) { background: var(--ground); box-shadow: var(--raise-sm); color: var(--accent-text); }
+.an-seg label:has(:focus-visible) { outline: 3px solid var(--accent); outline-offset: 2px; }
+.an-hush { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* ------------------------------------------------------------ wide and mid: one full-height stage */
+@media (min-width: 900px), (min-width: 700px) and (max-height: 520px) {
+  .an { --an-layout: mid; --an-line: .56; --an-text: clamp(300px, 36vw, 440px); }
+  .an-stage { grid-template: minmax(0, 1fr) auto / var(--an-text) minmax(0, 1fr) auto; column-gap: clamp(24px, 3vw, 48px); padding: var(--an-nav) var(--an-side) 22px; }
+  .an-free { grid-area: 1 / 2 / 2 / 4; }
+  .an-read { grid-area: 2 / 2; align-self: center; min-height: 42px; align-content: center; opacity: 0; transition: opacity .5s ease; }
+  .an-pick { grid-area: 2 / 3; z-index: 2; place-self: center end; opacity: 0; visibility: hidden; transition: opacity .5s ease, visibility 0s .5s; }
+  .an-side { display: none; }
+  .an-stage[data-taken] :is(.an-read, .an-pick) { opacity: 1; visibility: visible; transition-delay: .15s, 0s; }
+  /* The drawing runs out softly under the text and at the top and bottom edge. */
+  .an-stage::before { background: linear-gradient(90deg, var(--ground) calc(var(--an-side) + var(--an-text) + 8px), transparent calc(var(--an-side) + var(--an-text) + 116px)); }
+  .an-stage::after { background: linear-gradient(0deg, var(--ground) 74px, transparent 150px, transparent calc(100% - 130px), var(--ground)); }
+  .an-stage[data-taken]::before, .an-stage[data-taken]::after { opacity: 1; }
+
+  .an-list { width: calc(var(--an-text) + var(--an-side)); padding: 0 0 12svh var(--an-side); }
+  /* First the machine alone, for three quarters of a screen. The strip also stays at the top later: the text fades before it goes behind the page's bar. */
+  .an-list::before { content: ""; position: sticky; z-index: 1; top: 0; display: block; height: calc(var(--an-nav) + 34px); margin: 0 -14px calc(74svh - var(--an-nav) - 34px); background: linear-gradient(var(--ground) calc(100% - 40px), transparent); opacity: 0; transition: opacity .4s ease; }
+  .an[data-taken] .an-list::before { opacity: 1; }
+  .an-ch { min-height: max(560px, 92svh); display: grid; align-content: center; gap: 26px; padding-block: 40px; scroll-margin-top: 0; }
+  .an-fig { width: min(100%, max(66svh, 420px) * var(--an-w)); }
+  .an-fig .an-panel { box-shadow: var(--raise); }
+  .an-fig .an-note { margin-top: 16px; }
+}
+
+/* ------------------------------------------------------------ wide: the picture stands beside the machine */
+@media (min-width: 1240px) and (min-height: 600px) {
+  .an { --an-layout: wide; --an-line: .5; --an-text: clamp(310px, 24vw, 430px);
+    --an-desk: min(31vw, 500px, max(300px, (100svh - var(--an-nav) - 190px) * var(--an-w))); }
+  .an-stage { grid-template-columns: var(--an-text) minmax(0, 1fr) var(--an-desk); column-gap: clamp(26px, 2.6vw, 56px); }
+  .an-free { grid-area: 1 / 2; }
+  .an-read { justify-self: center; text-align: center; max-width: 36ch; }
+  .an-side { grid-area: 1 / 3 / 3 / 4; z-index: 3; display: grid; align-content: center; gap: 20px; opacity: 0; transform: translateX(28px); visibility: hidden; transition: opacity .45s ease, transform .7s var(--an-out), visibility 0s .7s; }
+  .an-stage[data-taken] .an-side { opacity: 1; transform: none; visibility: visible; transition-delay: .12s, .12s, 0s; }
+  /* The slot keeps its height, so the control stays where it is. The desk in it is as tall as its page, and the caption follows the desk. */
+  .an-slot { position: relative; aspect-ratio: var(--an-ratio); margin-bottom: 40px; }
+  .an-slot .an-note { position: absolute; inset: calc(100% * var(--an-share, 1) + 20px) 0 auto; transition: top .42s var(--an-out); }
+  .an-desk { position: absolute; inset: 0 0 auto; isolation: isolate; overflow: hidden; height: calc(100% * var(--an-share, 1)); border-radius: clamp(18px, 1.8vw, 26px); background: var(--an-day); box-shadow: var(--raise); transition: height .42s var(--an-out), background-color var(--an-fade) ease; }
+  .an-desk[data-light="dark"] { background: var(--an-night); }
+  .an-side .an-pick { grid-area: auto; place-self: start; opacity: 1; visibility: inherit; transition: none; }
+  .an-stage::before { background: linear-gradient(90deg,
+    var(--ground) calc(var(--an-side) + var(--an-text) + 10px), transparent calc(var(--an-side) + var(--an-text) + 104px),
+    transparent calc(100% - var(--an-side) - var(--an-desk) - 70px), var(--ground) calc(100% - var(--an-side) - var(--an-desk) + 26px)); }
+  .an-ch { min-height: max(560px, 86svh); }
+  .an-ch .an-fig { display: none; }
+
+  /* On the desk the panel turns a page: the next one comes up over the last one, in the same light. */
+  .an-desk .an-fig { position: absolute; inset: 0 0 auto; opacity: 0; visibility: hidden; width: auto; transition: opacity .42s ease, visibility 0s .42s; }
+  .an-desk .an-fig .an-panel { border-radius: 0; box-shadow: none; }
+  .an-desk .an-fig .an-note { display: none; }
+  .an-desk .an-fig[data-up] { opacity: 1; visibility: visible; transition: opacity .42s ease, visibility 0s; }
+}
+
+/* ------------------------------------------------------------ narrow */
+@media (max-width: 899.98px) and (min-height: 520.02px), (max-width: 699.98px) {
+  .an { --an-layout: narrow; --an-line: .7; --an-tall: clamp(150px, 27svh, 380px); --an-bar: 52px; }
+  .an-stage { z-index: 3; height: calc(var(--an-nav) + var(--an-tall) + var(--an-bar)); grid-template: minmax(0, 1fr) var(--an-bar) / minmax(0, 1fr); padding: var(--an-nav) var(--an-gut) 0; background: var(--ground); overflow: visible; }
+  .an-draw { inset: 0 0 var(--an-bar); overflow: hidden; }
+  .an-side { display: none; }
+  .an-read { display: none; }
+  .an-pick { grid-area: 2 / 1; z-index: 2; place-self: center stretch; justify-content: space-between; }
+  .an-stage::before { bottom: var(--an-bar); opacity: 1; background: linear-gradient(0deg, var(--ground), transparent 26px, transparent calc(100% - var(--an-nav) - 6px), var(--ground) calc(100% - var(--an-nav) + 26px)); }
+  .an-stage::after { inset: auto 0 -22px; height: 22px; opacity: 1; background: linear-gradient(var(--ground), transparent); }
+
+  .an-list { padding: calc(var(--an-nav) + var(--an-tall) + var(--an-bar) + 18px) var(--an-gut) 0; }
+  .an-ch { display: grid; gap: 28px; padding-block: 26px 54px; scroll-margin-top: calc(var(--an-nav) + var(--an-tall) + var(--an-bar)); }
+  .an-text h2 { font-size: clamp(31px, 8.4vw, 42px); }
+  .an-text p:not(.an-kicker) { margin-top: 14px; }
+  .an-fig { justify-self: center; width: min(100%, (100svh - var(--an-nav) - var(--an-tall) - var(--an-bar) + 28px) * var(--an-w)); min-width: min(100%, 290px); }
+  .an-fig .an-panel { box-shadow: var(--raise); }
+  .an-fig .an-note { margin-top: 16px; }
+}
+@media (min-width: 640px) and (max-width: 899.98px) and (min-height: 520.02px) {
+  .an { --an-tall: clamp(200px, 36svh, 440px); }
+  .an-ch { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 40px; padding-block: 34px 64px; }
+}
+@media (max-width: 380px) { .an-pick { font-size: 14px; } .an-seg label { min-width: 50px; padding: 0 10px; } }
+
+/* ------------------------------------------------------------ the drawing: every colour is mixed from the page's own */
+.an-draw {
+  --an-paper: var(--ground); --an-face: color-mix(in srgb, var(--ground) 50%, var(--halo)); --an-top: var(--halo);
+  --an-shade-0: color-mix(in srgb, var(--ground) 53%, var(--shade)); --an-shade-1: color-mix(in srgb, var(--ground) 68%, var(--shade));
+  --an-shade-2: color-mix(in srgb, var(--ground) 82%, var(--shade)); --an-shade-3: color-mix(in srgb, var(--ground) 92%, var(--shade));
+  --an-hi: var(--ink); --an-mid: color-mix(in srgb, var(--ink) 58%, var(--ground)); --an-lo: color-mix(in srgb, var(--ink) 41%, var(--ground)); --an-faint: color-mix(in srgb, var(--ink) 22%, var(--ground));
+  --an-dot: var(--muted); --an-halo-on: .4;
+  --an-lit: var(--accent); --an-lit-mid: color-mix(in srgb, var(--accent) 82%, var(--ink)); --an-lit-lo: color-mix(in srgb, var(--accent) 60%, var(--ground));
+  --an-lit-top: color-mix(in srgb, var(--accent) 25%, var(--halo)); --an-lit-shade: color-mix(in srgb, var(--accent) 45%, var(--halo));
+}
+:root[data-theme="dark"] .an-draw {
+  --an-paper: color-mix(in srgb, var(--ground) 94%, var(--ink)); --an-face: color-mix(in srgb, var(--ground) 91%, var(--ink)); --an-top: color-mix(in srgb, var(--ground) 83%, var(--ink));
+  --an-shade-0: color-mix(in srgb, var(--ground) 25%, var(--shade)); --an-shade-1: color-mix(in srgb, var(--ground) 50%, var(--shade));
+  --an-shade-2: color-mix(in srgb, var(--ground) 74%, var(--shade)); --an-shade-3: color-mix(in srgb, var(--ground) 98%, var(--ink));
+  --an-mid: color-mix(in srgb, var(--ink) 64%, var(--ground)); --an-lo: color-mix(in srgb, var(--ink) 46%, var(--ground)); --an-faint: color-mix(in srgb, var(--ink) 24%, var(--ground)); --an-halo-on: .6;
+  --an-lit-mid: var(--accent-lit); --an-lit-lo: color-mix(in srgb, var(--accent) 68%, var(--ground)); --an-lit-top: color-mix(in srgb, var(--accent) 48%, var(--ground)); --an-lit-shade: color-mix(in srgb, var(--accent) 33%, var(--ground));
+}
+.an-draw > svg, .an-draw > canvas { position: absolute; inset: 0; width: 100%; height: 100%; max-width: none; margin: 0; display: block; overflow: hidden; pointer-events: none; }
+.an-draw[data-gl] .an-tl-pool { display: none; }
+.an-tl-pool { mix-blend-mode: multiply; }
+.an-tl-pool-0 { stop-color: var(--an-lit); stop-opacity: .5; }
+.an-tl-pool-1 { stop-color: var(--an-lit); stop-opacity: .22; }
+.an-tl-pool-2 { stop-color: var(--an-lit); stop-opacity: 0; }
+
+.an-iso-svg path, .an-iso-svg circle { vector-effect: non-scaling-stroke; }
+.an-iso-fill { fill: var(--an-paper); }
+.an-iso-shade[data-shade="0"] { fill: var(--an-shade-0); }
+.an-iso-shade[data-shade="1"] { fill: var(--an-shade-1); }
+.an-iso-shade[data-shade="2"] { fill: var(--an-shade-2); }
+.an-iso-shade[data-shade="3"] { fill: var(--an-shade-3); }
+.an-iso-top { fill: var(--an-top); }
+.an-iso-solid[data-seamless] > :is(.an-iso-shade, .an-iso-top) { stroke-width: .4; stroke-linejoin: round; }
+.an-iso-solid[data-seamless] > .an-iso-shade[data-shade="0"] { stroke: var(--an-shade-0); }
+.an-iso-solid[data-seamless] > .an-iso-shade[data-shade="1"] { stroke: var(--an-shade-1); }
+.an-iso-solid[data-seamless] > .an-iso-shade[data-shade="2"] { stroke: var(--an-shade-2); }
+.an-iso-solid[data-seamless] > .an-iso-shade[data-shade="3"] { stroke: var(--an-shade-3); }
+.an-iso-solid[data-seamless] > .an-iso-top { stroke: var(--an-top); }
+.an-iso-halo { fill: var(--shade); filter: blur(9px); opacity: var(--an-halo-on); transform: translateY(3px); }
+.an-iso-line { fill: none; stroke: var(--an-lo); stroke-width: .65px; stroke-linecap: round; stroke-linejoin: round; }
+.an-iso-line[data-tone="hi"] { stroke: var(--an-hi); }
+.an-iso-line[data-tone="mid"] { stroke: var(--an-mid); }
+.an-iso-line[data-tone="faint"] { stroke: var(--an-faint); }
+.an-iso-line[data-dotted] { stroke-dasharray: .01 3.5; stroke-width: 1; }
+.an-iso-line[data-dashed] { stroke-dasharray: 3 3; }
+.an-iso-dots circle { fill: var(--an-dot); opacity: .32; }
+.an-iso-dots[data-tone="hi"] circle { opacity: .85; }
+.an-iso-dots[data-tone="mid"] circle { opacity: .45; }
+.an-iso-dots[data-tone="lo"] circle { opacity: .22; }
+.an-iso-dots[data-tone="faint"] circle { opacity: .12; }
+.an-iso-face-text { fill: var(--an-lo); font-family: var(--mono); letter-spacing: .04em; }
+.an-tb-body { fill: var(--an-shade-2); }
+.an-tb-shine { fill: var(--an-top); }
+.an-tb-shade { fill: var(--an-shade-0); }
+.an-tl-mouth { fill: var(--an-shade-0); }
+.an-tl-over .an-tl-mouth { stroke: var(--an-lo); stroke-width: .5; }
+.an-tl-hole { opacity: 0; transition: opacity .3s ease; }
+.an-tl-hole[data-on] { opacity: 1; }
+.an-tl-sunk { fill: var(--an-mid); }
+.an-tl-glass { fill: #24262a; stroke: var(--an-hi); stroke-width: .35; }
+.an-tl-cardbox { fill: #33363b; }
+.an-tl-cardtext { fill: #efeee9; font: 600 2.2px var(--mono); letter-spacing: .02em; }
+.an-tl-bar { fill: #8f9095; }
+.an-tl-card { opacity: .08; transition: opacity .35s ease; }
+.an-tl-card[data-on] { opacity: 1; }
+.an-tl-tab { fill: var(--an-lit); opacity: 0; transition: opacity .3s ease; }
+.an-tl-tab[data-on] { opacity: 1; }
+.an-tl-led, .an-tl-lamp { fill: var(--an-faint); stroke: var(--an-lo); stroke-width: .3; transition: fill .3s ease; }
+.an-tl-led[data-on], .an-tl-lamp[data-on] { fill: var(--an-lit); stroke: var(--an-lit); }
+.an-tl-receipt { fill: var(--an-lit); opacity: 0; transition: opacity .3s ease; }
+.an-tl-receipt[data-on] { opacity: 1; }
+.an-tl-print { stroke-dasharray: 1 1; stroke-dashoffset: 1; }
+
+.an-it { transition: opacity .5s ease; }
+.an-it[data-cut] { opacity: .1; }
+.an-it:is([data-part="base"], [data-part="drives"], [data-part="printer"], [data-part="imager"], [data-part="screen"]) :is(path, circle, rect) { transition: fill .45s ease, stroke .45s ease, opacity .3s ease; }
+.an-it[data-on] { --an-hi: var(--an-lit); --an-mid: var(--an-lit-mid); --an-lo: var(--an-lit-lo); --an-dot: var(--an-lit); }
+.an-it[data-on] :is(.an-iso-top, .an-tb-shine) { fill: var(--an-lit-top); }
+.an-it[data-on] :is(.an-iso-shade, .an-tb-body) { fill: var(--an-lit-shade); }
+.an-it[data-on] [data-seamless] > .an-iso-shade { stroke: var(--an-lit-shade); }
+.an-it[data-on] [data-seamless] > .an-iso-top { stroke: var(--an-lit-top); }
+
+@media (prefers-reduced-motion: reduce) {
+  .an-stage, .an-stage *, .an-stage::before, .an-stage::after, .an-fig * { transition: none !important; }
+}

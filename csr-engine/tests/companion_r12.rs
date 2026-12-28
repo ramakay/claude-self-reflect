@@ -446,7 +446,7 @@ fn bridge_off_vendor_usage_and_room_now_labels_and_tap_to_bridge_work() {
         "{all}"
     );
     assert!(all.contains("Codex (Astra)"), "{all}");
-    assert!(all.contains("AGY (Neon)"), "{all}");
+    assert!(all.contains("agy (Neon)"), "{all}");
     assert!(
         all.contains("lead") && all.contains("worker") && all.contains("dreamer"),
         "{all}"

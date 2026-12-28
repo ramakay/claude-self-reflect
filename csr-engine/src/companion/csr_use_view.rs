@@ -8,8 +8,7 @@ use crate::companion::{array, contract, num, string};
 use serde_json::{json, Value};
 
 /// The words under the title: what the marks mean.
-pub const CAPTION: &str =
-    "M measured · E estimated, its basis given · \"not recorded\" is never 0. Each vendor in its own week; nothing is summed across vendors.";
+pub const CAPTION: &str = "M measured · E estimated · Billing windows and recent activity";
 
 fn row(label: &str, text: String) -> Row {
     Row {
@@ -28,6 +27,14 @@ fn tokens(v: &Value) -> Option<Tokens> {
 
 fn plural(n: i64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn claude_window(u: &Value) -> &'static str {
+    match u["starts"]["claude_rolling"].as_bool() {
+        Some(true) => "Claude · last 7 days",
+        Some(false) => "Claude's week",
+        None => "Claude",
+    }
 }
 
 /// Each vendor's own week as the usage page reads it: "Claude 20% · Codex 48% · Gemini unknown".
@@ -51,52 +58,105 @@ fn kicker(c: &Composition) -> String {
 }
 
 fn dreamer(u: &Value) -> Section {
+    use crate::companion::neon::routing::Lane;
     let d = &u["dreamer"];
-    let claude = &d["claude"];
-    let looks = num(&claude["looks"]) as i64;
-    let called = num(&claude["called"]) as i64;
-    let lump = num(&claude["lump_tokens"]);
-    let lump = if lump > 0. {
-        format!(
-            " · {} more as one total, not split (M)",
-            crate::companion::pyfmt::short(lump)
-        )
-    } else {
-        String::new()
+    let activity = &u["activity"];
+    let coverage = match (
+        activity["usage_recorded"].as_u64(),
+        activity["looks"]["latest"].as_u64(),
+    ) {
+        (Some(recorded), Some(looks)) => format!("{recorded}/{looks} finished look records (M)"),
+        _ => "unknown".into(),
     };
-    let claude_text = match tokens(&claude["tokens"]) {
-        Some(t) if called > 0 => format!(
-            "{}, {} called a model · {} (M){lump}",
-            plural(looks, "look", "looks"),
-            called,
-            t.words()
+    let mut rows = vec![
+        row("7d usage coverage", coverage),
+        row(
+            if u["starts"]["claude_rolling"] == true {
+                "Claude reader · last 7 days"
+            } else {
+                "Claude reader"
+            },
+            reader_usage(&d["claude"]),
         ),
-        _ if called > 0 => format!(
-            "{}, {called} called a model{lump}",
-            plural(looks, "look", "looks")
-        ),
-        _ => format!(
-            "{}, none called a model (M)",
-            plural(looks, "look", "looks")
-        ),
-    };
-    let neon = &d["neon"];
-    let neon_looks = num(&neon["looks"]) as i64;
-    let neon_text = if neon_looks == 0 {
-        "No Neon looks this Gemini week (M)".to_owned()
-    } else {
-        let t = tokens(&neon["tokens"])
-            .map(|t| format!(" · {} (M)", t.words()))
-            .unwrap_or_else(|| " · tokens not recorded".into());
-        format!("{}{t}", plural(neon_looks, "look", "looks"))
-    };
+        row("Neon on Gemini", reader_usage(&d["neon"])),
+    ];
+    let followup = &d["claude_followup"];
+    if let Some(calls) = followup["calls"].as_u64().filter(|calls| *calls > 0) {
+        let recorded = count_or_unknown(&followup["recorded"]);
+        let mut text = format!("{recorded}/{calls} calls with usage (M)");
+        if let Some(t) = Tokens::of_json(&followup["tokens"]) {
+            text.push_str(&format!(" · {}", t.words()));
+        }
+        let label = if u["starts"]["claude_rolling"] == true {
+            "Claude follow-up · last 7 days"
+        } else {
+            "Claude follow-up"
+        };
+        rows.push(row(label, text));
+    }
+    for lane in [Lane::AgyClaude, Lane::AgyGpt, Lane::CodexSol] {
+        if let Some(tally) = d["fallbacks"].get(lane.slug()) {
+            rows.push(row(lane.label(), reader_usage(tally)));
+        }
+    }
     Section {
         heading: "Dreamer".into(),
         meta: "primary role".into(),
         look: Look::Lead,
+        rows,
+    }
+}
+
+fn reader_usage(usage: &Value) -> String {
+    if usage.is_null() {
+        return "usage unknown".into();
+    }
+    let mut text = match (usage["looks"].as_u64(), usage["look_usage"].as_u64()) {
+        (Some(looks), Some(recorded)) => {
+            format!("{recorded}/{looks} finished look records with usage (M)")
+        }
+        _ => "finished look history unknown".into(),
+    };
+    if let Some(dreams) = usage["relay_usage"].as_i64().filter(|n| *n > 0) {
+        let receipts = plural(dreams, "relay dream record", "relay dream records");
+        text.push_str(&format!(" · {receipts} with usage (M)"));
+    }
+    if let Some(t) = Tokens::of_json(&usage["tokens"]) {
+        text.push_str(&format!(" · {}", t.words()));
+    }
+    if let Some(lump) = usage["lump_tokens"].as_i64().filter(|n| *n > 0) {
+        let lump = crate::companion::pyfmt::short(lump as f64);
+        text.push_str(&format!(" · {lump} tokens without breakdown"));
+    }
+    text
+}
+
+fn count_or_unknown(n: &Value) -> String {
+    n.as_u64()
+        .map_or_else(|| "unknown".into(), |n| n.to_string())
+}
+
+fn comparison(counts: &Value) -> String {
+    let latest = count_or_unknown(&counts["latest"]);
+    let previous = count_or_unknown(&counts["previous"]);
+    let change = counts["change"]
+        .as_i64()
+        .map_or_else(|| "change unknown".into(), |n| format!("change {n:+}"));
+    format!("{latest} / {previous} · {change}")
+}
+
+fn activity(u: &Value) -> Section {
+    Section {
+        heading: "Recorded activity".into(),
+        meta: "last 7d / prior 7d".into(),
+        look: Look::Plain,
         rows: vec![
-            row("Claude reader", claude_text),
-            row("Neon on Gemini", neon_text),
+            row("Finished look records", comparison(&u["activity"]["looks"])),
+            row(
+                "Distinct dreams offered",
+                comparison(&u["activity"]["dreams"]),
+            ),
+            row("Lost & Found · guessed done", comparison(&u["lost_found"])),
         ],
     }
 }
@@ -119,7 +179,7 @@ fn pane_runner() -> Section {
 fn narratives(u: &Value) -> Section {
     let rows: Vec<Row> = match u["narratives"].as_array() {
         None => vec![plain("not recorded: the database could not be read".into())],
-        Some(sites) if sites.is_empty() => vec![plain("No narrative calls this week (M)".into())],
+        Some(sites) if sites.is_empty() => vec![plain("No narrative calls recorded (M)".into())],
         Some(sites) => sites
             .iter()
             .map(|s| {
@@ -132,7 +192,7 @@ fn narratives(u: &Value) -> Section {
     };
     Section {
         heading: "Narratives".into(),
-        meta: "claude -p, Claude's week".into(),
+        meta: format!("claude -p · {}", claude_window(u)),
         look: Look::Lead,
         rows,
     }
@@ -142,8 +202,10 @@ fn compactions(u: &Value, payback: Option<f64>) -> Section {
     let k = &u["compactions"];
     let count = num(&k["count"]) as i64;
     let mut rows = vec![];
-    if count == 0 {
-        rows.push(plain("None this week (M)".into()));
+    if k["count"].is_null() {
+        rows.push(plain("Compaction history unknown".into()));
+    } else if count == 0 {
+        rows.push(plain("None recorded (M)".into()));
     } else {
         // Why each ran (ceiling, unattended, countdown); an older record that does not say is
         // left out of the breakdown, not named.
@@ -192,7 +254,7 @@ fn compactions(u: &Value, payback: Option<f64>) -> Section {
     }
     Section {
         heading: "Compactions CSR started".into(),
-        meta: "Claude's week".into(),
+        meta: claude_window(u).into(),
         look: Look::Lead,
         rows,
     }
@@ -232,7 +294,7 @@ fn injections(u: &Value) -> Section {
     }
     Section {
         heading: "Injections".into(),
-        meta: "into Claude's turns".into(),
+        meta: claude_window(u).into(),
         look: Look::Lead,
         rows,
     }
@@ -241,7 +303,7 @@ fn injections(u: &Value) -> Section {
 fn lookups(u: &Value) -> Section {
     let rows: Vec<Row> = match u["lookups"].as_array() {
         None => vec![plain("not recorded: the database could not be read".into())],
-        Some(p) if p.is_empty() => vec![plain("No lookups this week (M)".into())],
+        Some(p) if p.is_empty() => vec![plain("No lookups recorded (M)".into())],
         Some(phases) => {
             let mut rows: Vec<Row> = phases
                 .iter()
@@ -268,7 +330,7 @@ fn lookups(u: &Value) -> Section {
     };
     Section {
         heading: "Lookups".into(),
-        meta: "CSR's own searches".into(),
+        meta: format!("CSR's own searches · {}", claude_window(u)),
         look: Look::Lead,
         rows,
     }
@@ -311,15 +373,36 @@ fn routed(u: &Value) -> Section {
             )
         })
         .collect();
+    let starts = &u["starts"];
+    let unknown: Vec<_> = [
+        ("codex", "Codex"),
+        ("gemini", "Gemini"),
+        ("agy_partners", "Claude/GPT via AGY"),
+    ]
+    .into_iter()
+    .filter_map(|(key, label)| starts[key].is_null().then_some(label))
+    .collect();
     if rows.is_empty() {
-        rows.push(plain("No bridge runs in any vendor's week (M)".into()));
+        let empty = if unknown.is_empty() {
+            "No bridge runs in the reported windows (M)"
+        } else {
+            "Bridge run totals unknown"
+        };
+        rows.push(plain(empty.into()));
+    }
+    if starts.is_object() && !unknown.is_empty() {
+        rows.push(row("Weekly windows unknown", unknown.join(", ")));
     }
     rows.push(plain(
         "The user's work, launched on a lane: not Self-Reflect's overhead. Its share of each vendor's week: not measured (no vendor says how tokens map to its %).".into(),
     ));
     Section {
         heading: "Routed by CSR".into(),
-        meta: "load balancing".into(),
+        meta: if starts["claude_rolling"] == true {
+            "load balancing · Claude last 7 days".into()
+        } else {
+            "load balancing".into()
+        },
         look: Look::Lead,
         rows,
     }
@@ -349,6 +432,7 @@ pub fn view(c: &Composition) -> View {
         vec![
             dreamer(u),
             pane_runner(),
+            activity(u),
             narratives(u),
             compactions(u, payback),
             injections(u),
@@ -381,10 +465,15 @@ pub fn view(c: &Composition) -> View {
 /// The view as data, for `--json --cards` and any other pane.
 pub fn data(c: &Composition) -> Value {
     let v = view(c);
+    let u = &c.csr_cost.uses;
     json!({
         "title": TITLE,
         "kicker": v.kicker,
         "caption": v.caption,
+        "metrics": {
+            "starts": u["starts"], "dreamer": u["dreamer"],
+            "activity": u["activity"], "lost_found": u["lost_found"],
+        },
         "sections": v.sections.iter().map(|s| json!({
             "heading": s.heading,
             "meta": s.meta,

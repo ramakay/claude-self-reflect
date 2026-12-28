@@ -43,6 +43,16 @@ fn expected_marker(format: &str, payload: &str) -> String {
     )
 }
 
+fn block(data: &str) -> Value {
+    json!({"type": "image", "source": {"type": "base64", "data": data}})
+}
+
+fn check_marker(format: &str, data: &str) {
+    let line = block(data).to_string();
+    let out: Value = serde_json::from_slice(&strip_line(line.as_bytes())).unwrap();
+    assert_eq!(out["source"]["data"], expected_marker(format, data));
+}
+
 fn fake_github_token() -> String {
     format!("{}{}", "ghp_", "A".repeat(36))
 }
@@ -73,18 +83,18 @@ fn test_1_claude_image_block_keeps_structure_and_replaces_data() {
     let stripped = strip_line(line.as_bytes());
     let out_str = std::str::from_utf8(&stripped).expect("utf-8 output");
     let parsed: Value = serde_json::from_str(out_str).expect("valid JSON");
-    let block = &parsed["message"]["content"][1];
-    assert!(block["type"] == "image", "mirrored image content");
+    let stripped_block = &parsed["message"]["content"][1];
+    assert!(stripped_block["type"] == "image", "mirrored image content");
     assert!(
-        block["source"]["type"] == "base64",
+        stripped_block["source"]["type"] == "base64",
         "mirrored image content"
     );
     assert!(
-        block["source"]["media_type"] == "image/png",
+        stripped_block["source"]["media_type"] == "image/png",
         "mirrored image content"
     );
     assert!(
-        block["source"]["data"] == expected_marker("png", &png),
+        stripped_block["source"]["data"] == expected_marker("png", &png),
         "mirrored image content"
     );
 
@@ -93,22 +103,22 @@ fn test_1_claude_image_block_keeps_structure_and_replaces_data() {
     let webp = make_webp(1600);
     let wave = make_riff_wave(1600);
     let extra_line = json!({
-        "gif": gif,
-        "webp": webp,
-        "wave": wave,
+        "gif": block(&gif),
+        "webp": block(&webp),
+        "wave": block(&wave),
     })
     .to_string();
     let extra_stripped = strip_line(extra_line.as_bytes());
     let extra_parsed: Value = serde_json::from_slice(&extra_stripped).expect("valid JSON");
     assert!(
-        extra_parsed["gif"] == expected_marker("gif", &gif),
+        extra_parsed["gif"]["source"]["data"] == expected_marker("gif", &gif),
         "mirrored image content"
     );
     assert!(
-        extra_parsed["webp"] == expected_marker("webp", &webp),
+        extra_parsed["webp"]["source"]["data"] == expected_marker("webp", &webp),
         "mirrored image content"
     );
-    assert!(extra_parsed["wave"] == wave, "mirrored image content");
+    assert_eq!(extra_parsed["wave"]["source"]["data"], wave);
 }
 
 #[test]
@@ -145,9 +155,82 @@ fn test_2_codex_stringified_tool_output_jpeg_preserves_outer_and_inner_json() {
         "mirrored image content"
     );
     assert!(
-        inner_parsed["screenshot"]
-            == format!("data:image/jpeg;base64,{}", expected_marker("jpeg", &jpeg)),
+        inner_parsed["screenshot"] == format!("data:image/jpeg;base64,{jpeg}"),
         "mirrored image content"
+    );
+}
+
+#[test]
+fn image_replacement_preserves_member_names_even_if_the_marker_is_also_a_key() {
+    let image = make_jpeg(1600);
+    let marker = expected_marker("jpeg", &image);
+    let members = json!({
+        (&image): 1,
+        (&marker): 2,
+        (format!("quoted \" and escaped \\ key: {image}")): 3,
+        "image": block(&image),
+    });
+    let line = json!({"outer": &members, "embedded": format!("\t {members}\n")}).to_string();
+    let stripped = strip_line(line.as_bytes());
+    let parsed: Value = serde_json::from_slice(&stripped).unwrap();
+    let embedded: Value = serde_json::from_str(parsed["embedded"].as_str().unwrap()).unwrap();
+
+    assert_eq!(embedded, members);
+    let mut expected = members;
+    expected["image"]["source"]["data"] = json!(marker);
+    assert_eq!(parsed["outer"], expected);
+}
+
+#[test]
+fn secrets_before_and_after_structural_images_are_redacted() {
+    let _keep = KeepImagesForTest::set(false);
+    let _scrub = crate::redact::DisabledForTest::set(false);
+    let image = make_png(2048);
+    let marker = expected_marker("png", &image);
+    let before = fake_github_token();
+    let secret = "a1b2c3d4e5f6";
+    let input = json!([before, block(&image), format!("API_TOKEN={secret}")]);
+    let output = crate::mirror::scrub_lines(input.to_string().as_bytes());
+    let parsed: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(
+        parsed,
+        json!([
+            "[secret redacted: github_token]",
+            block(&marker),
+            "API_TOKEN=[secret redacted: env_secret]"
+        ])
+    );
+}
+
+#[test]
+fn opaque_values_keep_the_10_1_5_scrub_behavior() {
+    let _scrub = crate::redact::DisabledForTest::set(false);
+    let token = fake_github_token();
+    let assignment = format!("API_TOKEN=prefix.{}.suffix after", make_jpeg(1600));
+    let inner = json!({"text": assignment, "token": token, "count": 2});
+    let image = make_png(2048);
+    let row = json!({
+        "result": inner.to_string(),
+        "opaque": format!("API_TOKEN=prefix.{image}.tail after"),
+    })
+    .to_string();
+    let out = crate::mirror::scrub_lines(row.as_bytes());
+    assert_eq!(out, crate::mirror::scrub_line(row.as_bytes()).as_ref());
+    let outer: Value = serde_json::from_slice(&out).unwrap();
+    let parsed: Value = serde_json::from_str(outer["result"].as_str().unwrap()).unwrap();
+    // 10.1.5 checks assignments at line start in the decoded transcript string.
+    // An assignment inside serialized JSON is therefore outside that match.
+    assert_eq!(parsed["text"], assignment);
+    assert_eq!(parsed["token"], "[secret redacted: github_token]");
+    assert_eq!(parsed["count"], 2);
+    // 10.1.5 replaces the key pattern first. The space in its marker ends
+    // the unquoted assignment match, leaving the rest of the opaque value.
+    let (_, suffix) = image.split_once(fake_google_key().as_str()).unwrap();
+    assert_eq!(
+        outer["opaque"],
+        format!(
+            "API_TOKEN=[secret redacted: env_secret] redacted: google_api_key]{suffix}.tail after"
+        )
     );
 }
 
@@ -170,6 +253,23 @@ fn test_3_line_without_image_returns_borrowed_byte_identical() {
 }
 
 #[test]
+fn structural_replacement_preserves_all_other_bytes() {
+    let jpeg = make_jpeg(1600);
+    let uri = format!("data:image/jpeg;base64,{jpeg}");
+    let marker = expected_marker("jpeg", &jpeg);
+    let prefix = format!(
+        r#" {{ "{uri}":1, "n":1.20e+003, "n":5, "result":"\u004futput: {jpeg}", "image":"data:image/jpeg;base64,"#
+    );
+    let row = format!("{prefix}{jpeg}\" }} ");
+    let expected = format!("{prefix}{marker}\" }} ");
+    assert_eq!(strip_line(row.as_bytes()).as_ref(), expected.as_bytes());
+    let invalid = format!("{row} garbage");
+    assert!(
+        matches!(strip_line(invalid.as_bytes()), Cow::Borrowed(bytes) if bytes == invalid.as_bytes())
+    );
+}
+
+#[test]
 fn test_4_short_run_1023_and_prefix_mention_unchanged() {
     let short_png = make_png(1024)[..1023].to_owned();
     let line_1023 = json!({"data": short_png}).to_string();
@@ -183,11 +283,11 @@ fn test_4_short_run_1023_and_prefix_mention_unchanged() {
     let exact_padded = make_png(1024);
     assert_eq!(exact_padded.len(), 1024);
     assert!(exact_padded.ends_with("=="));
-    let line_1024 = json!({"data": exact_padded}).to_string();
+    let line_1024 = block(&exact_padded).to_string();
     let out_1024 = strip_line(line_1024.as_bytes());
     let parsed_1024: Value = serde_json::from_slice(&out_1024).unwrap();
     assert!(
-        parsed_1024["data"] == expected_marker("png", &exact_padded),
+        parsed_1024["source"]["data"] == expected_marker("png", &exact_padded),
         "mirrored image content"
     );
 
@@ -206,7 +306,7 @@ fn test_4_short_run_1023_and_prefix_mention_unchanged() {
 fn test_5_idempotent() {
     let png = make_png(2048);
     let jpeg = make_jpeg(1500);
-    let line = json!({"a": png, "b": jpeg}).to_string();
+    let line = json!({"a": block(&png), "b": block(&jpeg)}).to_string();
     let once = strip_line(line.as_bytes());
     assert!(matches!(once, Cow::Owned(_)));
     let twice = strip_line(once.as_ref());
@@ -366,7 +466,7 @@ fn test_10_five_mb_line_with_images_is_fast() {
     let line = json!({
         "type": "user",
         "padding": "text ".repeat(20_000),
-        "images": [img1, img2, img3, img4, img5]
+        "images": [block(&img1), block(&img2), block(&img3), block(&img4), block(&img5)]
     })
     .to_string();
     assert!(line.len() > 5 * 1024 * 1024);
@@ -469,7 +569,7 @@ fn test_11_generated_valid_json_lines_stay_valid_json() {
             );
             let inner: Value = serde_json::from_str(content[2]["content"].as_str().unwrap())
                 .expect("valid nested JSON after replacement");
-            assert!(inner["img"] == expected, "mirrored image content");
+            assert!(inner["img"] == payload, "mirrored image content");
         } else {
             assert!(
                 stripped.as_ref() == raw.as_bytes(),
@@ -493,7 +593,7 @@ fn test_11_generated_valid_json_lines_stay_valid_json() {
 }
 
 #[test]
-fn agent_transcripts_write_mirror_row_strips_codex_image_before_scrub() {
+fn agent_transcripts_write_mirror_row_scrubs_preserved_embedded_image() {
     let payload = super::fixtures::jpeg_with_key(1200);
     assert!(payload.contains(&fake_google_key()));
     let inner = json!({
@@ -519,9 +619,9 @@ fn agent_transcripts_write_mirror_row_strips_codex_image_before_scrub() {
     })
     .expect("write_mirror_row succeeds");
     let text = std::str::from_utf8(&out).expect("utf-8");
-    assert!(!text.contains("secret redacted"));
-    let expected = expected_marker("jpeg", &payload);
-    assert!(text.contains(&expected));
+    let expected = payload.replace(&fake_google_key(), "[secret redacted: google_api_key]");
+    assert!(!text.contains(&fake_google_key()));
+    assert!(!text.contains("[image omitted"));
 
     let parsed_outer: Value = serde_json::from_str(text.trim_end()).expect("valid outer JSON");
     let inner_str = parsed_outer["message"]["content"][0]["content"]
@@ -589,6 +689,7 @@ fn long_base64_with_invalid_image_headers_is_preserved() {
 
 #[test]
 fn padded_one_pixel_images_use_the_existing_marker() {
+    check_marker("gif", GIF);
     for (format, payload) in [
         ("jpeg", make_jpeg(1200)),
         ("png", make_png(1200)),
@@ -599,11 +700,7 @@ fn padded_one_pixel_images_use_the_existing_marker() {
         ("gif", large_gif(GIF, 1200)),
         ("webp", make_webp(1200)),
     ] {
-        let marker = expected_marker(format, &payload);
-        assert!(
-            strip_line(payload.as_bytes()).as_ref() == marker.as_bytes(),
-            "mirrored image content"
-        );
+        check_marker(format, &payload);
     }
 }
 
@@ -618,7 +715,8 @@ fn one_pixel_jpeg_with_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
 
 fn assert_borrowed_run(run: &str) {
     assert!(run.len() >= 1024);
-    assert!(matches!(strip_line(run.as_bytes()), Cow::Borrowed(bytes) if bytes == run.as_bytes()));
+    let row = block(run).to_string();
+    assert!(matches!(strip_line(row.as_bytes()), Cow::Borrowed(bytes) if bytes == row.as_bytes()));
 }
 
 #[test]
@@ -645,10 +743,7 @@ fn jpeg_first_segments_require_a_complete_image() {
     ] {
         let mut bytes = jpeg_with_comments(&first, 900);
         let run = STANDARD.encode(&bytes);
-        assert!(
-            strip_line(run.as_bytes()).as_ref() == expected_marker("jpeg", &run).as_bytes(),
-            "mirrored image content"
-        );
+        check_marker("jpeg", &run);
         assert_borrowed_run(&STANDARD.encode(&bytes[..bytes.len() - 1]));
         bytes.push(0);
         assert_borrowed_run(&STANDARD.encode(&bytes));
@@ -666,10 +761,7 @@ fn jpeg_app_length_must_land_on_the_next_marker() {
     ] {
         let mut bytes = jpeg_with_comments(&one_pixel_jpeg_with_segment(marker, data), 900);
         let payload = STANDARD.encode(&bytes);
-        assert!(
-            strip_line(payload.as_bytes()).as_ref() == expected_marker("jpeg", &payload).as_bytes(),
-            "mirrored image content"
-        );
+        check_marker("jpeg", &payload);
         bytes[4..6].copy_from_slice(&(min_len - 1).to_be_bytes());
         assert_borrowed_run(&STANDARD.encode(bytes));
 
@@ -677,10 +769,7 @@ fn jpeg_app_length_must_land_on_the_next_marker() {
         let prefix = &data[..usize::from(min_len - 3)];
         let short = one_pixel_jpeg_with_segment(marker, prefix);
         let run = STANDARD.encode(jpeg_with_comments(&short, 900));
-        assert!(
-            strip_line(run.as_bytes()).as_ref() == expected_marker("jpeg", &run).as_bytes(),
-            "mirrored image content"
-        );
+        check_marker("jpeg", &run);
     }
 }
 
@@ -710,10 +799,7 @@ fn incomplete_runs_from_transcripts_stay_borrowed() {
 }
 
 fn check_complete_and_damaged(format: &str, run: String, length_byte: usize) {
-    assert!(
-        strip_line(run.as_bytes()).as_ref() == expected_marker(format, &run).as_bytes(),
-        "mirrored image content"
-    );
+    check_marker(format, &run);
     let mut bytes = STANDARD.decode(&run).unwrap();
     let truncated = STANDARD.encode(&bytes[..bytes.len() - 10]);
     bytes[length_byte] ^= 0x80;
@@ -733,7 +819,8 @@ fn check_complete_and_damaged(format: &str, run: String, length_byte: usize) {
         ("trailing byte", suffix),
     ] {
         assert!(value.len() >= 1024);
-        if !matches!(strip_line(value.as_bytes()), Cow::Borrowed(b) if b == value.as_bytes()) {
+        let row = block(&value).to_string();
+        if !matches!(strip_line(row.as_bytes()), Cow::Borrowed(b) if b == row.as_bytes()) {
             replaced.push(case);
         }
     }
@@ -766,17 +853,15 @@ fn incomplete_webp() {
 fn incomplete_run_next_to_complete_image() {
     let png = make_png(2400);
     let bad = &png[..2000];
+    let good = block(&png);
+    let marked = block(&expected_marker("png", &png));
+    let bad = block(bad);
     for (line, expected) in [
-        (
-            format!("{png},{bad}"),
-            format!("{},{bad}", expected_marker("png", &png)),
-        ),
-        (
-            format!("{bad},{png}"),
-            format!("{bad},{}", expected_marker("png", &png)),
-        ),
+        (json!([good, bad]), json!([marked, bad])),
+        (json!([bad, good]), json!([bad, marked])),
     ] {
-        assert!(strip_line(line.as_bytes()).as_ref() == expected.as_bytes());
+        let out: Value = serde_json::from_slice(&strip_line(line.to_string().as_bytes())).unwrap();
+        assert_eq!(out, expected);
     }
 }
 
@@ -885,7 +970,7 @@ fn twenty_mb_image_cost() {
         .stdin
         .take()
         .unwrap()
-        .write_all(STANDARD.encode(png).as_bytes())
+        .write_all(block(&STANDARD.encode(png)).to_string().as_bytes())
         .unwrap();
     assert!(child.wait().unwrap().success());
 }

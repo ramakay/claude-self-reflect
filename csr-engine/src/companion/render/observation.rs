@@ -186,6 +186,7 @@ pub(super) fn overlap(a: &EventKey, b: &EventKey) -> f64 {
 /// One item, in full.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Detail {
+    pub can_make_goal: bool,
     /// The "Same page?" card: its message is the primary action.
     pub same_page: bool,
     pub card: ObsCard,
@@ -451,6 +452,7 @@ pub fn detail_for(items: &[Value], at: PopupAt, viewer: Provider) -> Option<Deta
         ObsCard::Handed => crate::companion::handed::title_for(viewer),
         // The Team sheet rides the Bridge popup: its own title, and `c` copies the roster.
         ObsCard::Bridge if item["kind"] == "team" => "Team".to_owned(),
+        ObsCard::Bridge if item["kind"] == "goals" => super::goals::TITLE.to_owned(),
         ObsCard::Bridge if item["kind"] == "stands" => crate::companion::stands::TITLE.to_owned(),
         card => card.title().to_owned(),
     };
@@ -477,6 +479,9 @@ pub fn detail_for(items: &[Value], at: PopupAt, viewer: Provider) -> Option<Deta
         line
     };
     Some(Detail {
+        can_make_goal: at.card == ObsCard::Bridge
+            && matches!(item["kind"].as_str(), Some("decision" | "task" | "ask"))
+            && item["id"].as_str().is_some_and(|id| id.starts_with("b1_")),
         same_page: item["same_page"] == true,
         card: at.card,
         viewer,
@@ -586,6 +591,23 @@ pub fn rows(d: &Detail, cols: usize) -> Vec<String> {
 /// The keys the popup answers to, as the footer lists them: an observation item can also be sent
 /// to Claude or dismissed, a shortened row in full only copied.
 pub fn footer_keys(d: Option<&Detail>) -> Vec<(&'static str, &'static str)> {
+    if let Some(goal) = d.filter(|d| d.heading == super::goals::TITLE) {
+        return match goal.line.as_str() {
+            "Edit" => vec![("enter", "save"), ("esc", "cancel")],
+            "Actions" | "Sources" => vec![
+                ("up", "prev"),
+                ("down", "next"),
+                ("enter", "use"),
+                ("esc", "back"),
+            ],
+            _ => vec![
+                ("up", "prev"),
+                ("down", "next"),
+                ("enter", "actions"),
+                ("esc", "back"),
+            ],
+        };
+    }
     if d.is_some_and(|d| d.card == ObsCard::Handed) {
         return vec![
             ("r", "resume"),
@@ -602,6 +624,9 @@ pub fn footer_keys(d: Option<&Detail>) -> Vec<(&'static str, &'static str)> {
             .bridge_recipient
             .map_or_else(Vec::new, |p| bridge_action_keys(p).to_vec());
         keys.extend([("c", "copy"), ("j/k", "scroll"), ("esc", "close")]);
+        if bridge.can_make_goal {
+            keys.insert(0, ("m", "make goal"));
+        }
         return keys;
     }
     if d.is_some_and(|d| d.same_page) {
@@ -803,6 +828,9 @@ fn items(f: &Fonts, text: &str, st: St, w: f32, max: usize) -> Vec<String> {
 /// The keys the picture's popup shows as buttons, in the short words that fit the popup's width
 /// at the action size. The text popup's footer keeps `footer_keys`.
 pub fn cta_keys(d: Option<&Detail>) -> Vec<(&'static str, &'static str)> {
+    if d.is_some_and(|d| d.heading == super::goals::TITLE) {
+        return footer_keys(d);
+    }
     if d.is_some_and(|d| d.stands.is_some()) {
         return vec![("esc", "back"), ("T", "team"), ("c", "copy")];
     }
@@ -813,6 +841,9 @@ pub fn cta_keys(d: Option<&Detail>) -> Vec<(&'static str, &'static str)> {
                 .and_then(|d| d.bridge_recipient)
                 .map_or_else(Vec::new, |p| bridge_action_keys(p).to_vec());
             keys.extend([("c", "copy"), ("g", "back"), ("esc", "close")]);
+            if d.is_some_and(|d| d.can_make_goal) {
+                keys.insert(0, ("m", "make goal"));
+            }
             keys
         }
         Some(ObsCard::Lost) => vec![
@@ -1245,7 +1276,12 @@ const DOT_BODY: f32 = 20.;
 const DOT_CAPTION: f32 = 16.;
 
 /// The popup's scrolling rows, wrapped to the panel's text width.
-fn handed_rows(f: &Fonts, v: &crate::companion::handed::View, t: &Tokens) -> Vec<HRow> {
+fn handed_rows(
+    f: &Fonts,
+    v: &crate::companion::handed::View,
+    t: &Tokens,
+    detail: &Detail,
+) -> Vec<HRow> {
     use crate::companion::handed::Look;
     let (body, caption, code) = (
         sans(POP_BODY_SIZE, t.regular),
@@ -1255,7 +1291,19 @@ fn handed_rows(f: &Fonts, v: &crate::companion::handed::View, t: &Tokens) -> Vec
     let mut rows = vec![];
     for section in &v.sections {
         rows.push(HRow::Rule);
-        rows.push(HRow::Heading(section.heading.clone(), section.meta.clone()));
+        // Use the same font and line breaks in both the scroll plan and the paint pass.
+        if cfg!(feature = "rune-native")
+            && detail.heading == super::goals::TITLE
+            && section.meta.is_empty()
+            && std::env::var("CSR_COMPANION_RENDERER").as_deref() == Ok("rune-v3-test")
+        {
+            let style = sans(POP_CAPTION_SIZE, t.medium);
+            for line in lines_of(f, &section.heading, style, TEXT_W, usize::MAX) {
+                rows.push(HRow::Heading(line, String::new()));
+            }
+        } else {
+            rows.push(HRow::Heading(section.heading.clone(), section.meta.clone()));
+        }
         for r in &section.rows {
             let (st, small, is_mono, indent, dot) = match section.look {
                 Look::Lead | Look::Plain => (body, false, false, 0., None),
@@ -1313,11 +1361,14 @@ struct HandedPlan {
     shown: usize,
     max_scroll: usize,
 }
-const HANDED_HEAD_H: f32 = POP_TITLE_LINE + 2. * POP_CAPTION_LINE + S2;
 fn handed_plan(rows: &[HRow], d: &Detail, height: f32, scroll: usize) -> HandedPlan {
     let room = height - 2. * M;
     let foot = foot_h(d);
-    let chrome = P + HANDED_HEAD_H + S3 + foot + P;
+    let header_lines = d.handed.as_ref().map_or(0, |(v, _)| {
+        usize::from(!v.kicker.is_empty()) + usize::from(!v.caption.is_empty())
+    });
+    let head = POP_TITLE_LINE + header_lines as f32 * POP_CAPTION_LINE + S2;
+    let chrome = P + head + S3 + foot + P;
     let total: f32 = rows.iter().map(hrow_h).sum();
     let h = (chrome + total).min(room);
     let view = h - chrome;
@@ -1353,7 +1404,7 @@ pub fn handed_scroll_max(f: &Fonts, d: &Detail, height: f32, t: &Tokens) -> usiz
         return 0;
     }
     d.handed.as_ref().map_or(0, |(v, _)| {
-        handed_plan(&handed_rows(f, v, t), d, height, 0).max_scroll
+        handed_plan(&handed_rows(f, v, t, d), d, height, 0).max_scroll
     })
 }
 
@@ -1371,7 +1422,7 @@ fn overlay_handed(
     let Some((view, scroll)) = d.handed.as_ref() else {
         return (vec![], 0);
     };
-    let rows = handed_rows(f, view, t);
+    let rows = handed_rows(f, view, t, d);
     let plan = handed_plan(&rows, d, height, *scroll);
     let y = float_panel(canvas, plan.h, height, height, t);
     let title = serif(POP_TITLE_SIZE, t.bold);
@@ -1395,28 +1446,24 @@ fn overlay_handed(
         A::L,
     );
     cursor += POP_TITLE_LINE;
-    let kicker = one_line(f, &view.kicker, cap_med, TEXT_W);
-    canvas.text(
-        f,
-        &kicker,
-        TEXT_X,
-        centred(f, cap_med, cursor, POP_CAPTION_LINE),
-        cap_med,
-        t.dream,
-        A::L,
-    );
-    cursor += POP_CAPTION_LINE;
-    let caption = one_line(f, &view.caption, cap, TEXT_W);
-    canvas.text(
-        f,
-        &caption,
-        TEXT_X,
-        centred(f, cap, cursor, POP_CAPTION_LINE),
-        cap,
-        t.quiet,
-        A::L,
-    );
-    cursor += POP_CAPTION_LINE + S2;
+    for (text, style, ink) in [
+        (view.kicker.as_str(), cap_med, t.dream),
+        (view.caption.as_ref(), cap, t.quiet),
+    ] {
+        if !text.is_empty() {
+            canvas.text(
+                f,
+                &one_line(f, text, style, TEXT_W),
+                TEXT_X,
+                centred(f, style, cursor, POP_CAPTION_LINE),
+                style,
+                ink,
+                A::L,
+            );
+            cursor += POP_CAPTION_LINE;
+        }
+    }
+    cursor += S2;
     for r in &rows[plan.first..plan.first + plan.shown] {
         match r {
             HRow::Rule => canvas.hair(TEXT_X, cursor + S3 / 2., TEXT_W, t.hair),

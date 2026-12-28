@@ -23,8 +23,9 @@
 //!    CSR's own recall output (`csr_reflect_on_past`, a results header) is a
 //!    printed tool response, not content, and leaves the pool.
 //!
-//! The verdict is read once per session per process (with a short TTL so a
-//! live session is re-read) and cached, so the warm path costs a map lookup.
+//! The verdict is read once per session per process and cached, so the warm path
+//! costs a map lookup. A session that is written to is read again, ten minutes
+//! after its verdict at the earliest.
 //! `CSR_NO_SYNTHETIC_FILTER=1` turns the filter off.
 
 use std::collections::{HashMap, HashSet};
@@ -35,8 +36,13 @@ use crate::provenance::Speaker;
 use crate::storage::queries::EvalScanRow;
 use crate::storage::Storage;
 
-/// A session verdict is re-read after this long, so a session that is still
-/// being written is not judged on a stale prefix forever.
+#[path = "synthetic_held.rs"]
+mod held;
+use held::Held;
+
+/// After this long a session verdict is checked, so a session that is still
+/// being written is not judged on a stale prefix forever: when a chunk of it was
+/// written since, it is read again.
 const VERDICT_TTL: Duration = Duration::from_secs(600);
 /// Cache size bound; the map is cleared when it grows past this.
 const CACHE_CAP: usize = 20_000;
@@ -244,7 +250,8 @@ pub(crate) fn dropped_by(verdict: &SessionVerdict, chunk: &ChunkRef) -> bool {
     }
 }
 
-type Cache = Mutex<HashMap<String, (Instant, Arc<SessionVerdict>)>>;
+type StoreVerdicts = HashMap<String, Held>;
+type Cache = Mutex<HashMap<u64, StoreVerdicts>>;
 
 fn cache() -> &'static Cache {
     static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -283,6 +290,25 @@ fn synthetic_ids_if(enabled: bool, storage: &Storage, candidates: &[ChunkRef]) -
     dropped
 }
 
+/// The chunk ids of printed tool output in each of `conversations` that has
+/// any, for a caller whose rows are not chunks. Empty when the filter is off.
+pub(crate) fn printed_outputs(
+    storage: &Storage,
+    conversations: &[&str],
+) -> HashMap<String, HashSet<String>> {
+    if !filter_enabled() {
+        return HashMap::new();
+    }
+    let mut distinct = conversations.to_vec();
+    distinct.sort_unstable();
+    distinct.dedup();
+    session_verdicts(storage, &distinct)
+        .into_iter()
+        .filter(|(_, verdict)| !verdict.output_ids.is_empty())
+        .map(|(conversation, verdict)| (conversation.to_owned(), verdict.output_ids.clone()))
+        .collect()
+}
+
 /// Judge `conversations` into the process cache ahead of the filter that will
 /// ask for them. Nothing is returned and nothing is decided here.
 pub(crate) fn prefetch_verdicts(storage: &Storage, conversations: &[&str]) {
@@ -290,24 +316,56 @@ pub(crate) fn prefetch_verdicts(storage: &Storage, conversations: &[&str]) {
 }
 
 /// The verdict of each of `conversations`: from the process cache while it is
-/// fresh, the rest from one batched scan (cached on the way out).
+/// fresh or no chunk of the session was written since, the rest from one batched
+/// scan (cached on the way out).
 fn session_verdicts<'a>(
     storage: &Storage,
     conversations: &[&'a str],
 ) -> HashMap<&'a str, Arc<SessionVerdict>> {
+    session_verdicts_for(storage, conversations, VERDICT_TTL)
+}
+
+fn session_verdicts_for<'a>(
+    storage: &Storage,
+    conversations: &[&'a str],
+    fresh_for: Duration,
+) -> HashMap<&'a str, Arc<SessionVerdict>> {
     let mut verdicts: HashMap<&'a str, Arc<SessionVerdict>> = HashMap::new();
-    let mut uncached: Vec<String> = Vec::new();
+    let mut old: Vec<(&'a str, Held)> = Vec::new();
+    let identity = storage.cache_identity();
     {
         let held = cache().lock().unwrap_or_else(|e| e.into_inner());
+        let entries = held.get(&identity);
         for &conversation in conversations {
-            match held.get(conversation) {
-                Some((at, verdict)) if at.elapsed() < VERDICT_TTL => {
-                    verdicts.insert(conversation, Arc::clone(verdict));
+            match entries.and_then(|entries| entries.get(conversation)) {
+                Some(kept) if kept.at.elapsed() < fresh_for => {
+                    verdicts.insert(conversation, Arc::clone(&kept.verdict));
                 }
-                _ => uncached.push(conversation.to_string()),
+                Some(kept) => old.push((conversation, kept.clone())),
+                None => {}
             }
         }
     }
+    // The end of the log before anything is read: what comes after it is not in.
+    let missing = |verdicts: &HashMap<&str, _>| {
+        let missing = conversations.iter().filter(|c| !verdicts.contains_key(**c));
+        missing.map(|c| (*c).to_owned()).collect::<Vec<String>>()
+    };
+    let log_end = if missing(&verdicts).is_empty() {
+        None
+    } else {
+        held::end(storage)
+    };
+    let still = held::still(storage, &old, log_end);
+    if !still.is_empty() {
+        let mut held = cache().lock().unwrap_or_else(|e| e.into_inner());
+        let entries = held.entry(identity).or_default();
+        for (conversation, kept) in still {
+            verdicts.insert(conversation, Arc::clone(&kept.verdict));
+            entries.insert(conversation.to_string(), kept);
+        }
+    }
+    let uncached = missing(&verdicts);
     crate::mcp::stage_timing::count(
         "synthetic_cache_hits",
         (conversations.len() - uncached.len()) as u64,
@@ -329,7 +387,7 @@ fn session_verdicts<'a>(
     let scan_ok = scan.is_ok();
     let mut scanned = scan.unwrap_or_default();
     let mut held = cache().lock().unwrap_or_else(|e| e.into_inner());
-    if scan_ok && held.len() + uncached.len() >= CACHE_CAP {
+    if scan_ok && held.values().map(HashMap::len).sum::<usize>() + uncached.len() >= CACHE_CAP {
         held.clear();
     }
     for &conversation in conversations {
@@ -341,9 +399,9 @@ fn session_verdicts<'a>(
         judged.parent = parent_of(&rows, conversation);
         let verdict = Arc::new(judged);
         if scan_ok {
-            held.insert(
+            held.entry(identity).or_default().insert(
                 conversation.to_string(),
-                (Instant::now(), Arc::clone(&verdict)),
+                Held::new(Arc::clone(&verdict), log_end),
             );
         }
         verdicts.insert(conversation, verdict);
@@ -616,6 +674,45 @@ mod tests {
         shape
     }
 
+    /// The recall probe asks again after hours. Only a session that was written to is
+    /// read again, and its new verdict is the one a first look gives.
+    #[test]
+    fn a_verdict_holds_until_its_session_is_written_to() {
+        let (_dir, storage, ids) = lane_scan_fixture();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let later = |ids: &[&str]| {
+            let verdicts = session_verdicts_for(&storage, ids, Duration::ZERO);
+            let rigs = verdicts.iter().filter(|(_, v)| v.eval_session);
+            let mut rigs: Vec<String> = rigs.map(|(id, _)| (*id).to_owned()).collect();
+            rigs.sort();
+            rigs
+        };
+        let first = later(&ids);
+        assert_eq!(first.len(), 8);
+        // Words changed behind the log's back show who reads the text again.
+        let quiet = |id: &str| {
+            let change = "UPDATE chunks SET content = 'nothing' WHERE conversation_id = ?1";
+            let run = |conn: &rusqlite::Connection| Ok(conn.execute(change, [id])?);
+            assert_eq!(storage.with_connection(run).unwrap(), 6);
+        };
+        quiet("rig-0");
+        quiet("rig-1");
+        assert_eq!(later(&ids), first, "nobody was read again");
+        // One chunk of one session is written again in its place.
+        put(&storage, "rig-0", 5, Speaker::Assistant, "done");
+        assert_eq!(later(&ids), first[1..], "the one that was written to");
+        assert_eq!(later(&ids), first[1..]);
+        // A session that turns into a rig is one at the next look.
+        for seq in 0..8 {
+            let bench = "[Bash: csr-engine bench --probe --db-path /x/.testbed/db]";
+            put(&storage, "plain-0", seq, Speaker::Assistant, bench);
+        }
+        assert!(later(&ids).contains(&"plain-0".to_owned()));
+        // A chunk that is gone does not say whose it was: all are read again.
+        storage.delete_chunks_for_conversation("plain-1").unwrap();
+        assert!(!later(&ids).contains(&"rig-1".to_owned()));
+    }
+
     #[test]
     fn a_failed_scan_lane_reads_the_whole_set_serially() {
         let (_dir, storage, ids) = lane_scan_fixture();
@@ -723,6 +820,34 @@ mod tests {
         let candidates = refs(&storage, "failscan-rig", 6);
         let dropped = synthetic_ids_if(true, &storage, &candidates);
         assert_eq!(dropped.len(), 6, "{dropped:?}");
+    }
+
+    #[test]
+    fn synthetic_verdicts_do_not_cross_stores_with_the_same_session_id() {
+        let first = Storage::open_memory().unwrap();
+        let second = Storage::open_memory().unwrap();
+        let session = "same-id-different-store";
+        for seq in 0..6 {
+            put(
+                &first,
+                session,
+                seq,
+                Speaker::Assistant,
+                "[Bash: csr-engine bench --probe --db-path /x/.testbed/db]",
+            );
+            put(
+                &second,
+                session,
+                seq,
+                Speaker::Assistant,
+                "ordinary discussion",
+            );
+        }
+        let evaluated = refs(&first, session, 6);
+        let ordinary = refs(&second, session, 6);
+        assert_eq!(synthetic_ids_if(true, &first, &evaluated).len(), 6);
+        assert!(synthetic_ids_if(true, &second, &ordinary).is_empty());
+        assert_eq!(synthetic_ids_if(true, &first, &evaluated).len(), 6);
     }
 
     #[test]

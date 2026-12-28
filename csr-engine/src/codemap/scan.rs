@@ -143,54 +143,6 @@ pub struct PathScanReport {
     pub ms: u64,
 }
 
-/// Test-only seam: a closure run on the scanning thread between reading a
-/// view's files and writing them, so a test can interleave an edit and a
-/// partial rescan at exactly that point. Thread-local, so parallel tests that
-/// scan do not see each other's hook.
-#[cfg(test)]
-pub(super) mod test_hooks {
-    use std::cell::{Cell, RefCell};
-
-    type Hook = Box<dyn Fn()>;
-
-    thread_local! {
-        static AFTER_COLLECT: RefCell<Option<Hook>> = const { RefCell::new(None) };
-        // (files returned, entries visited, stopped) of the last full-scan
-        // untracked walk on this thread.
-        static LAST_WALK: Cell<Option<(usize, usize, bool)>> = const { Cell::new(None) };
-        // Paths `expand_dir_events` asked `lstat` about, in order.
-        static LSTATS: RefCell<Vec<std::path::PathBuf>> = const { RefCell::new(Vec::new()) };
-    }
-
-    pub(super) fn record_lstat(path: &std::path::Path) {
-        LSTATS.with(|l| l.borrow_mut().push(path.to_path_buf()));
-    }
-
-    pub(crate) fn take_lstats() -> Vec<std::path::PathBuf> {
-        LSTATS.with(|l| std::mem::take(&mut *l.borrow_mut()))
-    }
-
-    pub(super) fn record_walk(files: usize, visited: usize, stopped: bool) {
-        LAST_WALK.with(|w| w.set(Some((files, visited, stopped))));
-    }
-
-    pub(crate) fn last_walk() -> Option<(usize, usize, bool)> {
-        LAST_WALK.with(Cell::get)
-    }
-
-    pub(crate) fn set_after_collect(hook: impl Fn() + 'static) {
-        AFTER_COLLECT.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
-    }
-
-    pub(super) fn after_collect() {
-        AFTER_COLLECT.with(|h| {
-            if let Some(f) = h.borrow().as_ref() {
-                f();
-            }
-        });
-    }
-}
-
 // ---- caps and file facts ----------------------------------------------------
 
 /// True when a repo-relative '/'-separated path is a scannable code file: a code
@@ -1482,4 +1434,52 @@ fn rescan_view_paths(
     report.defs_written += outcome.defs_written;
     report.gc_blobs += outcome.gc_blobs;
     Ok(())
+}
+
+/// Test-only seam: a closure run on the scanning thread between reading a
+/// view's files and writing them, so a test can interleave an edit and a
+/// partial rescan at exactly that point. Thread-local, so parallel tests that
+/// scan do not see each other's hook.
+#[cfg(test)]
+pub(super) mod test_hooks {
+    use std::cell::{Cell, RefCell};
+
+    type Hook = Box<dyn Fn()>;
+
+    thread_local! {
+        static AFTER_COLLECT: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        // (files returned, entries visited, stopped) of the last full-scan
+        // untracked walk on this thread.
+        static LAST_WALK: Cell<Option<(usize, usize, bool)>> = const { Cell::new(None) };
+        // Paths `expand_dir_events` asked `lstat` about, in order.
+        static LSTATS: RefCell<Vec<std::path::PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record_lstat(path: &std::path::Path) {
+        LSTATS.with(|l| l.borrow_mut().push(path.to_path_buf()));
+    }
+
+    pub(crate) fn take_lstats() -> Vec<std::path::PathBuf> {
+        LSTATS.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
+
+    pub(super) fn record_walk(files: usize, visited: usize, stopped: bool) {
+        LAST_WALK.with(|w| w.set(Some((files, visited, stopped))));
+    }
+
+    pub(crate) fn last_walk() -> Option<(usize, usize, bool)> {
+        LAST_WALK.with(Cell::get)
+    }
+
+    pub(crate) fn set_after_collect(hook: impl Fn() + 'static) {
+        AFTER_COLLECT.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn after_collect() {
+        AFTER_COLLECT.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f();
+            }
+        });
+    }
 }

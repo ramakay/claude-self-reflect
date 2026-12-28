@@ -6,10 +6,12 @@ pub mod coedit_backfill;
 pub mod contamination;
 pub mod dream_marker;
 pub mod entrypoint_backfill;
+mod harness_rows;
 pub(crate) mod legacy_resume;
 pub mod memory_registry;
 pub mod plans;
 pub mod provenance_backfill;
+mod provenance_due;
 mod provenance_matcher;
 pub(crate) mod queued_prompts;
 pub mod registry;
@@ -25,6 +27,9 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use uuid::Uuid;
 
+pub(crate) use harness_rows::{classify_message_author, SKILL_BODIES_SUPPRESSED_KEY};
+use harness_rows::{is_harness_written_row, is_meta_row, RowText, SkillBodyCut};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConversationAttribution {
     pub project_name: String,
@@ -36,8 +41,7 @@ pub(crate) struct ConversationAttribution {
 static PRIVATE_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?si)<private>.*?</private>").unwrap());
 
-/// Single tool-use marker token produced by `extract_tool_context`:
-/// `[Word]` or `[Word: detail]` (detail may contain spaces, never brackets).
+/// Tool marker from `extract_tool_context`: `[Word]` or `[Word: detail]` (no brackets in detail).
 static TOOL_MARKER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[[A-Za-z0-9_]+(?::[^\[\]]*)?\]").unwrap());
 
@@ -109,6 +113,8 @@ struct MessageEvidence {
 pub(crate) struct CsrSuppressionStats {
     pub csr_tool_blocks_suppressed: usize,
     pub csr_hook_wrappers_scrubbed: usize,
+    /// Loaded skill bodies kept out of the index (`harness_rows`).
+    pub skill_bodies_suppressed: usize,
     /// Credentials redacted from the text, per kind. Counts only, never values.
     pub secrets: crate::redact::SecretCounts,
 }
@@ -124,6 +130,8 @@ struct CsrMessageSanitizer {
     /// Codex code-mode scripts that call a CSR tool among other work. Their
     /// output keeps every line except a printed CSR result.
     csr_mixed_script_ids: HashSet<String>,
+    /// Skill tool calls whose own result line is in the transcript.
+    skill_launches: HashSet<String>,
     stats: CsrSuppressionStats,
 }
 
@@ -134,6 +142,7 @@ impl CsrMessageSanitizer {
             derived: false,
             suppressed_tool_use_ids: HashSet::new(),
             csr_mixed_script_ids: HashSet::new(),
+            skill_launches: HashSet::new(),
             stats: CsrSuppressionStats::default(),
         }
     }
@@ -796,8 +805,10 @@ fn parse_jsonl_reader_resuming<R: BufRead>(
             last_timestamp = Some(ts.to_string());
         }
 
-        // Capture first user message as fallback summary (what the user was trying to do)
-        if first_user_message.is_none() && (msg_type == "user" || msg_type == "human") {
+        // Capture first user message as fallback summary (what the user was trying to do).
+        // A row the harness wrote is not what anybody was trying to do.
+        let typed_row = (msg_type == "user" || msg_type == "human") && !is_meta_row(&parsed);
+        if first_user_message.is_none() && typed_row {
             let raw_text = extract_message_text(&parsed);
             // A pasted handoff draft or dream card is CSR's prose, not what the
             // person was trying to do: cut it before the preview, and judge
@@ -827,6 +838,8 @@ fn parse_jsonl_reader_resuming<R: BufRead>(
         if !text.trim().is_empty() {
             let channel = if msg_type == "assistant" {
                 "assistant_message"
+            } else if is_meta_row(&parsed) {
+                crate::provenance::HARNESS_CHANNEL
             } else {
                 "user_message"
             };
@@ -1067,7 +1080,15 @@ fn chunk_message_core_with_evidence(
         .enumerate()
     {
         let source = message_evidence.and_then(|all| all.get(message_index));
-        if message.len() > CHUNK_CHAR_BUDGET {
+        // A row the harness wrote is cut as a chunk of its own: its floor must
+        // not lower a typed prompt's, and a prompt's must not cover it.
+        let alone = source.is_some_and(|evidence| {
+            evidence
+                .parts
+                .iter()
+                .any(|part| part.event.channel == crate::provenance::HARNESS_CHANNEL)
+        });
+        if message.len() > CHUNK_CHAR_BUDGET || alone {
             if !buffer.is_empty() {
                 push_chunk(
                     first_chunk,
@@ -1590,22 +1611,31 @@ fn sanitize_message_for_search(
         .and_then(|value| value.as_str())
         .map(str::to_owned);
     let scrub_wrappers = matches!(msg_type.as_deref(), Some("user" | "human"));
+    let mut skill = SkillBodyCut::begin(message, scrub_wrappers, &mut sanitizer.skill_launches);
     let text = if scrub_wrappers && is_harness_written_row(message) {
         RowText::Drop
     } else {
         RowText::Keep { scrub_wrappers }
     };
 
-    if let Some(content) = message
-        .get_mut("message")
-        .and_then(|value| value.get_mut("content"))
-    {
+    // A row can hold content in two places. Both are sanitized, so no raw copy
+    // is left beside the one the extractor reads. Only the first place that
+    // holds a value, in the extractor's order, is counted: the other gets the
+    // counts put back. A skill body is counted once a row, outside of that.
+    let read_nested = harness_rows::reads_nested_content(message);
+    let mut counted = None;
+    for nested in [read_nested, !read_nested] {
+        let Some(content) = harness_rows::content_place(message, nested) else {
+            continue;
+        };
         sanitize_content(content, text, sanitizer);
+        skill.cut(content, nested == read_nested);
         redact_content_secrets(content, &mut sanitizer.stats.secrets);
-    } else if let Some(content) = message.get_mut("content") {
-        sanitize_content(content, text, sanitizer);
-        redact_content_secrets(content, &mut sanitizer.stats.secrets);
+        if counted.is_some() || !content.is_null() {
+            sanitizer.stats = *counted.get_or_insert(sanitizer.stats);
+        }
     }
+    sanitizer.stats.skill_bodies_suppressed += skill.count();
 }
 
 /// Redact credentials from every string in a message's content: prose, tool
@@ -1657,31 +1687,6 @@ fn redact_content_secrets(value: &mut serde_json::Value, counts: &mut crate::red
         }
         _ => {}
     }
-}
-
-/// What the sanitizer does with a row's prose. Tool blocks are judged on their own.
-#[derive(Clone, Copy)]
-enum RowText {
-    Keep {
-        scrub_wrappers: bool,
-    },
-    /// The harness wrote this row into the user channel; nobody typed it.
-    Drop,
-}
-
-/// Rows Claude Code writes into the user channel itself: task notifications,
-/// messages from peer sessions, idle notices. Indexed as prose they came back as
-/// the owner's own history. A coordinator's message to a subagent
-/// (`origin.kind == "coordinator"`) is a real instruction and stays.
-fn is_harness_written_row(message: &serde_json::Value) -> bool {
-    let prompt_source = message
-        .get("promptSource")
-        .and_then(serde_json::Value::as_str);
-    let origin = message
-        .get("origin")
-        .and_then(|origin| origin.get("kind"))
-        .and_then(serde_json::Value::as_str);
-    prompt_source == Some("system") || matches!(origin, Some("task-notification" | "peer"))
 }
 
 fn sanitize_content(
@@ -1790,27 +1795,6 @@ fn scrub_csr_system_reminders(text: &str, count: &mut usize) -> String {
     contamination::remove_hook_wrappers(text, count)
 }
 
-/// Extract text content from a JSONL message entry.
-/// Strips `<private>...</private>` tagged content before returning.
-/// Classify who authored a JSONL message. Critical for poisoning defense
-/// (§Q6.2): Claude Code delivers `tool_result` blocks inside `type:"user"`
-/// messages, so role alone is not enough — only genuine user prose counts as
-/// authoritative `User`.
-pub(crate) fn classify_message_author(msg: &serde_json::Value) -> crate::provenance::Speaker {
-    use crate::provenance::Speaker;
-    let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if msg_type == "assistant" {
-        return Speaker::Assistant;
-    }
-    // user / human: genuine text → User; otherwise (tool_result-only / empty) →
-    // non-authoritative ToolResult.
-    if extract_message_text_raw(msg).trim().is_empty() {
-        Speaker::ToolResult
-    } else {
-        Speaker::User
-    }
-}
-
 /// Aggregate the author of a multi-message chunk: highest authority present,
 /// User > Assistant > ToolResult. Empty → ToolResult (non-authoritative).
 pub(crate) fn chunk_author(authors: &[crate::provenance::Speaker]) -> crate::provenance::Speaker {
@@ -1831,6 +1815,8 @@ pub(crate) fn chunk_is_sidechain(sidechain_flags: &[bool], conversation_id: &str
     sidechain_flags.iter().any(|&s| s) || conversation_id.starts_with("agent-")
 }
 
+/// Extract text content from a JSONL message entry.
+/// Strips `<private>...</private>` tagged content before returning.
 fn extract_message_text(msg: &serde_json::Value) -> String {
     let raw = extract_message_text_raw(msg);
     // Strip privacy-tagged content before storage/embedding
@@ -1996,17 +1982,17 @@ pub(crate) fn drops_as_marker_only(msg: &serde_json::Value, combined_text: &str)
 /// Codex code mode runs every tool call inside one script tool of this name.
 const CODEX_CODE_MODE_TOOL: &str = "exec";
 
-/// One whole statement that calls one CSR tool and prints only its result,
-/// anchored at the start of what is left of the script. Two forms:
-/// `text(await tools.mcp__claude_self_reflect__<name>({...}));` and
-/// `const r = await tools.mcp__claude_self_reflect__<name>({...}); text(r);`.
-/// The argument is a flat object of literal values only: a quoted string
-/// with no backslash, a number, `true`, `false` or `null`. No expression can
-/// appear in it, so it can run nothing and rebind nothing.
+/// One whole statement that calls one CSR tool and prints only its result, anchored at the start
+/// of what is left of the script: `text(await tools.mcp__claude_self_reflect__<name>({...}));` or
+/// `const r = await tools.mcp__claude_self_reflect__<name>({...}); text(r);`. The argument is a flat
+/// object of literals only: a quoted string with no backslash, a list of those, a number, `true`,
+/// `false` or `null`. No expression can appear in it, so it can run nothing and rebind nothing.
 static CODE_MODE_CSR_STATEMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     const KEY: &str = r#"(?:[A-Za-z_][A-Za-z0-9_]*|"[^"\\\n]*"|'[^'\\\n]*')"#;
-    const VALUE: &str = r#"(?:"[^"\\\n]*"|'[^'\\\n]*'|-?[0-9]+(?:\.[0-9]+)?|true|false|null)"#;
-    let pair = format!(r"{KEY}\s*:\s*{VALUE}");
+    const TEXT: &str = r#"(?:"[^"\\\n]*"|'[^'\\\n]*')"#;
+    let list = format!(r"\[\s*(?:{TEXT}\s*(?:,\s*{TEXT}\s*)*,?\s*)?\]");
+    let value = format!(r"(?:{TEXT}|{list}|-?[0-9]+(?:\.[0-9]+)?|true|false|null)");
+    let pair = format!(r"{KEY}\s*:\s*{value}");
     let args = format!(r"\{{\s*(?:{pair}\s*(?:,\s*{pair}\s*)*,?\s*)?\}}");
     let call = format!(
         r"await\s+tools\s*\.\s*mcp__claude_self_reflect__[A-Za-z0-9_]+\(\s*(?:{args})?\s*\)"

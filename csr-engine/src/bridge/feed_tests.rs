@@ -402,6 +402,156 @@ fn asks_show_answered_latency_or_owed_age_and_footer_stats() {
 }
 
 #[test]
+fn linked_decisions_settle_addressed_asks_only_for_the_right_session_and_term() {
+    let fx = setup_room();
+    let first = origin(Provider::Claude, "first-lead", &fx.repo);
+    let current = origin(Provider::Codex, "new-lead", &fx.repo);
+    let asker = origin(Provider::Agy, "asker", &fx.repo);
+    for (term, leader, at) in [(1, &first, NOW - 100.), (2, &current, NOW - 50.)] {
+        fx.db
+            .log_lead_term(&LeadTermRow {
+                room: fx.room.clone(),
+                term,
+                session: leader.session.clone(),
+                provider: leader.provider,
+                model: None,
+                effort: None,
+                mode: Mode::Interactive,
+                seat_lane: None,
+                how: "manual".into(),
+                reason: "test".into(),
+                scores: None,
+                at,
+                gap_secs: None,
+                handoff_tokens: None,
+                handoff_cache_read_tokens: None,
+                runs_finished: 0,
+                accept_secs: Vec::new(),
+            })
+            .unwrap();
+    }
+    let publish = |who: &Origin,
+                   kind,
+                   summary: &str,
+                   data: Value,
+                   to: Option<&Origin>,
+                   caused_by: Option<&str>,
+                   at| {
+        fx.db
+            .publish(
+                PublishRequest {
+                    room: fx.room.clone(),
+                    origin: who.clone(),
+                    kind,
+                    summary: summary.into(),
+                    data,
+                    to: to.map(|recipient| recipient.session.clone()),
+                    body: None,
+                    enforce_body_cap: true,
+                    trust: Trust::AgentReported,
+                    event_key: summary.into(),
+                    caused_by: caused_by.map(str::to_owned),
+                    observed_at: at,
+                    ttl_secs: None,
+                },
+                None,
+            )
+            .unwrap()
+            .item
+            .id
+    };
+    let role = publish(
+        &asker,
+        ItemKind::Ask,
+        "Role question",
+        json!({"to_role": "lead", "thread": "shared-thread"}),
+        None,
+        None,
+        NOW - 60.,
+    );
+    let private = publish(
+        &asker,
+        ItemKind::Ask,
+        "Private question",
+        json!({"to_role": "lead"}),
+        Some(&first),
+        None,
+        NOW - 60.,
+    );
+    publish(
+        &first,
+        ItemKind::Decision,
+        "Stale role decision",
+        json!({"in_reply_to": role}),
+        Some(&asker),
+        None,
+        NOW - 45.,
+    );
+    publish(
+        &current,
+        ItemKind::Decision,
+        "Unlinked role decision",
+        json!({"thread": "shared-thread"}),
+        Some(&asker),
+        None,
+        NOW - 40.,
+    );
+    publish(
+        &current,
+        ItemKind::Decision,
+        "Private decision for somebody else",
+        json!({}),
+        Some(&first),
+        Some(&role),
+        NOW - 35.,
+    );
+    publish(
+        &current,
+        ItemKind::Decision,
+        "Private decision from the wrong person",
+        json!({}),
+        Some(&asker),
+        Some(&private),
+        NOW - 30.,
+    );
+    let role_reply = publish(
+        &current,
+        ItemKind::Decision,
+        "Valid role decision",
+        json!({"in_reply_to": role}),
+        Some(&asker),
+        None,
+        NOW - 20.,
+    );
+    let private_reply = publish(
+        &first,
+        ItemKind::Decision,
+        "Valid private decision",
+        json!({}),
+        Some(&asker),
+        Some(&private),
+        NOW - 10.,
+    );
+    let feed = collect(
+        &fx.keep,
+        Some(&fx.db),
+        &fx.room,
+        FeedOptions::default(),
+        NOW,
+    )
+    .unwrap();
+    for (summary, reply, latency) in [
+        ("Role question", role_reply, 40.),
+        ("Private question", private_reply, 50.),
+    ] {
+        let row = feed.rows.iter().find(|row| row.summary == summary).unwrap();
+        assert_eq!(row.state.as_deref(), Some("answered"));
+        assert_eq!(row.proof.as_deref(), Some(reply.as_str()));
+        assert_eq!(row.latency_secs, Some(latency));
+    }
+}
+
+#[test]
 fn an_answer_with_a_parent_only_settles_that_ask() {
     let fx = setup_room();
     let lead = origin(Provider::Claude, "lead-sess-0001", &fx.repo);
@@ -1048,7 +1198,7 @@ fn sample_feed_output() {
     .unwrap();
     assert!(out.contains("Room feed:"));
     assert!(out.contains(
-        "Left: Claude plan 92% · agy Claude/GPT 82% · agy Gemini 88% · Codex 31% · API ?"
+        "Left: Claude plan 92% · agy Claude/GPT 82% · agy Gemini 88% wk · Codex 31% · API ?"
     ));
     println!("\n{out}");
 }

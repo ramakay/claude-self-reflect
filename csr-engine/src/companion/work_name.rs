@@ -57,6 +57,11 @@ pub struct Shown {
     pub address: String,
     /// `named Wed 7:14 pm` when the shown dream name had no answered look for a day, else empty.
     pub named: String,
+    /// The dreamer's held name of the work, also when `name` is another one: the title bar shows
+    /// both. Empty with none held.
+    pub work: String,
+    /// The viewer's handle, shared with the bridge brief.
+    pub(super) masthead_handle: String,
 }
 
 /// A name's words, case-folded.
@@ -109,8 +114,7 @@ pub fn step(held: Option<Held>, name: &str, at: f64) -> (Held, bool) {
 }
 
 fn path_of(keep: &Path, sid: &str) -> Option<PathBuf> {
-    let sid = team::bare(sid);
-    crate::companion::paths::valid_id(sid)
+    crate::companion::paths::valid_session_id(sid)
         .then(|| keep.join(DREAM_NAMES_FOLDER).join(format!("{sid}.json")))
 }
 
@@ -197,6 +201,7 @@ pub fn display(member: &TeamMember, derived: bool, held: Option<&Held>, now: f64
             } else {
                 String::new()
             },
+            ..Shown::default()
         },
         None => Shown {
             name: member.name.clone(),
@@ -225,23 +230,44 @@ pub fn when(at: f64) -> String {
 
 /// Put each member's shown name on it (`TeamMember::shown`), from the held names under `keep`.
 pub fn attach(keep: &Path, members: &mut [TeamMember], now: f64) {
-    let home = team::home_of(keep);
     for m in members.iter_mut() {
-        let derived = m.provider == "claude"
-            && m.name_source == "registry"
-            && team::claude_name_derived(&home, &m.session);
-        let held = held(keep, &m.session);
-        m.shown = Some(display(m, derived, held.as_ref(), now));
+        let derived = m.claude_handle.as_ref().is_some_and(|h| h.derived_address);
+        let session = team::dream_session_key(provider_of(m), &m.session);
+        let held = held(keep, &session).or_else(|| held(keep, team::bare(&m.session)));
+        let mut shown = display(m, derived, held.as_ref(), now);
+        shown.work = held.map(|h| h.name).unwrap_or_default();
+        if m.you {
+            shown.masthead_handle = match &m.claude_handle {
+                Some(handle) => crate::bridge::lead::report::clean(&handle.masthead),
+                None if m.provider == "claude" => m.name.clone(),
+                None => crate::bridge::brief::session_handle(keep, provider_of(m), &m.session),
+            };
+        }
+        m.shown = Some(shown);
     }
 }
 
-/// The masthead's name for `member` and the address after it (empty when the name is the
-/// address). The header calls this; the Team sheet keeps `member.name`.
+/// The name and optional address for the Where the work stands sheet.
 pub fn display_name(member: &TeamMember) -> (String, String) {
     member.shown.as_ref().map_or_else(
         || (member.name.clone(), String::new()),
         |s| (s.name.clone(), s.address.clone()),
     )
+}
+
+/// The masthead gives the bridge handle its own space when it differs from the work name.
+pub(super) fn masthead_name(member: &TeamMember) -> (&str, &str) {
+    let Some(shown) = &member.shown else {
+        return (&member.name, "");
+    };
+    let handle = shown.masthead_handle.as_str();
+    if shown.name.is_empty() {
+        (handle, "")
+    } else if shown.name == handle {
+        (&shown.name, "")
+    } else {
+        (&shown.name, handle)
+    }
 }
 
 #[cfg(test)]

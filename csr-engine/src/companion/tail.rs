@@ -24,6 +24,10 @@ impl Tail {
             matching: Matching::default(),
         })
     }
+    /// The bytes after the last newline read so far.
+    pub(super) fn unfinished(&self) -> &[u8] {
+        &self.pending
+    }
     /// Consume new bytes, retaining only the unfinished line between polls.
     pub fn poll(
         &mut self,

@@ -1,14 +1,42 @@
 [package]
 name = "csr-engine"
-version = "10.1.5"
+version = "10.1.6"
 edition = "2021"
 description = "Self-Reflect: Rust MCP server with embedded vector search"
 license = "MIT"
 publish = false
+# The picture panel's drawing crates are written for the Rust of their time (edition 2024, let
+# chains, workspace inheritance as cargo 1.99 reads it).
+rust-version = "1.99"
+# One program ships. `src/bin/csr-rune.rs` is a module of it (`mod picture` in `main.rs`).
+autobins = false
+
+[[bin]]
+name = "csr-engine"
+path = "src/main.rs"
+
+# The picture panel's own tests, with that file as their crate root. They draw, so they need a GPU.
+[[test]]
+name = "panel"
+path = "src/bin/csr-rune.rs"
+required-features = ["rune-native"]
 
 [dependencies]
+# Draws the companion's picture panel off-screen: MIT, not on crates.io, so pinned to one commit.
+# Only what a panel in a terminal needs: no window, media, web, spell check or built-in fonts.
+rune = { git = "https://github.com/anomalyco/rune", rev = "0f7b56870253db46583a2bf4cf62d4b19e565ba1", optional = true, default-features = false, features = [
+    "headless",
+    "icons",
+    "layer-effects",
+    "metal-backend",
+    "metal-wgsl-compiler",
+    "svg",
+    "text-full",
+] }
 rmcp = { version = "3.1", features = ["server", "transport-io", "macros", "elicitation"] }
-fastembed = "5.9"
+# Without `image-models`: the engine embeds text only, and that feature links every picture codec
+# there is (an AV1 encoder among them).
+fastembed = { version = "5.9", default-features = false, features = ["hf-hub-native-tls", "ort-download-binaries-native-tls"] }
 # Reaction shadow mode (src/reaction_shadow.rs) runs its own ONNX students. Pinned to
 # the exact ort / tokenizers fastembed already links so the graph keeps one copy of each.
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["ndarray", "std", "api-24"] }
@@ -18,7 +46,7 @@ rusqlite = { version = "0.41", features = ["bundled", "vtab", "hooks", "backup"]
 notify = "8"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 sonic-rs = "0.5"
 schemars = "1"
 clap = { version = "4", features = ["derive"] }
@@ -60,6 +88,12 @@ codewitness = { path = "../codewitness" }
 # its "revision" feature, so this adds no crate to Cargo.lock.
 gix = { version = "0.86", default-features = false, features = ["index", "sha1"] }
 minijinja = "2.22"
+# Which language a store's prompts are in, for the message-part index's embedder
+# (src/parts/language.rs).
+whatlang = "0.18"
+# The English stemmer a question's words go through before the stop list
+# (src/parts/words.rs).
+rust-stemmers = "1.2"
 # Journal v4 dream server (loopback only). `default-features = false` keeps
 # http2, ws, multipart, form and macros OUT of the binary: the server binds
 # 127.0.0.1 and serves HTML/JSON over HTTP/1.1 to a local browser, nothing
@@ -81,7 +115,59 @@ tempfile = "3"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The encoders of the message-part index on the Mac's GPU (src/parts/metal.rs). `half` is
+# already in the graph; the objc2 crates are Apple's Metal and MPSGraph headers in Rust.
+# Only the classes in use are switched on.
+[target.'cfg(target_os = "macos")'.dependencies]
+half = "2"
+objc2 = { version = "0.6", features = ["exception"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSException",
+    "NSObject",
+    "NSString",
+    "NSValue",
+] }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std",
+    "MTLAllocation",
+    "MTLBuffer",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLResource",
+] }
+objc2-metal-performance-shaders = { version = "0.3", default-features = false, features = [
+    "std",
+    "MPSCore",
+    "MPSCoreTypes",
+    "MPSNDArray",
+] }
+objc2-metal-performance-shaders-graph = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2-metal-performance-shaders",
+    "MPSGraph",
+    "MPSGraphArithmeticOps",
+    "MPSGraphCore",
+    "MPSGraphDevice",
+    "MPSGraphExecutable",
+    "MPSGraphGatherOps",
+    "MPSGraphMatrixMultiplicationOps",
+    "MPSGraphMemoryOps",
+    "MPSGraphNormalizationOps",
+    "MPSGraphOperation",
+    "MPSGraphReductionOps",
+    "MPSGraphTensor",
+    "MPSGraphTensorData",
+    "MPSGraphTensorShapeOps",
+] }
+
 [features]
+default = ["rune-native"]
+# The companion's picture panel. Without it `companion pane` draws the classic one.
+rune-native = ["dep:rune"]
 # Seams the integration tests need and a release build must not carry. The tests enable it through
 # the self dev-dependency below; nothing else turns it on.
 test-seams = []
@@ -104,11 +190,161 @@ harness = false
 name = "contamination_bench"
 harness = false
 
+# The shipped binary carries no symbol names: they were 26 MB of the Mac build, which has a
+# size limit. A panic still names its file and line.
+[profile.release]
+strip = "symbols"
+
+# The picture panel's drawing crates are built for size: the Mac build has a size limit, and a page
+# is drawn a few times a second at most. No other crate is touched; search and ranking keep theirs.
+[profile.release.package.procwatch]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-alloc]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-core]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-cpu-boot]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-deflate]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-devtools]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-el]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-font]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-gpu]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-host]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-image]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-json]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-justify]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-layout]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-media-av]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-media-surface]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-motion]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-objc]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-paint]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-present]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-render-core]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-render-fx]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-runtime]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-runtime-a11y]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-runtime-paint]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-shape]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-shell]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-staging]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-svg]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-text]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-text-fonts]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-text-raster]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-text-types]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-time]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-transfer]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-unicode]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-unix]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-vector]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-vk-ffi]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-wayland]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-wgsl]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-wgsl-gpu]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-win-com]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-win32]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-window]
+opt-level = "s"
+codegen-units = 1
+[profile.release.package.rune-xkb]
+opt-level = "s"
+codegen-units = 1
+
 # The pre-commit gate's profile: release speed, with the debug safety nets kept. Debug runs of the
 # pane's picture tests took over 10 minutes (unoptimized tiny-skia); release took 28 s but drops
 # overflow checks and debug_assert!. Shipping builds stay on `release`.
 [profile.gate]
 inherits = "release"
+strip = false
 debug-assertions = true
 overflow-checks = true
 incremental = true
@@ -122,6 +358,6 @@ overflow-checks = false
 # Plain `cargo test` uses the dev profile. Optimize third-party crates there too, so latency tests
 # (hnsw_rs probes, tiny-skia pictures) run the dependency code optimized, as in release builds;
 # csr-engine's own code stays unoptimized and keeps its debug checks.
-# Without it, below_floor_probes_stay_under_five_ms_at_p95 read p95 12.6 ms against its 5 ms bar.
+# Without it, below_floor_probes_stay_under_five_ms read p95 12.6 ms against its 5 ms bar.
 [profile.dev.package."*"]
 opt-level = 3

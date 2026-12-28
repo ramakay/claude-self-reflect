@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{anyhow, bail, Context, Result};
-use ort::session::builder::AutoDevicePolicy;
-use ort::session::Session;
+use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel};
+use ort::session::{OutputSelector, RunOptions, Session};
 use ort::value::Tensor;
 use tokenizers::{Tokenizer, TruncationDirection, TruncationParams, TruncationStrategy};
 
@@ -227,6 +227,8 @@ impl OnnxEmbedder {
         let mut builder = builder
             .with_auto_device(AutoDevicePolicy::PreferCPU)
             .map_err(ort_err)?
+            .with_optimization_level(GraphOptimizationLevel::All)
+            .map_err(ort_err)?
             .with_intra_threads(threads)
             .map_err(ort_err)?;
         let session = builder
@@ -348,6 +350,14 @@ impl OnnxEmbedder {
 
     /// One L2-normalised native-width vector per text, same order.
     pub fn embed(&self, texts: &[&str], kind: Kind) -> Result<Vec<Vec<f32>>> {
+        self.embed_window(texts, kind, texts.len().max(1))
+    }
+
+    /// Tokenize a window once, group similar lengths, and restore input order.
+    pub fn embed_window(&self, texts: &[&str], kind: Kind, batch: usize) -> Result<Vec<Vec<f32>>> {
+        if batch == 0 {
+            bail!("embedding batch size must be positive");
+        }
         if texts.is_empty() {
             return Ok(Vec::new());
         }
@@ -363,12 +373,23 @@ impl OnnxEmbedder {
             .tokenizer
             .encode_batch(prompted, true)
             .map_err(|e| anyhow!("tokenize: {e}"))?;
+        let mut indexed: Vec<_> = encodings.into_iter().enumerate().collect();
+        if indexed.len() > batch {
+            indexed.sort_by_key(|(_, encoding)| encoding.len());
+        }
+        let mut rows = vec![Vec::new(); indexed.len()];
+        for group in indexed.chunks(batch) {
+            let vectors = self.run_batch(group)?;
+            for ((index, _), vector) in group.iter().zip(vectors) {
+                rows[*index] = vector;
+            }
+        }
+        Ok(rows)
+    }
+
+    fn run_batch(&self, encodings: &[(usize, tokenizers::Encoding)]) -> Result<Vec<Vec<f32>>> {
         let b = encodings.len();
-        let seq = encodings
-            .iter()
-            .map(|e| e.get_ids().len())
-            .max()
-            .unwrap_or(0);
+        let seq = encodings.iter().map(|(_, e)| e.len()).max().unwrap_or(0);
         if seq == 0 {
             bail!("tokenizer produced empty sequences");
         }
@@ -377,7 +398,7 @@ impl OnnxEmbedder {
         let mut types = vec![0i64; b * seq];
         let mut n_trunc = 0u64;
         let mut n_tok = 0u64;
-        for (r, e) in encodings.iter().enumerate() {
+        for (r, (_, e)) in encodings.iter().enumerate() {
             if !e.get_overflowing().is_empty() {
                 n_trunc += 1;
             }
@@ -427,7 +448,10 @@ impl OnnxEmbedder {
             .session
             .lock()
             .map_err(|_| anyhow!("embedder session mutex poisoned"))?;
-        let outputs = session.run(feed).map_err(ort_err)?;
+        let options = RunOptions::new()
+            .map_err(ort_err)?
+            .with_outputs(OutputSelector::no_default().with(&self.output_name));
+        let outputs = session.run_with_options(feed, &options).map_err(ort_err)?;
         let (shape, data) = outputs[self.output_name.as_str()]
             .try_extract_tensor::<f32>()
             .map_err(ort_err)?;

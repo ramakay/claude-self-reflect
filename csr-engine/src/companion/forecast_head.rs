@@ -29,8 +29,10 @@ struct VendorSummary {
     sev: &'static str,
     dir_left: f64,
     dir_window: &'static str,
-    projected_reach: f64,
+    week_reset: Option<f64>,
     has_headroom: bool,
+    /// Low now, by what is used. A plan that is only on course to run out is not near its limit.
+    near: bool,
 }
 
 fn sev_rank(sev: &str) -> u8 {
@@ -161,19 +163,7 @@ fn summarize(entry: VendorEntry<'_>, now: f64) -> VendorSummary {
                 .and_then(|r| r.estimate)
                 .is_some_and(|e| e.runs_out.is_some())
     });
-    let projected_reach = entry
-        .candidates
-        .iter()
-        .map(|c| {
-            c.row
-                .filter(|r| !r.early)
-                .and_then(|r| r.estimate)
-                .map_or(c.used, |e| e.at_reset.max(c.used))
-        })
-        .fold(max_used, f64::max);
-    let has_headroom = !runs_out
-        && max_used < TARGET_HEADROOM_MAX_USED_PCT
-        && projected_reach < TARGET_HEADROOM_MAX_USED_PCT;
+    let has_headroom = window_has_room(max_used, runs_out);
 
     VendorSummary {
         label: entry.label,
@@ -183,15 +173,24 @@ fn summarize(entry: VendorEntry<'_>, now: f64) -> VendorSummary {
         sev,
         dir_left,
         dir_window,
-        projected_reach,
+        week_reset: dir_cand
+            .is_weekly
+            .then_some(dir_cand.resets)
+            .flatten()
+            .filter(|r| *r > now),
         has_headroom,
+        near: max_used >= TARGET_HEADROOM_MAX_USED_PCT,
     }
 }
 
 fn collect_entries<'a>(claude: &'a [Row], vendors: &'a [Meter]) -> Vec<VendorEntry<'a>> {
     let mut entries = Vec::new();
-    if !claude.is_empty() {
-        let candidates = claude
+    if !claude.is_empty()
+        || vendors
+            .iter()
+            .any(|m| m.vendor == "Claude" && m.used.is_some())
+    {
+        let mut candidates: Vec<_> = claude
             .iter()
             .map(|r| Candidate {
                 is_weekly: r.code == "7D",
@@ -201,6 +200,22 @@ fn collect_entries<'a>(claude: &'a [Row], vendors: &'a [Meter]) -> Vec<VendorEnt
                 row: Some(r),
             })
             .collect();
+        // A freshly read limit without a reset has no forecast Row yet.
+        candidates.extend(
+            vendors
+                .iter()
+                .filter(|m| m.vendor == "Claude")
+                .filter_map(|m| {
+                    let used = m.used?;
+                    Some(Candidate {
+                        is_weekly: m.code == "7D",
+                        used,
+                        left: (100. - used).clamp(0., 100.),
+                        resets: m.resets,
+                        row: m.row.as_ref(),
+                    })
+                }),
+        );
         entries.push(VendorEntry {
             label: "Claude".into(),
             is_agy: false,
@@ -236,7 +251,11 @@ fn collect_entries<'a>(claude: &'a [Row], vendors: &'a [Meter]) -> Vec<VendorEnt
 
     let mut agy_groups: Vec<&str> = Vec::new();
     for m in vendors {
-        if m.vendor != "Codex" && m.used.is_some() && !agy_groups.contains(&m.vendor.as_str()) {
+        if m.vendor != "Codex"
+            && m.vendor != "Claude"
+            && m.used.is_some()
+            && !agy_groups.contains(&m.vendor.as_str())
+        {
             agy_groups.push(m.vendor.as_str());
         }
     }
@@ -269,31 +288,76 @@ fn collect_entries<'a>(claude: &'a [Row], vendors: &'a [Meter]) -> Vec<VendorEnt
     entries
 }
 
-fn best_by_headroom<'a>(list: &[&'a VendorSummary]) -> &'a VendorSummary {
-    list.iter()
-        .copied()
-        .max_by(|a, b| {
-            (100. - a.projected_reach)
-                .total_cmp(&(100. - b.projected_reach))
-                .then_with(|| a.dir_left.total_cmp(&b.dir_left))
+pub(crate) fn window_has_room(used: f64, runs_out: bool) -> bool {
+    !runs_out && used <= TARGET_HEADROOM_MAX_USED_PCT
+}
+
+/// The same ordering for plan advice, Bridge work and projected routes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RoomWeight {
+    pub open: bool,
+    pub week_reset: Option<f64>,
+    pub week_left: Option<f64>,
+}
+
+pub(crate) fn compare_room(a: RoomWeight, b: RoomWeight) -> std::cmp::Ordering {
+    b.open
+        .cmp(&a.open)
+        .then_with(|| {
+            a.week_reset
+                .unwrap_or(f64::INFINITY)
+                .total_cmp(&b.week_reset.unwrap_or(f64::INFINITY))
         })
-        .expect("headroom list is non-empty")
+        .then_with(|| {
+            b.week_left
+                .unwrap_or(-1.)
+                .total_cmp(&a.week_left.unwrap_or(-1.))
+        })
+}
+
+/// Spend quota that would be lost at the next weekly reset first.
+fn room_order(a: &VendorSummary, b: &VendorSummary) -> std::cmp::Ordering {
+    let weight = |s: &VendorSummary| RoomWeight {
+        open: s.has_headroom,
+        week_reset: s.week_reset,
+        week_left: Some(s.dir_left),
+    };
+    compare_room(weight(a), weight(b))
+}
+
+/// One agent as the direction weighs it.
+pub(super) struct Room {
+    /// "Claude", "Codex", "agy Gemini", "agy Claude/GPT".
+    pub(super) label: String,
+    /// It has room for the bulk of the work.
+    pub(super) open: bool,
+}
+
+/// Every agent with a reading, first the ones with room, in the order in which `direction_for`
+/// takes them: the earliest weekly reset, then the most left.
+pub(super) fn rooms(claude: &[Row], vendors: &[Meter], now: f64) -> Vec<Room> {
+    let mut all: Vec<VendorSummary> = collect_entries(claude, vendors)
+        .into_iter()
+        .map(|e| summarize(e, now))
+        .collect();
+    all.sort_by(room_order);
+    all.into_iter()
+        .map(|s| Room {
+            label: s.label,
+            open: s.has_headroom,
+        })
+        .collect()
 }
 
 fn direction_for(summaries: &[VendorSummary]) -> (String, &'static str) {
     let agy_all: Vec<&VendorSummary> = summaries.iter().filter(|s| s.is_agy).collect();
     let others: Vec<&VendorSummary> = summaries.iter().filter(|s| !s.is_agy).collect();
-    let agy_open: Vec<&VendorSummary> =
-        agy_all.iter().copied().filter(|s| s.has_headroom).collect();
-    let other_open: Vec<&VendorSummary> =
-        others.iter().copied().filter(|s| s.has_headroom).collect();
+    let best = summaries
+        .iter()
+        .filter(|s| s.has_headroom)
+        .min_by(|a, b| room_order(a, b));
 
-    if !agy_open.is_empty() {
-        let best_agy = agy_open
-            .iter()
-            .copied()
-            .find(|s| s.label == "agy Gemini")
-            .unwrap_or_else(|| best_by_headroom(&agy_open));
+    if let Some(best_agy) = best.filter(|s| s.is_agy) {
         let short = best_agy.agy_short.as_deref().unwrap_or("agy");
         let left = best_agy.dir_left.round() as i64;
         let win = best_agy.dir_window;
@@ -302,27 +366,33 @@ fn direction_for(summaries: &[VendorSummary]) -> (String, &'static str) {
         let text = match (has_claude, has_codex) {
             (true, true) => {
                 format!(
-                    "Send the bulk to agy ({short} {left}% {win} left). Keep Claude and Codex for lead and review."
+                    "Send big jobs to agy ({short} {left}% {win} left). Keep Claude and Codex for lead and review."
                 )
             }
             (true, false) => {
                 format!(
-                    "Send the bulk to agy ({short} {left}% {win} left). Keep Claude for lead and review."
+                    "Send big jobs to agy ({short} {left}% {win} left). Keep Claude for lead and review."
                 )
             }
             (false, true) => {
-                format!("Send the bulk to agy ({short} {left}% {win} left). Keep Codex for review.")
+                format!("Send big jobs to agy ({short} {left}% {win} left). Keep Codex for review.")
             }
-            (false, false) => format!("Send the bulk to agy ({short} {left}% {win} left)."),
+            (false, false) => format!("Send big jobs to agy ({short} {left}% {win} left)."),
         };
         return (text, "ok");
     }
 
-    if !agy_all.is_empty() && !other_open.is_empty() {
-        let best = best_by_headroom(&other_open);
+    if let Some(best) =
+        best.filter(|_| !agy_all.is_empty() && agy_all.iter().all(|s| !s.has_headroom))
+    {
+        let agy = if agy_all.iter().all(|s| s.near) {
+            "agy is near its limit"
+        } else {
+            "agy runs out at this pace"
+        };
         return (
             format!(
-                "agy is near its limit. Send work to {} ({:.0}% {} left).",
+                "{agy}. Send work to {} ({:.0}% {} left).",
                 best.label,
                 best.dir_left.round(),
                 best.dir_window
@@ -331,11 +401,10 @@ fn direction_for(summaries: &[VendorSummary]) -> (String, &'static str) {
         );
     }
 
-    if agy_all.is_empty() && !other_open.is_empty() {
-        let best = best_by_headroom(&other_open);
+    if let Some(best) = best {
         return (
             format!(
-                "Most headroom on {} ({:.0}% {} left).",
+                "Send big jobs to {} ({:.0}% {} left).",
                 best.label,
                 best.dir_left.round(),
                 best.dir_window
@@ -344,8 +413,25 @@ fn direction_for(summaries: &[VendorSummary]) -> (String, &'static str) {
         );
     }
 
+    // A forecast alone stops no work: only a limit that is low now does.
+    let most = summaries.iter().filter(|s| !s.near);
+    if let Some(most) = most.max_by(|a, b| a.dir_left.total_cmp(&b.dir_left)) {
+        let of = if most.dir_window == "weekly" {
+            "its week"
+        } else {
+            "its 5 hours"
+        };
+        return (
+            format!(
+                "Big jobs: no plan has room at this pace. {} has most left, {:.0}% of {of}.",
+                most.label,
+                most.dir_left.round()
+            ),
+            "amber",
+        );
+    }
     (
-        "Every vendor is near its limit. Hold other work until a reset.".to_owned(),
+        "Every plan is near its limit. Hold other work until a reset.".to_owned(),
         "red",
     )
 }
@@ -423,6 +509,7 @@ mod tests {
                 left: None,
                 floor: 10.,
             },
+            agy_gemini_5h: None,
             codex: Pct {
                 left: None,
                 floor: 10.,
@@ -433,7 +520,7 @@ mod tests {
                 console: false,
             },
         };
-        let head = json!({"lines": [], "direction": "Send the bulk to agy (Gemini 90% 7D left).", "direction_sev": "ok"});
+        let head = json!({"lines": [], "direction": "Send big jobs to agy (Gemini 90% 7D left).", "direction_sev": "ok"});
         let ok = with_claude_models(Some(head.clone()), &cap(16.)).unwrap();
         assert_eq!(
             ok["claude_models"],
@@ -442,7 +529,7 @@ mod tests {
         assert!(ok["direction"]
             .as_str()
             .unwrap()
-            .starts_with("Send the bulk"));
+            .starts_with("Send big jobs"));
         let low = with_claude_models(Some(head), &cap(5.)).unwrap();
         let said = low["direction"].as_str().unwrap();
         assert!(said.contains("agy Opus (82% left)") && said.contains("API lane ($200 left)"));
@@ -501,6 +588,60 @@ mod tests {
     }
 
     #[test]
+    fn room_lasts_to_reset_and_spends_the_soonest_week_first() {
+        let now = 1_798_307_760.;
+        let claude = [Row::of(
+            &[],
+            "seven_day",
+            "7D",
+            "Weekly",
+            7. * DAY,
+            72.,
+            1_798_380_000.,
+            now,
+        )
+        .unwrap()];
+        let vendors: Vec<_> = [
+            ("Gemini", "AGY-GEMINI-7D", 55.8, 1_798_323_469.),
+            ("Claude/GPT", "AGY-CLAUDE/GPT-7D", 87.9, 1_798_353_550.),
+            ("Codex", "CX", 22., 1_798_844_075.),
+        ]
+        .into_iter()
+        .map(|(vendor, code, used, resets)| {
+            let mut m = meter(vendor, code, Some(used), None);
+            m.resets = Some(resets);
+            m.row = Row::of(&[], code, code, vendor, 7. * DAY, used, resets, now);
+            m
+        })
+        .collect();
+        let open: Vec<_> = rooms(&claude, &vendors, now)
+            .into_iter()
+            .filter(|r| r.open)
+            .map(|r| r.label)
+            .collect();
+        assert_eq!(open, ["agy Gemini", "Claude"]);
+        assert!(build(&claude, &vendors, now).unwrap()["direction"]
+            .as_str()
+            .unwrap()
+            .contains("agy (Gemini"));
+        for (used, reach, expected) in [
+            (75., 90., true),
+            (75.1, 90., false),
+            (25., 120., false),
+            (25., 99., true),
+        ] {
+            let rows = [claude_row("7D", "Weekly", 7. * DAY, used, reach)];
+            assert_eq!(rooms(&rows, &[], NOW)[0].open, expected, "{used}/{reach}");
+        }
+        let mut a = meter("Gemini", "AGY-GEMINI-7D", Some(20.), None);
+        a.resets = None;
+        let b = meter("Codex", "CX", Some(40.), None);
+        assert_eq!(rooms(&[], &[a.clone(), b.clone()], NOW)[0].label, "Codex");
+        a.resets = b.resets;
+        assert_eq!(rooms(&[], &[a, b], NOW)[0].label, "agy Gemini");
+    }
+
+    #[test]
     fn unknown_vendor_is_omitted_never_zero() {
         let claude = vec![claude_row("7D", "Weekly", 7. * DAY, 20., 40.)];
         let vendors = vec![
@@ -553,8 +694,29 @@ mod tests {
         assert!(tight["direction"]
             .as_str()
             .unwrap()
-            .starts_with("Every vendor is near its limit."));
+            .starts_with("Every plan is near its limit."));
         assert_eq!(tight["direction_sev"], "red");
+    }
+
+    #[test]
+    fn a_forecast_alone_calls_nobody_near_a_limit_and_stops_no_work() {
+        // The owner's readings: 48% and 59% left, both on course to run short.
+        let claude = vec![claude_row("7D", "Weekly", 7. * DAY, 52., 112.)];
+        let vendors = vec![meter("Codex", "CX", Some(41.), Some(94.))];
+        let head = build(&claude, &vendors, NOW).expect("head");
+        assert_eq!(
+            head["direction"],
+            "Send big jobs to Codex (59% weekly left)."
+        );
+        assert_eq!(head["direction_sev"], "ok");
+        // The same of agy: it is not near its limit at 30% used.
+        let claude = vec![claude_row("7D", "Weekly", 7. * DAY, 25., 50.)];
+        let vendors = vec![meter("Gemini", "AGY-GEMINI-7D", Some(30.), Some(120.))];
+        let head = build(&claude, &vendors, NOW).expect("head");
+        assert_eq!(
+            head["direction"],
+            "agy runs out at this pace. Send work to Claude (75% weekly left)."
+        );
     }
 
     #[test]
@@ -562,7 +724,7 @@ mod tests {
         let claude = vec![claude_row("7D", "Weekly", 7. * DAY, 30., 50.)];
         let both_buckets = vec![
             meter("Gemini", "AGY-GEMINI-5H", Some(40.), Some(60.)),
-            meter("Gemini", "AGY-GEMINI-7D", Some(12.), Some(30.)),
+            meter("Gemini", "AGY-GEMINI-7D", Some(12.), Some(15.)),
         ];
         let head = build(&claude, &both_buckets, NOW).expect("head");
         let dir = head["direction"].as_str().unwrap();
@@ -571,6 +733,7 @@ mod tests {
         assert!(!dir.contains("5 Hour"));
 
         let five_only = vec![meter("Gemini", "AGY-GEMINI-5H", Some(20.), Some(40.))];
+        let claude = vec![claude_row("7D", "Weekly", 7. * DAY, 30., 120.)];
         let head_5h = build(&claude, &five_only, NOW).expect("5h head");
         let dir_5h = head_5h["direction"].as_str().unwrap();
         assert!(dir_5h.contains("80% 5 Hour left"));

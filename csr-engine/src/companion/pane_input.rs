@@ -1,5 +1,5 @@
 use super::*;
-use crate::companion::{bridge_view, paths, render};
+use crate::companion::{bridge_view, codex_compact, paths, render};
 
 /// What `c` copies and `s` types for a popup: nothing when the popup has no such text yet (a
 /// handoff still being read), so a key then does nothing and never copies an empty draft.
@@ -49,8 +49,70 @@ impl BridgeActions {
 }
 
 impl Pane {
+    /// The keys of a Codex compaction that counts down or is offered, for the legend.
+    pub(super) fn compact_keys(&self) -> Vec<(&'static str, &'static str)> {
+        let view = codex_compact::view(&self.paths, &self.sid, paths::now());
+        match view["state"].as_str() {
+            Some("countdown") => vec![("1", "compact"), ("0", "cancel")],
+            Some("offer") => vec![("1", "compact"), ("0", "not now")],
+            _ => vec![],
+        }
+    }
+
+    /// Whether the picture panel draws this pane: its own card says and presses the compactor's
+    /// things (`compact_card.rs`), so a key here would act on what is not in the picture.
+    fn compact_has_card(&self) -> bool {
+        #[cfg(feature = "rune-native")]
+        return self.native;
+        #[cfg(not(feature = "rune-native"))]
+        false
+    }
+    /// The Codex compactor's line for the page, unless a card of its own says it.
+    pub(super) fn compact_notice(&self, view: &Value, now: f64) -> Value {
+        if self.compact_has_card() {
+            return Value::Null;
+        }
+        codex_compact::notice(view, now)
+    }
+
+    /// A key of the Codex compactor's own actions; false when it is not one now.
+    fn compact_key(&mut self, key: &str) -> bool {
+        if self.exporting
+            || self.compact_has_card()
+            || self.view != "main"
+            || !matches!(key, "0" | "1" | "A" | "C")
+        {
+            return false;
+        }
+        let now = paths::now();
+        let view = codex_compact::view(&self.paths, &self.sid, now);
+        let Some(id) = array(&view["actions"])
+            .iter()
+            .find(|action| action["key"] == key)
+            .and_then(|action| action["id"].as_str())
+        else {
+            return false;
+        };
+        let said = codex_compact::act(&self.paths, &self.sid, id)
+            .unwrap_or_else(|_| "Could not do that. Try again.".into());
+        self.bridge_notice = Some((said, now + 4.));
+        true
+    }
+
     pub fn key(&mut self, key: &str) -> bool {
-        let key = if key == "j/k" { "j" } else { key };
+        if self.handle_goal_key(key) {
+            return true;
+        }
+        if self.popup.is_none() && self.compact_key(key) {
+            return true;
+        }
+        let key = match key {
+            "j/k" => "j",
+            // The compactor's own keys, when it has nothing to do with them.
+            "A" => "a",
+            "C" => "c",
+            key => key,
+        };
         if self.popup_key(key) {
             return true;
         }
@@ -495,6 +557,13 @@ impl Pane {
             "escape" | "esc" | "q" => self.close_popup(),
             "c" => {
                 if let Some(text) = self.popup_copy.clone().filter(|_| self.popup_drawn()) {
+                    if !self.team_invitation_current(&popup) {
+                        self.close_popup();
+                        self.popup_copy = None;
+                        self.popup_send = None;
+                        self.popup_for = None;
+                        return true;
+                    }
                     self.copy_out = Some(text);
                     if let Some(popup) = self.popup.as_mut() {
                         popup.copied = true;

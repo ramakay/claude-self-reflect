@@ -1,3 +1,4 @@
+claude-sess
 ☾ The dreamer looks as you work.
 dreamer 0 of 40k
 powered by Claude
@@ -6,6 +7,7 @@ sessions.
 Ask about past work. CSR finds it.
 Code changed? CSR warns Claude.
 CSR keeps the threads you dropped.
+
 Try a question
 What did we decide about this repo?
 Find a decision and its source
@@ -15,9 +17,6 @@ Recover the next steps from earlier
 work.
 Why did we change this file? Follow
 the conversation behind the code.
-Where did we fix this bug before?
-Find earlier attempts and the final
-fix.
 Claude · 48% of the week left
 resets in 3d 22h
 Codex · 59% of the week left
@@ -27,4 +26,5 @@ Bridge · Claude 0 · Codex 1 · agy 0
 Claude Code · this session · idle
 Codex · +1 more · idle
 Bridge off · w turns it on
+
  v usage g bridge (0) q close

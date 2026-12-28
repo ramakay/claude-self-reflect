@@ -209,6 +209,25 @@ fn milestone_t1_6_team_sheet_lists_room_and_copies_ids() {
     .unwrap()
     .expect("a room with peers gets a brief");
     assert_eq!(brief.team, team);
+
+    let title_receipt = codex_lead_title(&keep, "room").unwrap();
+    assert_eq!(title_receipt, (CODEX.into(), Some("astra-01a2".into())));
+    let renamed = "Review the completed handoff";
+    write(
+        &home.join(".codex/session_index.jsonl"),
+        &format!(
+            "{}\n{}\n",
+            json!({"id": CODEX, "thread_name": renamed}),
+            json!({"id": "old-lead", "thread_name": "Stale handoff title"})
+        ),
+    );
+    assert_eq!(
+        codex_lead_title(&keep, "room"),
+        Some((CODEX.into(), Some(renamed.into())))
+    );
+    let team = roster(&keep, &db, "room", viewer, now).unwrap();
+    assert_eq!(team[0].name, renamed);
+    assert_eq!(team.iter().find(|m| m.you).unwrap().session, CLAUDE);
 }
 
 /// `build` needs no disk: a run's worker carries its `RunRef`, a lead outside the peers is
@@ -291,7 +310,7 @@ fn milestone_t1_6_names_fall_back_when_registry_missing() {
     assert_eq!(fallback_name(Provider::Codex, "w1"), "codex-w1");
     assert_eq!(
         name_of(home, Provider::Agy, AGY, none),
-        ("neon-ad14".to_owned(), "fallback")
+        ("agy-ad14".to_owned(), "fallback")
     );
     // Claude: the `/rename` title, then the ai-title, before the short id.
     let titles = Titles {
@@ -1042,4 +1061,148 @@ fn s4_review3_run_only_team_row_prefers_fresh_transcript_model() {
     );
     let fallback = team.iter().find(|m| m.session == "run-2").unwrap();
     assert_eq!(fallback.model, "Opus");
+}
+
+#[test]
+fn worktree_comparisons_are_shared_only_within_one_roster() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let other = temp.path().join("other");
+    let alias = temp.path().join("alias");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    symlink(&root, &alias).unwrap();
+    let root = root.to_str().unwrap();
+    let other = other.to_str().unwrap();
+    let alias = alias.to_str().unwrap();
+    let mut frame = WorktreeMatches::new(root);
+    assert!(frame.same_dir(root));
+    assert!(
+        frame.canonical_root.is_none(),
+        "literal equality does no IO"
+    );
+    for _ in 0..410 {
+        assert!(frame.same_dir(alias));
+        assert!(!frame.same_dir(other));
+    }
+    assert_eq!(
+        frame.compared.len(),
+        2,
+        "only distinct non-root paths are resolved"
+    );
+    std::fs::remove_file(alias).unwrap();
+    symlink(other, alias).unwrap();
+    assert!(
+        frame.same_dir(alias),
+        "one frame sees a consistent comparison"
+    );
+    assert!(
+        !WorktreeMatches::new(root).same_dir(alias),
+        "next frame sees changed link"
+    );
+}
+
+#[test]
+fn roster_indexes_duplicate_sessions_without_changing_first_name_or_latest_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().to_string_lossy().into_owned();
+    let run = |id: &str, session: &str, live| RunRow {
+        run: RunRef {
+            id: id.into(),
+            label: format!("Worker {id}"),
+            lane: "sol".into(),
+            task_item: None,
+        },
+        provider: Provider::Codex,
+        session: session.into(),
+        worktree: path.clone(),
+        model: "gpt-6-sol".into(),
+        live,
+    };
+    let mut input = RosterInput::default();
+    for n in 0..410 {
+        input
+            .runs
+            .push(run(&format!("{n}-first"), &format!("s{n}"), true));
+    }
+    input.runs.push(run("latest", "s0", false));
+    let calls = std::cell::Cell::new(0);
+    let facts = |provider, session: &str, _: Titles<'_>| {
+        calls.set(calls.get() + 1);
+        Facts {
+            name: fallback_name(provider, session),
+            name_source: "fallback",
+            ..Default::default()
+        }
+    };
+    let team = build(&input, Viewer::default(), &facts);
+    assert_eq!(team.len(), 410);
+    assert_eq!(calls.get(), 410, "one lookup per session");
+    assert_eq!(team[0].session, "s0");
+    assert_eq!(team[0].name, "Worker 0-first");
+    assert_eq!(team[0].run.as_ref().unwrap().id, "latest");
+    assert_eq!(team[0].state, "ended");
+    assert_eq!(team[409].session, "s409");
+}
+
+#[test]
+fn codex_title_snapshot_keeps_one_file_version_and_refreshes_on_next_read() {
+    let (dir, _) = home();
+    let path = dir.path().join(".codex/session_index.jsonl");
+    write(
+        &path,
+        &json!({"id": CODEX, "thread_name": "Before"}).to_string(),
+    );
+    let names = codex_thread_names(dir.path()).unwrap();
+    write(
+        &path,
+        &json!({"id": CODEX, "thread_name": "After rename"}).to_string(),
+    );
+    let current = codex_thread_names(dir.path()).unwrap();
+    assert_eq!(names[CODEX], "Before");
+    assert_eq!(current[CODEX], "After rename");
+}
+
+#[test]
+fn ended_worker_freshness_uses_this_frames_registry_mtime() {
+    let (dir, keep) = home();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let now = store::now_secs();
+    let id = "c1fe198e-0000-5000-8000-000000000002";
+    let run_dir = keep.join("bridge-control").join(id);
+    let state = run_dir.join("state.json");
+    write(
+        &state,
+        &json!({
+            "id": id, "lane": "sol", "worktree": dir.path(), "directory": run_dir,
+            "label": "historical worker", "room": "room", "lead": origin(Provider::Codex, CODEX),
+            "task_key": "task", "conversation": "historical-worker", "provider": "codex",
+            "model": "gpt-6-sol", "created": now - 4. * 3600., "pid": 0, "start": 0,
+            "argv": "", "state": "done", "detail": "", "last_item": "", "grants": [],
+            "before": [], "after": [], "attempt": 1
+        })
+        .to_string(),
+    );
+    let mut cache = run_state::ViewCache::default();
+    let frame = cache.list(&keep).unwrap();
+    let roster = |runs: &run_state::ViewRuns| {
+        roster_for_view_with_runs(&keep, &db, "room", Viewer::default(), now, false, runs).unwrap()
+    };
+    assert_eq!(roster(&frame).len(), 1);
+    std::fs::File::open(&state)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(4 * 3600))
+        .unwrap();
+    assert_eq!(roster(&frame).len(), 1, "no second stat within this frame");
+    let next = cache.list(&keep).unwrap();
+    assert!(
+        roster(&next).is_empty(),
+        "a new frame ages out an ended worker"
+    );
+    assert_eq!(
+        next.len(),
+        1,
+        "history remains in the registry for other readers"
+    );
 }

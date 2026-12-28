@@ -3,6 +3,12 @@
 use anyhow::Result;
 use rusqlite::{params, Connection};
 
+#[path = "relink_delta.rs"]
+mod delta;
+#[cfg(test)]
+pub(crate) use delta::install_step;
+pub(crate) use delta::{advance, advance_or_repair, drain_import, needs_relink};
+
 /// Caller owns the transaction. Exact links are preferred; without a surviving
 /// spawn receipt the whole parent context is a conservative lower-only fallback.
 pub(crate) fn relink(conn: &Connection) -> Result<usize> {
@@ -10,10 +16,17 @@ pub(crate) fn relink(conn: &Connection) -> Result<usize> {
     relink_conversations(conn, &seeds)
 }
 
-pub(crate) fn relink_conversations(conn: &Connection, seeds: &[String]) -> Result<usize> {
+fn full_family(conn: &Connection, seeds: &[String]) -> Result<String> {
     let seeds = serde_json::to_string(seeds)?;
     let family:Vec<String>=conn.prepare("WITH RECURSIVE family(id) AS (SELECT value FROM json_each(?1) UNION SELECT c.conversation_id FROM family a JOIN chunk_provenance p ON p.source_conv_id=a.id JOIN chunks c ON c.id=p.chunk_id WHERE c.is_sidechain=1 AND c.conversation_id<>a.id UNION SELECT child.conversation_id FROM family a JOIN provenance_events parent ON parent.conversation_id=a.id JOIN provenance_events child ON child.parent_event_id=parent.event_id) SELECT id FROM family")?.query_map([seeds],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    let family = serde_json::to_string(&family)?;
+    Ok(serde_json::to_string(&family)?)
+}
+
+pub(crate) fn relink_conversations(conn: &Connection, seeds: &[String]) -> Result<usize> {
+    repair_family(conn, full_family(conn, seeds)?)
+}
+
+fn repair_family(conn: &Connection, family: String) -> Result<usize> {
     let children:Vec<(String,String,Option<String>)>=conn.prepare("SELECT c.conversation_id,p.source_conv_id,(SELECT MIN(e.receipt_ref) FROM provenance_events e WHERE e.conversation_id=c.conversation_id AND e.receipt_kind='jsonl') FROM chunks c JOIN chunk_provenance p ON p.chunk_id=c.id WHERE c.conversation_id IN (SELECT value FROM json_each(?1)) AND c.is_sidechain=1 AND p.source_conv_id IS NOT NULL AND p.source_conv_id<>c.conversation_id GROUP BY c.conversation_id,p.source_conv_id")?.query_map([&family],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
     let mut total = 0;
     let bindings: Vec<_> = children
@@ -73,7 +86,7 @@ impl super::Storage {
     pub fn relink_conversation(&self, conversation_id: &str) -> Result<usize> {
         self.with_connection(|conn| {
             let tx = begin_immediate(conn)?;
-            let changed = relink_conversations(&tx, &[conversation_id.into()])?;
+            let changed = advance(&tx, &[conversation_id.into()])?;
             tx.commit()?;
             Ok(changed)
         })
@@ -87,6 +100,10 @@ impl super::Storage {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "relink_tests.rs"]
+pub(crate) mod relink_tests;
 
 #[cfg(test)]
 mod tests {

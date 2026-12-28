@@ -318,7 +318,7 @@ mod tests {
         assert_eq!(answer_word_for("sent", Provider::Agy), "sent to agy");
         assert_eq!(
             answer_word_for("ask_claude", Provider::Codex),
-            "asked the agent"
+            "delivery not confirmed"
         );
     }
 

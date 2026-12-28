@@ -6,6 +6,7 @@ fn bridge_on_upgrades_10_1_2_nested_agy_hooks_and_preserves_foreign_keys() {
     let home = tempfile::tempdir().unwrap();
     let config = home.path().join(".gemini/config");
     fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(home.path().join(".gemini/antigravity-cli")).unwrap();
     let path = config.join("hooks.json");
     let old_handler = |event: &str| {
         json!({

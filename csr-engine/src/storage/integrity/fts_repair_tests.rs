@@ -53,6 +53,35 @@ fn content_check(conn: &Connection) -> rusqlite::Result<usize> {
     )
 }
 
+#[test]
+fn weekly_check_repairs_totals_with_no_dangling_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::open(&dir.path().join("store.db")).unwrap();
+    storage
+        .insert_chunk(&chunk("kept", "alpha beta gamma"), &[0.0; 384])
+        .unwrap();
+    storage
+        .with_connection(|conn| {
+            // Reinsert exactly the same indexed row: the new docsize replaces the old
+            // one, the postings agree, but the averages record counts both inserts.
+            conn.execute(
+                "INSERT INTO chunks_fts(rowid, content) SELECT rowid, content FROM chunks",
+                [],
+            )?;
+            assert_eq!(dangling(conn), 0);
+            assert!(content_check(conn).is_err());
+            Ok(())
+        })
+        .unwrap();
+    assert!(storage.integrity_check_cached(168, true).unwrap());
+    storage
+        .with_connection(|conn| {
+            content_check(conn)?;
+            Ok(())
+        })
+        .unwrap();
+}
+
 fn highlights(conn: &Connection, query: &str) -> rusqlite::Result<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT highlight(chunks_fts, 0, '[', ']') FROM chunks_fts WHERE chunks_fts MATCH ?1",
@@ -162,8 +191,17 @@ fn a_pass_stops_at_its_cap_and_only_a_foreground_caller_rebuilds() {
             assert_eq!(dangling(conn), 1);
 
             strand(conn, "c", "third stranded text", "c now");
+            let generation = || -> i64 {
+                conn.query_row(
+                    "SELECT CAST(value AS INTEGER) FROM meta WHERE key='integrity_fts_totals_generation'",
+                    [],
+                    |r| r.get(0),
+                ).unwrap()
+            };
+            let before = generation();
             let pass = repair_dangling_capped(conn, true, 1)?;
             assert!(pass.rebuilt, "{pass:?}");
+            assert_eq!(generation(), before + 1);
             assert_eq!(dangling(conn), 0);
             content_check(conn)?;
             assert!(highlights(conn, "stranded")?.is_empty());

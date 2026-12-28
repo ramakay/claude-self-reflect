@@ -27,6 +27,8 @@ accepted = [
     "CDLA-Permissive-2.0",
     "MPL-2.0",
     "WTFPL",
+    # rune-text-fonts: the fonts themselves are switched off (Cargo.toml).
+    "OFL-1.1",
 ]
 
 [private]

@@ -567,7 +567,7 @@ pub(super) fn draw_router_map(
     );
     if two_lines {
         let role = if hub_has_routing {
-            children::with_count(b, hub, bridge_card::node_subline(hub, false, 0, true))
+            children::with_count(b, hub, bridge_card::node_subline(b, hub, false, true))
         } else {
             String::new()
         };
@@ -661,8 +661,7 @@ pub(super) fn draw_router_map(
             },
             A::M,
         );
-        let sub =
-            bridge_card::node_subline(peer, orig_idx + 1 == total_nodes, b.card.folded_nodes, true);
+        let sub = bridge_card::node_subline(b, peer, orig_idx + 1 == total_nodes, true);
         let peer_status = bridge_card::uses_peer_status(b, peer);
         let (base_sub, style, color) = if sub.is_empty() && !peer_status {
             (bridge_card::legacy_state_line(peer, now), cap_reg, t.quiet)

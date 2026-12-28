@@ -72,59 +72,75 @@ fn view_state(pane: &Pane) -> String {
     )
 }
 
-#[test]
-fn every_drawn_legend_span_has_the_keyboard_action_at_both_narrow_sizes() {
+fn every_drawn_legend_span_has_the_keyboard_action_at_both_narrow_sizes(rows: usize, pixels: bool) {
     set_cell_override(Some((26, 58)));
     let mouse_room = Room::new(true);
     let keyboard_room = Room::new(true);
-    for rows in [24, 30] {
-        for pixels in [false, true] {
-            let mut pane = draw(&mouse_room, "main", &[], rows, pixels);
-            for usage in [true, false] {
-                let (row, col, _) = spans(&pane)
-                    .into_iter()
-                    .find(|(_, _, key)| key == "v")
-                    .expect("v is visible on Home and Usage");
-                assert!(pane.click(row, col, NOW));
-                assert_eq!(
-                    pane.instrument_open.usage, usage,
-                    "35x{rows}, pixels={pixels}"
-                );
-                pane.frame(COLS, rows, NOW);
-            }
+    let mut pane = draw(&mouse_room, "main", &[], rows, pixels);
+    for usage in [true, false] {
+        let (row, col, _) = spans(&pane)
+            .into_iter()
+            .find(|(_, _, key)| key == "v")
+            .expect("v is visible on Home and Usage");
+        assert!(pane.click(row, col, NOW));
+        assert_eq!(
+            pane.instrument_open.usage, usage,
+            "35x{rows}, pixels={pixels}"
+        );
+        pane.frame(COLS, rows, NOW);
+    }
 
-            for &(name, page, setup) in VIEWS {
-                let pane = draw(&mouse_room, page, setup, rows, pixels);
-                let drawn = spans(&pane);
-                assert!(!drawn.is_empty(), "{name} 35x{rows}, pixels={pixels}");
-                assert_eq!(pane.click_target(0, 0)["popup"], name == "bridge popup");
-                for (row, col, key) in drawn {
-                    let mut mouse = draw(&mouse_room, page, setup, rows, pixels);
-                    let mut keyboard = draw(&keyboard_room, page, setup, rows, pixels);
-                    let context =
-                        format!("{name} 35x{rows}, pixels={pixels}, {key} at {row}:{col}");
-                    let before = view_state(&mouse);
-                    assert_eq!(before, view_state(&keyboard), "{context}");
-                    let clicked = mouse.click(row, col, NOW);
-                    let typed = keyboard.key(if key == "j/k" { "j" } else { &key });
-                    if key == "q" {
-                        assert!(
-                            clicked && !typed,
-                            "{context}: only keyboard q closes the pane"
-                        );
-                        assert_eq!(view_state(&mouse), before, "{context}: q click is inert");
-                    } else {
-                        assert_eq!(clicked, typed, "{context}");
-                        assert_eq!(view_state(&mouse), view_state(&keyboard), "{context}");
-                        assert_eq!(mouse.take_copy(), keyboard.take_copy(), "{context}");
-                        assert_eq!(
-                            scope::is_enabled(&mouse_room.paths.keep),
-                            scope::is_enabled(&keyboard_room.paths.keep),
-                            "{context}"
-                        );
-                    }
-                }
+    for &(name, page, setup) in VIEWS {
+        let pane = draw(&mouse_room, page, setup, rows, pixels);
+        let drawn = spans(&pane);
+        assert!(!drawn.is_empty(), "{name} 35x{rows}, pixels={pixels}");
+        assert_eq!(pane.click_target(0, 0)["popup"], name == "bridge popup");
+        for (row, col, key) in drawn {
+            let mut mouse = draw(&mouse_room, page, setup, rows, pixels);
+            let mut keyboard = draw(&keyboard_room, page, setup, rows, pixels);
+            let context = format!("{name} 35x{rows}, pixels={pixels}, {key} at {row}:{col}");
+            let before = view_state(&mouse);
+            assert_eq!(before, view_state(&keyboard), "{context}");
+            let clicked = mouse.click(row, col, NOW);
+            let typed = keyboard.key(if key == "j/k" { "j" } else { &key });
+            if key == "q" {
+                assert!(
+                    clicked && !typed,
+                    "{context}: only keyboard q closes the pane"
+                );
+                assert_eq!(view_state(&mouse), before, "{context}: q click is inert");
+            } else {
+                assert_eq!(clicked, typed, "{context}");
+                assert_eq!(view_state(&mouse), view_state(&keyboard), "{context}");
+                assert_eq!(mouse.take_copy(), keyboard.take_copy(), "{context}");
+                assert_eq!(
+                    scope::is_enabled(&mouse_room.paths.keep),
+                    scope::is_enabled(&keyboard_room.paths.keep),
+                    "{context}"
+                );
             }
         }
     }
+    set_cell_override(None);
+}
+
+macro_rules! legend_cases {
+    ($($test:ident: $rows:literal, $pixels:literal;)*) => {
+        $(#[test]
+        fn $test() {
+            every_drawn_legend_span_has_the_keyboard_action_at_both_narrow_sizes($rows, $pixels);
+        })*
+        #[test]
+        fn complete_legend_matrix() {
+            let expected: Vec<_> = [24,30].into_iter().flat_map(|r| [false,true].map(|p| (r,p))).collect();
+            assert_eq!([$(($rows,$pixels)),*].as_slice(), expected);
+        }
+    }
+}
+
+legend_cases! {
+    legend_24_text: 24, false;
+    legend_24_pixels: 24, true;
+    legend_30_text: 30, false;
+    legend_30_pixels: 30, true;
 }

@@ -1147,6 +1147,7 @@ fn a_down_daemon_keeps_the_pre_rerank_order_and_never_loads_the_model() {
         &HashMap::new(),
         &HashMap::new(),
         &[],
+        None,
         &CallMemo::default(),
         Some(&proxy),
     );
@@ -1167,6 +1168,7 @@ fn a_down_daemon_keeps_the_pre_rerank_order_and_never_loads_the_model() {
         &HashMap::new(),
         &HashMap::new(),
         &[],
+        None,
         &CallMemo::default(),
         None,
     );

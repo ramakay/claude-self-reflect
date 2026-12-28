@@ -4,10 +4,11 @@
 
 use super::{
     outside::{Outside, Redact},
+    panel,
     rules::{
         act_why, act_why_at, countdown_text, decide, keep_list, keep_rows, mode_of, notice_line,
         num, plan_text, seam_of, width, Act, Ask, Pay, Payback, Resume, Seam, Setting, TurnEnd,
-        COUNTDOWN_MS, REARM_TOKENS,
+        COUNTDOWN_MS,
     },
     watch::keep_of,
     Armed, Compactor, Stopped,
@@ -36,13 +37,15 @@ pub struct PlanOp {
 }
 
 pub fn plan_op(cx: &Ctx, stamp: Option<u64>) -> PlanOp {
-    cx.kept(|s: &mut Compactor| {
-        s.plan_version += 1;
-        PlanOp {
-            stamp: stamp.unwrap_or(s.setting_stamp),
-            sequence: s.plan_version,
-        }
-    })
+    cx.kept(|s: &mut Compactor| next_op(s, stamp))
+}
+
+pub(super) fn next_op(s: &mut Compactor, stamp: Option<u64>) -> PlanOp {
+    s.plan_version += 1;
+    PlanOp {
+        stamp: stamp.unwrap_or(s.setting_stamp),
+        sequence: s.plan_version,
+    }
 }
 
 pub fn current_plan(cx: &Ctx, op: PlanOp) -> bool {
@@ -183,8 +186,9 @@ pub async fn disarm(cx: &Ctx, op: Option<PlanOp>) -> Result<()> {
 
 /// The owner said not now (0, typing, a prompt): the next seam with 20k more context.
 pub async fn cancel_compact(cx: &Ctx, out: &Out, by: &str) -> Result<()> {
-    let (was, compacting) = cx.kept(|s: &mut Compactor| (s.armed.clone(), s.compacting));
-    let Some(was) = was.filter(|_| !compacting) else {
+    // Taken, not read: a countdown that runs out now finds nothing to compact with.
+    let was = cx.kept(|s: &mut Compactor| if s.compacting { None } else { s.armed.take() });
+    let Some(was) = was else {
         return Ok(());
     };
     let op = plan_op(cx, None);
@@ -193,9 +197,8 @@ pub async fn cancel_compact(cx: &Ctx, out: &Out, by: &str) -> Result<()> {
         return Ok(());
     }
     cx.kept(|s: &mut Compactor| s.cancelled_at = Some(was.ctx));
-    let wait = format!("cancelled · waits for {}", k(was.ctx + REARM_TOKENS));
-    let text = plan_text(was.ctx, was.payback.as_ref(), Some(&wait), was.forced);
-    show_plan(cx, out, "planned", Some(text), Map::new(), op).await?;
+    let (text, extra) = panel::cancelled_plan(&was);
+    show_plan(cx, out, "planned", Some(text), extra, op).await?;
     let record = fields(vec![
         one("by", json!(by)),
         one("mode", json!(was.mode.as_str())),
@@ -265,22 +268,23 @@ pub async fn compact_now(
     stamp: Option<u64>,
     operation: Option<PlanOp>,
 ) -> Result<()> {
-    if cx.kept(|s: &mut Compactor| s.compacting) {
+    // With no operation of its own it compacts what stood in the band, unless a cancel took it.
+    let Some(op) = panel::begin(cx, &at, stamp, operation) else {
         return Ok(());
-    }
-    let op = operation.unwrap_or_else(|| plan_op(cx, stamp));
+    };
     let still_auto = || {
         current_plan(cx, op)
             && cx.kept(|s: &mut Compactor| {
                 stamp.is_none_or(|stamp| s.setting == Setting::Auto && s.setting_stamp == stamp)
             })
     };
-    if !still_auto() {
-        return setting_moved(cx, out, &at, by, op).await;
-    }
-    cx.kept(|s: &mut Compactor| s.compacting = true);
-    let done = compaction(cx, out, &at, by, op, &still_auto).await;
-    cx.kept(|s: &mut Compactor| s.compacting = false);
+    // A cancel in between has overtaken it too: `compaction` ends there, and says it was one.
+    let done = if still_auto() || panel::stopped(cx) {
+        compaction(cx, out, &at, by, op, &still_auto).await
+    } else {
+        setting_moved(cx, out, &at, by, op).await
+    };
+    panel::end(cx);
     done
 }
 
@@ -296,7 +300,14 @@ async fn compaction(
     let began = cx.clock.now();
     let why = act_why_at(&at.seam, at.ctx);
     let text = format!("Compacting · {} · {why}", k(at.ctx));
-    show_plan(cx, out, "compacting", Some(text), Map::new(), op).await?;
+    let making = |asked: bool| {
+        panel::named(vec![
+            ("ctx", num(at.ctx)),
+            ("why", json!(why)),
+            ("asked", json!(asked)),
+        ])
+    };
+    show_plan(cx, out, "compacting", Some(text.clone()), making(false), op).await?;
     let keep = keep_of(cx, out.as_ref(), &at.answer).await;
     let mut instructions = keep_list(&keep);
     let receipt = out.receipt(&cx.sid).await;
@@ -316,9 +327,15 @@ async fn compaction(
         one("receipt", json!(receipt.is_some())),
     ]);
     log_compact(cx, out, "start", record).await;
-    if !still_auto() {
+    if !panel::stopped(cx) && !still_auto() {
         return setting_moved(cx, out, at, by, op).await;
     }
+    if !panel::go(cx) {
+        panel::log_stopped(cx, out, at).await;
+        return Ok(());
+    }
+    // From here a cancel comes too late, and the panel shows none.
+    show_plan(cx, out, "compacting", Some(text), making(true), op).await?;
     let mut outcome = "compacted";
     let mut reason: Option<String> = None;
     let mut after: Option<f64> = None;
@@ -406,13 +423,16 @@ async fn compaction(
     if !compacted {
         let said = format!(
             "the compaction did not run ({})",
-            reason.unwrap_or_default()
+            reason.clone().unwrap_or_default()
         );
         let text = plan_text(at.ctx, at.payback.as_ref(), Some(&said), at.forced);
-        return show_plan(cx, out, "planned", Some(text), Map::new(), op).await;
+        let extra = panel::named(vec![("failed", json!(reason)), ("ctx", num(at.ctx))]);
+        return show_plan(cx, out, "planned", Some(text), extra, op).await;
     }
     cx.kept(|s: &mut Compactor| s.cancelled_at = None);
-    show_plan(cx, out, "none", None, Map::new(), op).await?;
+    let done = json!({ "before": num(at.ctx), "after": after.map(num) });
+    let extra = panel::named(vec![("done", done)]);
+    show_plan(cx, out, "none", None, extra, op).await?;
     // One line the phone shows: a notice, which the model never reads; its header keeps it out of
     // CSR's memory.
     let line = notice_line(
@@ -476,7 +496,7 @@ pub async fn offer_instead(
     })?;
     let text = plan_text(at.ctx, at.payback.as_ref(), Some("your press"), at.forced);
     let extra = fields(vec![
-        one("ctx", num(at.ctx)),
+        panel::offer_fields(at, why),
         payback_fields(at.payback.as_ref()),
     ]);
     show_plan(cx, out, "planned", Some(text), extra, op).await
@@ -574,6 +594,7 @@ pub async fn setting_changed(cx: &Ctx, out: &Out, setting: Setting) -> Result<()
         }
     }
     invalidate(cx).await;
+    out.native_codex_choice(setting).await;
     Ok(())
 }
 
@@ -602,6 +623,7 @@ async fn start_countdown(cx: &Ctx, out: &Out, at: Arc<Armed>, op: PlanOp) -> Res
         one("ends_at", num(ends_at / 1000.)),
         one("ctx", num(at.ctx)),
         one("why", json!(why)),
+        one("running", json!(at.seam.running)),
     ]);
     show_plan(cx, out, "countdown", Some(text), extra, op).await?;
     let same = cx.kept(|s: &mut Compactor| {
@@ -732,10 +754,12 @@ pub async fn at_turn_end(cx: &Ctx, out: &Out, answer: &str) -> Result<()> {
             Some("your press")
         };
         let text = plan_text(ctx, at.payback.as_ref(), wait, verdict.forced);
-        let extra = fields(vec![
-            one("ctx", num(ctx)),
-            payback_fields(at.payback.as_ref()),
-        ]);
+        let more = if verdict.act == Act::Offer {
+            panel::offer_fields(&at, &act_why_at(&seam, ctx))
+        } else {
+            panel::named(vec![("ctx", num(ctx)), ("wait", json!(verdict.wait))])
+        };
+        let extra = fields(vec![more, payback_fields(at.payback.as_ref())]);
         show_plan(cx, out, "planned", Some(text), extra, op).await?;
     }
     let record = fields(vec![

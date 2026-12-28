@@ -873,6 +873,7 @@ describe('package contents', () => {
 
   test('the npm package ships the licence files', () => {
     assert.ok(pkg.files.includes('LICENSE'));
+    assert.ok(pkg.files.includes('NOTICE'));
     assert.ok(pkg.files.includes('THIRD_PARTY_LICENSES.txt'));
   });
 
@@ -893,6 +894,9 @@ describe('package contents', () => {
 
   test('every release tarball packs the licence files next to the binary', () => {
     const workflow = readFileSync(join(ROOT, '.github', 'workflows', 'release.yml'), 'utf8');
-    assert.match(workflow, /tar -czvf .* csr-engine LICENSE THIRD_PARTY_LICENSES\.txt/);
+    assert.match(workflow, /tar -czvf .* csr-engine LICENSE NOTICE THIRD_PARTY_LICENSES\.txt/);
+    const stage = readFileSync(join(ROOT, ".github", "actions", "stage-release-assets", "action.yml"), "utf8");
+    assert.match(stage, /csr-engine LICENSE NOTICE THIRD_PARTY_LICENSES\.txt/);
+    assert.match(stage, /package\/NOTICE/);
   });
 });

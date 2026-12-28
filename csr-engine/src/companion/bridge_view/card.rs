@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -8,7 +8,11 @@ use serde_json::Value;
 use crate::bridge::item::Provider;
 use crate::bridge::routing::{Choice, Job, Routing};
 use crate::bridge::store::{PaneRoomItems, SessionRecord};
-use crate::companion::{array, masthead, neon, paths::Paths};
+use crate::companion::{
+    array, masthead,
+    neon::{self, routing::Lane},
+    paths::{vendor_session, Paths},
+};
 
 use super::node_status::{NodeAvailability, READY_SECS};
 use super::runs_info::RoomContext;
@@ -35,8 +39,8 @@ impl BridgeLane {
         match self {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
-            Self::Neon => "AGY",
-            Self::Agy => "AGY",
+            Self::Neon => "agy",
+            Self::Agy => "agy",
         }
     }
 
@@ -118,7 +122,7 @@ impl BridgeNode {
         let harness = lane.name().to_owned();
         let (name, model, role) = if lane == BridgeLane::Neon {
             (
-                "AGY (Neon)".to_owned(),
+                "agy (Neon)".to_owned(),
                 Some("Neon".to_owned()),
                 Some("dreamer".to_owned()),
             )
@@ -145,8 +149,9 @@ impl BridgeNode {
         } else if let Some(provider) = self.lane.provider() {
             crate::bridge::lead::label(provider, self.model.as_deref())
         } else {
-            "AGY (Neon)".to_owned()
+            "agy (Neon)".to_owned()
         };
+        let base = panel_harness_label(self.lane.provider(), base);
         match self
             .role
             .as_deref()
@@ -167,11 +172,26 @@ impl BridgeNode {
     }
 
     fn set_identity(&mut self, provider: Provider, model: Option<String>, role: Option<&str>) {
-        self.harness = crate::bridge::lead::harness(provider).to_owned();
+        self.harness = panel_harness_label(
+            Some(provider),
+            crate::bridge::lead::harness(provider).to_owned(),
+        );
         self.model = model.filter(|m| !m.trim().is_empty());
-        self.name = crate::bridge::lead::label(provider, self.model.as_deref());
+        self.name = panel_harness_label(
+            Some(provider),
+            crate::bridge::lead::label(provider, self.model.as_deref()),
+        );
         self.role = role.map(str::to_owned);
     }
+}
+
+fn panel_harness_label(provider: Option<Provider>, label: String) -> String {
+    if provider == Some(Provider::Agy) {
+        if let Some(rest) = label.strip_prefix("AGY") {
+            return format!("agy{rest}");
+        }
+    }
+    label
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -322,6 +342,12 @@ pub struct BridgeCardSnapshot {
     /// Weekly readings stay available even for lanes with no session in this room.
     #[serde(default)]
     pub weekly: [Option<BridgeGauge>; 3],
+    /// Gemini's 5-hour reading (agy's `window == "5h"`), surfaced beside its weekly bar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_five_hour: Option<BridgeGauge>,
+    /// Why agy gives no reading, and how to put it right (agy_login.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_login: Option<[String; 2]>,
     #[serde(default)]
     pub waiting_deadline: Option<f64>,
     pub nodes: Vec<BridgeNode>,
@@ -338,6 +364,16 @@ pub struct BridgeCardSnapshot {
     pub item_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_task: Option<String>,
+    #[serde(skip)]
+    pub helper_offer: Option<(String, String, String)>,
+    #[serde(skip)]
+    pub(crate) build_choices: Vec<Choice>,
+    #[serde(skip)]
+    pub(crate) architect_choices: Vec<Choice>,
+    #[serde(skip)]
+    pub(crate) helper_today: crate::bridge::helper_assignment::Tally,
+    #[serde(skip)]
+    pub(crate) helper_told: Option<crate::bridge::helper_assignment::Delivery>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routing_lines: Vec<String>,
     /// Subagents under their parent sessions; never entries in `nodes` (SUBAGENTS1).
@@ -352,6 +388,15 @@ pub struct BridgeCardSnapshot {
     /// Open bridge tasks with their leads and bound sessions (T1.3); empty when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub teams: Vec<super::teams::BridgeTeam>,
+    /// Rune's node map only (empty otherwise): every session's node before peers are folded
+    /// into one, and every child the store still keeps.
+    #[serde(skip)]
+    pub unfolded: Vec<BridgeNode>,
+    #[serde(skip)]
+    pub map_children: Vec<super::children::BridgeChild>,
+    /// And each lane by what a person knows it as, "Codex Sol".
+    #[serde(skip)]
+    pub lane_words: std::collections::BTreeMap<String, super::runs_info::LaneWords>,
     #[serde(skip)]
     session_activity: HashMap<String, SessionActivity>,
 }
@@ -369,6 +414,8 @@ impl Default for BridgeCardSnapshot {
         Self {
             api: None,
             weekly: [None; 3],
+            gemini_five_hour: None,
+            gemini_login: None,
             viewer_provider: None,
             room_viewer: None,
             room_lead: None,
@@ -385,17 +432,30 @@ impl Default for BridgeCardSnapshot {
             has_live_run: false,
             item_count: 0,
             next_task: None,
+            helper_offer: None,
+            build_choices: Vec::new(),
+            architect_choices: Vec::new(),
+            helper_today: Default::default(),
+            helper_told: None,
             routing_lines: Vec::new(),
             children: Vec::new(),
             bg: Default::default(),
             balance: Vec::new(),
             teams: Vec::new(),
+            unfolded: Vec::new(),
+            map_children: Vec::new(),
+            lane_words: Default::default(),
             session_activity: HashMap::new(),
         }
     }
 }
 
 impl BridgeCardSnapshot {
+    /// What Gemini's row needs beside its week: the five-hour reading, and why there is none.
+    pub(crate) fn gemini(&self) -> (Option<BridgeGauge>, Option<&[String; 2]>) {
+        (self.gemini_five_hour, self.gemini_login.as_ref())
+    }
+
     pub(crate) fn room_viewer_index(&self) -> Option<usize> {
         let viewer = self.room_viewer.as_ref()?;
         self.nodes
@@ -412,7 +472,24 @@ impl BridgeCardSnapshot {
     }
 
     fn bind_routing(&mut self, room: &RoomContext, routing: &Routing) {
+        self.build_choices.clone_from(&routing.build_choices);
+        self.architect_choices
+            .clone_from(&routing.architect_choices);
+        self.helper_told.clone_from(&routing.delivery);
         self.next_task.clone_from(&routing.next_label);
+        self.helper_offer = routing.next_label.as_ref().and_then(|task| {
+            routing
+                .choices
+                .iter()
+                .find(|choice| choice.rank == Some(1) && choice.lane.is_some() && !choice.needs_yes)
+                .and_then(|choice| {
+                    Some((
+                        task.clone(),
+                        choice.lane.clone()?,
+                        choice.offer_reason.clone(),
+                    ))
+                })
+        });
         self.routing_lines.clone_from(&routing.fallback);
         if routing.waiting {
             self.routing_lines
@@ -535,7 +612,7 @@ impl BridgeCardSnapshot {
         match self.viewer() {
             Provider::Claude => "For Claude".to_owned(),
             Provider::Codex => "For Codex".to_owned(),
-            Provider::Agy => "For AGY".to_owned(),
+            Provider::Agy => "For agy".to_owned(),
         }
     }
 
@@ -768,8 +845,11 @@ impl BridgeCardSnapshot {
             (role_rank, n.state != "looping, stopped", lane_rank)
         });
         self.folded_nodes = 0;
-        // The viewer and the Neon reader are never folded away.
-        let keeps = |n: &BridgeNode| n.is_self || n.lane == BridgeLane::Neon;
+        let is_reader = |n: &BridgeNode| {
+            n.lane == BridgeLane::Neon
+                || (n.role.as_deref() == Some("dreamer") && n.sessions.is_empty())
+        };
+        let keeps = |n: &BridgeNode| n.is_self || is_reader(n);
         while self.nodes.len() > 5 {
             let Some(index) = self
                 .nodes
@@ -782,9 +862,9 @@ impl BridgeCardSnapshot {
             self.folded_nodes += self.nodes.remove(index).session_count();
         }
         // "+N more" is drawn on the last node. It must not read as the dreamer's, so when the
-        // Neon reader came last, a peer takes the last place.
+        // reader came last, a peer takes the last place.
         let len = self.nodes.len();
-        if self.folded_nodes > 0 && len > 1 && self.nodes[len - 1].lane == BridgeLane::Neon {
+        if self.folded_nodes > 0 && len > 1 && is_reader(&self.nodes[len - 1]) {
             self.nodes.swap(len - 2, len - 1);
         }
     }
@@ -793,6 +873,27 @@ impl BridgeCardSnapshot {
 impl BridgeSnapshot {
     /// Add the home card's gauge readings and live reader state from this frame.
     pub fn with_card(
+        self,
+        paths: &Paths,
+        repo: &Path,
+        viewer_sid: &str,
+        data: &Value,
+        figure: &Value,
+        now: f64,
+    ) -> Self {
+        self.with_card_using_runs(
+            paths,
+            repo,
+            viewer_sid,
+            data,
+            figure,
+            now,
+            &mut super::FrameRuns::new(&mut Default::default()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::companion) fn with_card_using_runs(
         mut self,
         paths: &Paths,
         repo: &Path,
@@ -800,6 +901,7 @@ impl BridgeSnapshot {
         data: &Value,
         figure: &Value,
         now: f64,
+        runs: &mut super::FrameRuns<'_>,
     ) -> Self {
         if !self.enabled
             || (self.card.viewer_provider.is_none()
@@ -840,6 +942,13 @@ impl BridgeSnapshot {
             .map_or_else(Vec::new, |room| {
                 super::children::load(&paths.keep, room, now)
             });
+        self.card.map_children = self
+            .room
+            .as_deref()
+            .filter(|_| self.enabled && super::room_reads_kept())
+            .map_or_else(Vec::new, |room| {
+                super::children::load_for_map(&paths.keep, room, now)
+            });
         self.card.include_live_codex(data, repo, bare);
         self.card.bg = Default::default();
         self.card.teams = Vec::new();
@@ -849,25 +958,53 @@ impl BridgeSnapshot {
             }
         }
 
-        let room_ctx = self
-            .room
-            .as_deref()
-            .filter(|_| self.enabled)
-            .map(|room| {
-                super::runs_info::load_room_context(&paths.keep, repo, room, bare, data, now)
-            })
-            .unwrap_or_default();
-        self.card.has_live_run = room_ctx.has_live_run;
-
         let (lead, observers) = self
             .room
             .as_deref()
             .filter(|_| self.enabled)
             .map(|room| crate::bridge::lead::room_roles(&paths.keep, room))
             .unwrap_or_default();
+        // The existing nodes, this viewer and the room lead are the sessions whose run
+        // details can land on a node below. Stopped workers are considered separately by the
+        // run registry, since a stop window can create a node even for a departed peer.
+        let mut displayed: HashSet<&str> = self
+            .card
+            .nodes
+            .iter()
+            .flat_map(|node| node.sessions.iter().map(String::as_str))
+            .collect();
+        displayed.insert(bare);
+        if let Some(info) = &lead {
+            displayed.insert(info.origin.session.as_str());
+        }
+        let mut room_ctx = self
+            .room
+            .as_deref()
+            .filter(|_| self.enabled)
+            .map(|room| {
+                super::runs_info::load_room_context(
+                    &paths.keep,
+                    repo,
+                    room,
+                    bare,
+                    data,
+                    now,
+                    runs.get(&paths.keep),
+                    &displayed,
+                )
+            })
+            .unwrap_or_default();
+        drop(displayed);
+        if let Some(room) = self.room.as_deref().filter(|_| self.enabled) {
+            room_ctx.routing = runs.lanes(room, bare, room_ctx.routing.take(), now);
+        }
+        self.card.has_live_run = room_ctx.has_live_run;
+
         self.card.room_lead = lead.as_ref().map(|o| o.origin.provider);
         self.card.viewer_is_lead = lead.as_ref().is_some_and(|o| o.origin.session == bare);
-        self.card.room_lead_label = lead.as_ref().map(|info| info.label.clone());
+        self.card.room_lead_label = lead
+            .as_ref()
+            .map(|info| panel_harness_label(Some(info.origin.provider), info.label.clone()));
 
         let claude = claude_week(data, figure, now);
         let week = &data["codex"]["week"];
@@ -878,7 +1015,11 @@ impl BridgeSnapshot {
             now,
         );
         let gemini = gemini_week(&data["limits"], now);
+        let gemini_5h = gemini_five_hour(&data["limits"], now);
         self.card.weekly = [claude, codex, gemini];
+        self.card.gemini_five_hour = gemini_5h;
+        self.card.gemini_login =
+            serde_json::from_value(data["limits"]["agy_login"].clone()).unwrap_or_default();
         self.card.api = ApiMeter::of(data);
 
         // Expand non-Neon nodes to per-session entries so every role/model stays distinct,
@@ -1082,14 +1223,50 @@ impl BridgeSnapshot {
             }
         }
 
+        self.card.unfolded = if super::room_reads_kept() {
+            self.card.nodes.clone()
+        } else {
+            Vec::new()
+        };
         self.card.merge_roleless_peers();
 
-        if neon::selected(paths) {
+        let vendor_route = vendor_session(viewer_sid)
+            .and_then(|_| data["reader"]["lane"].as_str().and_then(Lane::parse))
+            .filter(|lane| lane.is_remote());
+        if let Some(route) = vendor_route.or_else(|| {
+            data["reader"]["neon"]
+                .as_bool()
+                .unwrap_or_else(|| neon::selected(paths))
+                .then_some(Lane::Neon)
+        }) {
             let receipt = neon::last(paths, viewer_sid);
-            let state = neon_state(repo, &data["look"], &receipt, now);
-            let mut neon = BridgeNode::new(BridgeLane::Neon, state, vec![]);
+            let look = crate::companion::dreams::pane_look(data, viewer_sid);
+            let state = neon_state(repo, look, &receipt, now);
+            let lane = match route {
+                Lane::CodexSol => BridgeLane::Codex,
+                Lane::AgyClaude | Lane::AgyGpt => BridgeLane::Agy,
+                Lane::Neon if data["reader"]["native"] == "agy" => BridgeLane::Agy,
+                _ => BridgeLane::Neon,
+            };
+            let mut neon = BridgeNode::new(lane, state, vec![]);
+            if route != Lane::Neon || data["reader"]["native"].is_string() {
+                neon.name = data["reader"]["native"]
+                    .as_str()
+                    .unwrap_or_else(|| route.label())
+                    .into();
+                neon.role = Some("dreamer".into());
+            }
+            if let Some(reason) = data["reader"]["denied_reason"]
+                .as_str()
+                .filter(|_| data["reader"]["native"].is_string())
+            {
+                neon.state = reason
+                    .split_once(':')
+                    .map_or(reason, |(_, text)| text)
+                    .to_owned();
+            }
             if neon.state.starts_with("reading") {
-                neon.working_since = data["look"]["at"].as_f64();
+                neon.working_since = look["at"].as_f64();
                 neon.event_id = neon.working_since.map(|at| format!("neon:read:{at}"));
             } else {
                 neon.event_id = receipt["at"].as_f64().map(|at| format!("neon:done:{at}"));
@@ -1100,16 +1277,31 @@ impl BridgeSnapshot {
         if let Some(routing) = &room_ctx.routing {
             self.card.bind_routing(&room_ctx, routing);
         }
+        self.card.lane_words.clone_from(&room_ctx.lane_words);
         for node in &mut self.card.nodes {
             node.gauge = match node.lane {
                 BridgeLane::Claude => claude,
                 BridgeLane::Codex => codex,
-                BridgeLane::Neon | BridgeLane::Agy => gemini,
+                BridgeLane::Agy
+                    if node.sessions.is_empty() && node.role.as_deref() == Some("dreamer") =>
+                {
+                    None
+                }
+                BridgeLane::Neon | BridgeLane::Agy => gemini.or(gemini_5h),
             };
         }
         self.card.arrange_nodes();
         if self.enabled {
             self.card.balance = super::balance::lines(&self.card, &paths.keep);
+            if let Some(room) = self.room.as_deref() {
+                self.card.helper_today = crate::bridge::helper_assignment::today_data(
+                    &paths.keep,
+                    room,
+                    runs.get(&paths.keep),
+                    now,
+                );
+                self.card.balance.push(self.card.helper_today.words());
+            }
         }
         self
     }
@@ -1129,7 +1321,9 @@ fn claude_week(data: &Value, figure: &Value, now: f64) -> Option<BridgeGauge> {
     let week = array(&figure["quotas"])
         .iter()
         .find(|q| q["code"] == "7D")?;
-    let at = if data["claude_fields"]["rate_limits"]
+    let at = if week["at"].is_number() {
+        &week["at"]
+    } else if data["claude_fields"]["rate_limits"]
         .as_object()
         .is_some_and(|rates| !rates.is_empty())
     {
@@ -1140,28 +1334,42 @@ fn claude_week(data: &Value, figure: &Value, now: f64) -> Option<BridgeGauge> {
     BridgeGauge::from_reading(week["used"].as_f64(), at, &week["resets"], now)
 }
 
-fn gemini_week(limits: &Value, now: f64) -> Option<BridgeGauge> {
+fn gemini_bucket(limits: &Value, window: &str, now: f64) -> Option<BridgeGauge> {
     let reading = limits.get("agy").unwrap_or(&limits["agy_bridge"]);
     let group = array(&reading["groups"])
         .iter()
         .find(|g| g["name"] == "Gemini Models")?;
     let bucket = array(&group["buckets"])
         .iter()
-        .find(|b| b["window"] == "weekly")?;
-    let left = bucket["left"].as_f64().filter(|n| (0. ..=1.).contains(n))?;
-    BridgeGauge::from_reading(
-        Some((1. - left) * 100.),
-        &reading["at"],
-        &bucket["resets"],
-        now,
-    )
+        .find(|b| b["window"] == window)?;
+    let raw_left = bucket["left"].as_f64().filter(|n| (0. ..=1.).contains(n))?;
+    let expired = masthead::seconds_of(&bucket["resets"]).is_some_and(|r| r > 0. && r <= now);
+    let (left, resets) = if expired {
+        (1., &Value::Null)
+    } else {
+        (raw_left, &bucket["resets"])
+    };
+    BridgeGauge::from_reading(Some((1. - left) * 100.), &reading["at"], resets, now)
+}
+
+fn gemini_week(limits: &Value, now: f64) -> Option<BridgeGauge> {
+    gemini_bucket(limits, "weekly", now)
+}
+
+fn gemini_five_hour(limits: &Value, now: f64) -> Option<BridgeGauge> {
+    gemini_bucket(limits, "5h", now)
 }
 
 fn neon_state(repo: &Path, look: &Value, receipt: &Value, now: f64) -> String {
     let read_at = receipt["at"].as_f64();
+    let timeout = if look["session"].as_str().and_then(vendor_session).is_some() {
+        125.
+    } else {
+        60.
+    };
     if look["kind"] == "looking"
         && look["at"].as_f64().is_some_and(|at| {
-            (0. ..60.).contains(&(now - at)) && read_at.is_none_or(|read| at > read)
+            (0. ..timeout).contains(&(now - at)) && read_at.is_none_or(|read| at > read)
         })
     {
         return repo.file_name().map_or_else(
@@ -1172,6 +1380,12 @@ fn neon_state(repo: &Path, look: &Value, receipt: &Value, now: f64) -> String {
     if let Some(outcome) = receipt["outcome"].as_str() {
         if let Some(reason) = neon::reasons::node_state(outcome, read_at, now) {
             return reason;
+        }
+        if let Some(reason) = outcome.strip_prefix("reader-denied:") {
+            return format!("CSR paused · {reason}");
+        }
+        if let Some(reason) = outcome.strip_prefix("reader-error:") {
+            return format!("Reader error: {reason}");
         }
     }
     read_at.map_or_else(
@@ -1363,7 +1577,7 @@ mod tests {
         card.arrange_nodes();
         let labels: Vec<_> = card.nodes.iter().map(BridgeNode::full_label).collect();
         assert!(
-            labels.iter().any(|l| l == "AGY (Neon) · dreamer"),
+            labels.iter().any(|l| l == "agy (Neon) · dreamer"),
             "the Neon reader was folded away: {labels:?}"
         );
         assert_eq!(card.nodes.len(), 5);
@@ -1428,6 +1642,11 @@ mod tests {
             claude_week(&data, &figure, now).unwrap().label(),
             "67% left · 14m old"
         );
+        // A week fetched apart from the session's windows has its own age.
+        let window = json!({"used_percentage": 40., "resets_at": 20_000., "at": now - 60.});
+        let figure = json!({"quotas": [masthead::quota_slot("7D", &window, now)]});
+        let gauge = claude_week(&data, &figure, now).unwrap();
+        assert_eq!((gauge.percent, gauge.age_seconds), (40., 60.));
     }
 
     #[test]
@@ -1476,5 +1695,70 @@ mod tests {
             ),
             "Neon reads every 3 min · next in 2m"
         );
+    }
+
+    #[test]
+    fn gemini_buckets_extract_both_windows_and_refill_expired_resets() {
+        let now = 1_800_000_000.;
+        let limits = json!({
+            "agy": {
+                "at": now - 60.,
+                "groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"window": "5h", "left": 0.9937, "resets": now + 14_400.},
+                        {"window": "weekly", "left": 0.3079, "resets": now + 259_200.}
+                    ]
+                }]
+            }
+        });
+        let week = gemini_week(&limits, now).unwrap();
+        let five = gemini_five_hour(&limits, now).unwrap();
+        assert!(((100. - week.percent) - 30.79).abs() < 1e-6);
+        assert_eq!(week.resets_at, Some(now + 259_200.));
+        assert!(((100. - five.percent) - 99.37).abs() < 1e-6);
+        assert_eq!(five.resets_at, Some(now + 14_400.));
+
+        // Expired resets (resets <= now, epoch or RFC3339) refill to 100% left (0% used) with no reset.
+        let expired = json!({
+            "agy": {
+                "at": now - 120.,
+                "groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"window": "5h", "left": 0.25, "resets": now},
+                        {"window": "weekly", "left": 0.40, "resets": "2020-01-01T00:00:00Z"}
+                    ]
+                }]
+            }
+        });
+        let exp_week = gemini_week(&expired, now).unwrap();
+        let exp_five = gemini_five_hour(&expired, now).unwrap();
+        assert_eq!(exp_week.percent, 0.);
+        assert_eq!(exp_week.resets_at, None);
+        assert_eq!(exp_five.percent, 0.);
+        assert_eq!(exp_five.resets_at, None);
+
+        // Null / zero reset keeps reading percent with resets_at == None; stale agy_bridge is flagged.
+        let null_reset = json!({
+            "agy_bridge": {
+                "at": now - 3660.,
+                "groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"window": "5h", "left": 0.85, "resets": Value::Null},
+                        {"window": "weekly", "left": 0.61, "resets": 0.}
+                    ]
+                }]
+            }
+        });
+        let stale_w = gemini_week(&null_reset, now).unwrap();
+        let stale_5 = gemini_five_hour(&null_reset, now).unwrap();
+        assert!((stale_w.percent - 39.).abs() < 1e-6);
+        assert_eq!(stale_w.resets_at, None);
+        assert!(stale_w.stale());
+        assert!((stale_5.percent - 15.).abs() < 1e-6);
+        assert_eq!(stale_5.resets_at, None);
+        assert!(stale_5.stale());
     }
 }

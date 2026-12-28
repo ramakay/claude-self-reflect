@@ -18,6 +18,7 @@ use tokio::sync::{RwLock, Semaphore};
 use crate::search::SearchEngine;
 use crate::storage::{queries, Storage};
 
+mod duplicates;
 pub mod page_repeats;
 pub mod probe;
 
@@ -263,37 +264,12 @@ fn frozen_id(sample: Option<&ProbeSample>) -> Option<String> {
 
 /// Exact-content duplicate rate over every `chunks` row (SQLite BINARY
 /// equality: no trimming, no normalization). Report only: nothing is deleted
-/// or changed. An empty table has zero counts and a null rate.
-///
-/// Distinct rows are counted by a 128-bit BLAKE3 digest of each row's bytes, held
-/// in memory. `COUNT(DISTINCT content)` made SQLite build a temp b-tree of every
-/// chunk's full text, which spilled to disk on a large corpus: about 1.2 GB of
-/// writes a run (issue #326). The digests take 16 bytes a row and write nothing;
-/// a collision across millions of rows is far below one in a billion.
+/// or changed. An empty table has zero counts and a null rate. How it is counted:
+/// [`duplicates`].
 pub fn duplicate_report(storage: &Storage) -> Result<DuplicateReport> {
-    let (total, distinct): (u64, u64) = storage.with_connection(|conn| {
-        let mut statement = conn.prepare("SELECT content FROM chunks")?;
-        let mut rows = statement.query([])?;
-        let mut seen: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
-        let mut total = 0u64;
-        while let Some(row) = rows.next()? {
-            let digest = blake3::hash(row.get_ref(0)?.as_bytes()?);
-            let mut key = [0u8; 16];
-            key.copy_from_slice(&digest.as_bytes()[..16]);
-            seen.insert(key);
-            total += 1;
-        }
-        Ok((total, seen.len() as u64))
-    })?;
-    let distinct = distinct.min(total);
-    let duplicate_rows = total - distinct;
-    Ok(DuplicateReport {
-        at: Utc::now().to_rfc3339(),
-        total,
-        distinct,
-        duplicate_rows,
-        rate: (total > 0).then(|| duplicate_rows as f64 / total as f64),
-    })
+    let mut count = duplicates::Count::default();
+    while storage.with_connection(|conn| count.slice(conn))? {}
+    Ok(count.report(Utc::now().to_rfc3339()))
 }
 
 /// Whether a measurement is due at `now`: never attempted, or the last
@@ -340,6 +316,7 @@ pub(crate) struct Measured {
 
 /// Measure: the canary for this binary, the duplicate rate and the recall
 /// probe. Nothing is written. `None` when `cancel` was raised.
+#[cfg(test)]
 pub(crate) async fn measure_health(
     storage: &Storage,
     search: &Arc<RwLock<SearchEngine>>,
@@ -347,6 +324,31 @@ pub(crate) async fn measure_health(
     refresh_sample: bool,
     now: DateTime<Utc>,
     cancel: &AtomicBool,
+) -> Result<Option<Measured>> {
+    let always = Duration::zero();
+    measure(
+        storage,
+        search,
+        backend,
+        refresh_sample,
+        now,
+        cancel,
+        always,
+    )
+    .await
+}
+
+/// The canary for this binary, the duplicate rate and the recall probe. Duplicates are counted
+/// only when the last count is `count_after` old. Nothing is written. `None` when `cancel` was
+/// raised.
+async fn measure(
+    storage: &Storage,
+    search: &Arc<RwLock<SearchEngine>>,
+    backend: &dyn probe::ProbeBackend,
+    refresh_sample: bool,
+    now: DateTime<Utc>,
+    cancel: &AtomicBool,
+    count_after: Duration,
 ) -> Result<Option<Measured>> {
     let snapshot = load_health(storage)?;
     let at = now.to_rfc3339();
@@ -360,15 +362,17 @@ pub(crate) async fn measure_health(
     if cancel.load(Ordering::SeqCst) {
         return Ok(None);
     }
-    let duplicates = match duplicate_report(storage) {
-        Ok(mut report) => {
-            report.at = at.clone();
-            Some(report)
+    let duplicates = if duplicates::due(&snapshot.state, now, count_after) {
+        match duplicates::count(storage, at.clone(), cancel).await {
+            Ok(Some(report)) => Some(report),
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                tracing::warn!(%error, "duplicate-rate measurement failed");
+                None
+            }
         }
-        Err(error) => {
-            tracing::warn!(%error, "duplicate-rate measurement failed");
-            None
-        }
+    } else {
+        None
     };
 
     let load = probe::load_or_create_sample(storage, &snapshot, refresh_sample, now)?;
@@ -428,7 +432,8 @@ pub(crate) fn commit_measured(storage: &Storage, measured: &Measured) -> Result<
         if report.grade == ProbeGrade::Error {
             state.last_probe_error = Some(report.clone());
         } else {
-            let rate = state.duplicates.as_ref().and_then(|d| d.rate);
+            // A run has one date: a rate that was counted at another time has no place in it.
+            let rate = measured.duplicates.as_ref().and_then(|d| d.rate);
             state.probe = Some(report.clone());
             state.last_probe_error = None;
             snapshot.runs.push(RunRecord::from_probe(&report, rate));
@@ -455,11 +460,34 @@ pub async fn run_health(
     now: DateTime<Utc>,
     cancel: &AtomicBool,
 ) -> Result<Option<HealthRun>> {
+    let always = Duration::zero();
+    run(
+        storage,
+        search,
+        backend,
+        refresh_sample,
+        now,
+        cancel,
+        always,
+    )
+    .await
+}
+
+/// [`run_health`], counting duplicates only when the last count is `count_after` old.
+async fn run(
+    storage: &Storage,
+    search: &Arc<RwLock<SearchEngine>>,
+    backend: &dyn probe::ProbeBackend,
+    refresh_sample: bool,
+    now: DateTime<Utc>,
+    cancel: &AtomicBool,
+    count_after: Duration,
+) -> Result<Option<HealthRun>> {
     for attempt in 0..2 {
         // a repeat has nothing to refresh: the other process already did
         let refresh = refresh_sample && attempt == 0;
-        let Some(measured) = measure_health(storage, search, backend, refresh, now, cancel).await?
-        else {
+        let measured = measure(storage, search, backend, refresh, now, cancel, count_after).await?;
+        let Some(measured) = measured else {
             return Ok(None);
         };
         if let Some(run) = commit_measured(storage, &measured)? {
@@ -561,7 +589,8 @@ pub async fn health_tick(
     if shutdown.load(Ordering::SeqCst) {
         return Tick::Shutdown;
     }
-    let outcome = run_health(storage, search, backend, false, now, shutdown).await;
+    let count_after = Duration::days(duplicates::COUNTED_FOR_DAYS);
+    let outcome = run(storage, search, backend, false, now, shutdown, count_after).await;
     drop(permit);
     match outcome {
         Ok(Some(run)) => Tick::Ran(Box::new(run)),

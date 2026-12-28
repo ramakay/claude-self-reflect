@@ -1,6 +1,9 @@
 use crate::{
     engine::Engine,
-    import::{codex_rollout::AgentChunker, ConversationChunk},
+    import::{
+        codex_rollout::{dirty_rows, AgentChunker},
+        ConversationChunk,
+    },
     provenance::{ChunkEvidence, ChunkProvenance},
     storage::queries,
 };
@@ -47,6 +50,17 @@ pub(super) fn update(
     let mut end = stable.clone();
     chunks.extend(end.chunks(sid, project, &stamp, &rows[stable_rows..])?);
     if expected.as_ref() != Some(&fingerprint) {
+        // A cursor writes only the new end of a session. Rows an older build
+        // filed under another name move too, so the session stays in one project.
+        if project != "_unscoped" {
+            crate::import::codex_rollout::project_repair::relabel(
+                db,
+                sid,
+                "agy_conversation",
+                project,
+                &mut || false,
+            )?;
+        }
         apply(
             engine,
             path,
@@ -107,7 +121,28 @@ fn apply(
         })?;
         Ok(rows.collect::<rusqlite::Result<HashMap<String, String>>>()?)
     })?;
+    // Write the rows that changed. A pass without a cursor reads the whole
+    // session, and one new message must not rewrite all the others.
+    let mut stale = old_content
+        .keys()
+        .cloned()
+        .collect::<std::collections::HashSet<_>>();
+    let changed = dirty_rows(
+        db,
+        ("agy_conversation", false),
+        &mut stale,
+        &mut Vec::new(),
+        &chunks.iter().map(|(c, e)| (c, e)).collect::<Vec<_>>(),
+    )?
+    .into_iter()
+    .collect::<std::collections::HashSet<_>>();
+    let chunks = chunks
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, chunk)| changed.contains(&i).then_some(chunk))
+        .collect::<Vec<_>>();
     let prior_vectors = vectors(engine, &chunks, &old_content)?;
+    old_content.retain(|id, _| stale.contains(id));
     let mut fresh = HashMap::new();
     let needs_embedding = chunks
         .iter()
@@ -122,9 +157,6 @@ fn apply(
         let embedded = engine.embeddings().embed(&texts)?;
         ensure!(embedded.len() == batch.len(), "embedding batch incomplete");
         fresh.extend(batch.iter().map(|chunk| chunk.id.clone()).zip(embedded));
-    }
-    for (chunk, _) in &chunks {
-        old_content.remove(&chunk.id);
     }
     let _operation = db.operation_lock()?;
     let fence = db.change_fence()?;
@@ -153,6 +185,7 @@ fn apply(
             )?;
             queries::replace_chunk_evidence_in(tx, evidence)?;
         }
+        crate::storage::sidechain_provenance::drain_import(tx, sid)?;
         queries::upsert_import_state_explicit(tx, &path.to_string_lossy(), sid, total, stamp)?;
         queries::set_meta(tx, key, fingerprint)
     })?;

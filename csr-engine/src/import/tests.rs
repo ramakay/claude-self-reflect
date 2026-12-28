@@ -171,6 +171,9 @@ fn joined_input_text(inputs: &crate::storage::artifact_provenance::InputEnvelope
         .join("|")
 }
 
+#[path = "tests/harness_rows_tests.rs"]
+mod harness_rows_tests;
+
 #[path = "tests/mixed_tests.rs"]
 mod mixed_tests;
 

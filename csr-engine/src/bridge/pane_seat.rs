@@ -18,7 +18,7 @@
 //! answered each server's own panes).
 use super::item::Provider;
 use super::pane_binding::{self, CodexPaneBinding};
-use super::store::{BridgeStore, PublishOutcome};
+use super::store::{BridgeStore, PublishOutcome, SessionRecord};
 use crate::companion::app::pane_cmd::{Outside, Ran, Real as RealOutside};
 use crate::process::CommandDeadline;
 use async_trait::async_trait;
@@ -28,6 +28,18 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+
+#[path = "pane_seat/codex_writer.rs"]
+mod codex_writer;
+#[path = "pane_seat/lead_presence.rs"]
+mod lead_presence;
+#[cfg(test)]
+pub(super) use lead_presence::confirmed_gone;
+pub(super) use lead_presence::confirmed_gone_at;
+#[cfg(feature = "rune-native")]
+#[path = "pane_seat/duck_ready.rs"]
+pub(crate) mod duck_ready;
+pub(super) use codex_writer::local_writer_is_open_at;
 
 /// The label of the CSR pane (`pane_cmd::LABEL`).
 const CSR_LABEL: &str = "CSR";
@@ -58,6 +70,10 @@ pub(crate) trait Herdr {
     fn env(&self, name: &str) -> Option<String>;
     /// herdr server sockets on this machine: `~/.config/herdr/sessions/*/herdr.sock`.
     fn sockets(&self) -> Vec<PathBuf>;
+    /// Whether the same-user, enrolled Codex process has this exact writer file open.
+    fn codex_writer_is_open(&self, _target: &SessionRecord, _deadline: Instant) -> bool {
+        false
+    }
     /// Run one herdr command against `socket` (for example `["pane", "list"]`); the stdout of
     /// a zero exit, or `None`.
     fn run(&self, socket: &Path, args: &[&str]) -> Option<String>;
@@ -515,6 +531,13 @@ pub(crate) fn wake_addressed(
         }
     }
     let Some((socket, agent)) = found else {
+        if provider == Provider::Codex
+            && !codex_pane_binding_disabled(herdr)
+            && !any_socket_failed
+            && codex_writer::verified_open_writer(db, sent, session, herdr, deadline, now)
+        {
+            return codex_writer::PULL_IN_OWNER_APP;
+        }
         return "no_verified_target";
     };
     let (Some(pane), Some(terminal)) = (agent["pane_id"].as_str(), agent["terminal_id"].as_str())
@@ -681,6 +704,10 @@ impl Herdr for RealHerdr {
             .collect();
         found.sort();
         found
+    }
+
+    fn codex_writer_is_open(&self, target: &SessionRecord, deadline: Instant) -> bool {
+        codex_writer::local_writer_is_open(target, deadline)
     }
 
     fn run(&self, socket: &Path, args: &[&str]) -> Option<String> {

@@ -15,21 +15,21 @@ pub fn insert_chunk_provenance(
     chunk_id: &str,
     prov: &ChunkProvenance,
 ) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT OR REPLACE INTO chunk_provenance (chunk_id, author, source_conv_id, supersedes)
          VALUES (?1, ?2, ?3, ?4)",
-        params![
-            chunk_id,
-            prov.author.as_str(),
-            prov.source_conv_id,
-            prov.supersedes,
-        ],
-    )?;
+    )?
+    .execute(params![
+        chunk_id,
+        prov.author.as_str(),
+        prov.source_conv_id,
+        prov.supersedes
+    ])?;
     Ok(())
 }
 
 pub fn insert_provenance_event(conn: &Connection, event: &ProvenanceEvent) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO provenance_events
             (event_id, conversation_id, message_key, seq, channel, trust_tier,
              parent_event_id, receipt_kind, receipt_ref, observed_at)
@@ -43,8 +43,8 @@ pub fn insert_provenance_event(conn: &Connection, event: &ProvenanceEvent) -> Re
             receipt_kind = CASE WHEN provenance_events.receipt_kind = 'unreconstructible'
                                 THEN excluded.receipt_kind ELSE provenance_events.receipt_kind END,
             observed_at = CASE WHEN excluded.receipt_kind IN ('source_missing', 'source_unparsed', 'source_unmatched', 'plan_file')
-                               THEN excluded.observed_at ELSE provenance_events.observed_at END",
-        params![
+                               THEN excluded.observed_at ELSE provenance_events.observed_at END"
+    )?.execute(params![
             event.event_id,
             event.conversation_id,
             event.message_key,
@@ -55,8 +55,7 @@ pub fn insert_provenance_event(conn: &Connection, event: &ProvenanceEvent) -> Re
             event.receipt_kind,
             event.receipt_ref,
             event.observed_at,
-        ],
-    )?;
+        ])?;
     Ok(())
 }
 
@@ -108,10 +107,10 @@ pub fn replace_chunk_evidence(conn: &Connection, evidence: &ChunkEvidence) -> Re
 
 /// [`replace_chunk_evidence`] inside a transaction the caller already holds.
 pub(crate) fn replace_chunk_evidence_in(conn: &Connection, evidence: &ChunkEvidence) -> Result<()> {
-    let relink = evidence_needs_relink(conn, evidence)?;
+    let relink = super::sidechain_provenance::needs_relink(conn, evidence)?;
     replace_chunk_evidence_inner(conn, evidence)?;
     if relink {
-        super::sidechain_provenance::relink_conversations(
+        super::sidechain_provenance::advance(
             conn,
             &evidence
                 .events
@@ -123,29 +122,6 @@ pub(crate) fn replace_chunk_evidence_in(conn: &Connection, evidence: &ChunkEvide
         super::artifact_provenance::lower_from(conn, &[("chunk", &evidence.chunk_id)], &[])?;
     }
     Ok(())
-}
-
-fn evidence_needs_relink(conn: &Connection, evidence: &ChunkEvidence) -> Result<bool> {
-    for event in &evidence.events {
-        if event.parent_event_id.is_some() {
-            return Ok(true);
-        }
-        let (session,message):(Option<i64>,Option<i64>)=conn.query_row("SELECT MIN(trust_tier),MIN(CASE WHEN message_key=?2 THEN trust_tier END) FROM provenance_events WHERE conversation_id=?1",params![event.conversation_id,event.message_key],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        if session.is_none()
-            || session.is_some_and(|t| t > event.trust_tier.as_i64())
-            || message.is_some_and(|t| t > event.trust_tier.as_i64())
-        {
-            return Ok(true);
-        }
-    }
-    Ok(conn
-        .query_row(
-            "SELECT is_sidechain FROM chunks WHERE id=?1",
-            [&evidence.chunk_id],
-            |r| r.get::<_, bool>(0),
-        )
-        .optional()?
-        .unwrap_or(false))
 }
 
 pub fn replace_chunk_evidence_batch(conn: &Connection, evidence: &[ChunkEvidence]) -> Result<()> {
@@ -164,6 +140,7 @@ pub fn replace_chunk_evidence_batch(conn: &Connection, evidence: &[ChunkEvidence
 pub fn replace_backfill_evidence_batch(
     conn: &Connection,
     evidence: &[ChunkEvidence],
+    relink: impl FnOnce(&Connection) -> Result<usize>,
 ) -> Result<usize> {
     if evidence.is_empty() {
         return Ok(0);
@@ -190,7 +167,7 @@ pub fn replace_backfill_evidence_batch(
         }
     }
     if written > 0 {
-        super::sidechain_provenance::relink(&tx)?;
+        relink(&tx)?;
     }
     tx.commit()?;
     Ok(written)
@@ -200,27 +177,25 @@ fn replace_chunk_evidence_inner(conn: &Connection, evidence: &ChunkEvidence) -> 
     for event in &evidence.events {
         insert_provenance_event(conn, event)?;
     }
-    conn.execute(
-        "DELETE FROM chunk_spans WHERE chunk_id = ?1",
-        [&evidence.chunk_id],
-    )?;
+    conn.prepare_cached("DELETE FROM chunk_spans WHERE chunk_id = ?1")?
+        .execute([&evidence.chunk_id])?;
     for span in &evidence.spans {
         anyhow::ensure!(
             span.chunk_id == evidence.chunk_id,
             "span chunk id does not match evidence chunk id"
         );
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO chunk_spans
                 (chunk_id, event_id, start_char, end_char, content_hash)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                span.chunk_id,
-                span.event_id,
-                span.start_char as i64,
-                span.end_char as i64,
-                span.content_hash,
-            ],
-        )?;
+        )?
+        .execute(params![
+            span.chunk_id,
+            span.event_id,
+            span.start_char as i64,
+            span.end_char as i64,
+            span.content_hash,
+        ])?;
     }
 
     let (tier, tool_chars, span_count, unknown_share, chunk_content): (
@@ -275,10 +250,12 @@ fn replace_chunk_evidence_inner(conn: &Connection, evidence: &ChunkEvidence) -> 
         "provided tool-result share does not match persisted spans: actual={tool_result_share:?}, expected={:?}, spans={span_count}, chars={chunk_chars}, tool_chars={tool_chars}",
         evidence.tool_result_share,
     );
-    conn.execute(
-        "UPDATE chunks SET min_trust = ?2, tool_result_share = ?3 WHERE id = ?1",
-        params![evidence.chunk_id, min_trust.as_i64(), tool_result_share],
-    )?;
+    conn.prepare_cached("UPDATE chunks SET min_trust = ?2, tool_result_share = ?3 WHERE id = ?1")?
+        .execute(params![
+            evidence.chunk_id,
+            min_trust.as_i64(),
+            tool_result_share
+        ])?;
     Ok(())
 }
 
@@ -608,7 +585,9 @@ pub fn insert_chunk_with_source(
     embedding: &[f32],
     source: &str,
 ) -> Result<()> {
-    conn.execute(
+    // Preparing the upsert also compiles both arms' trigger programs.
+    // Reuse the statement across passages on the same connection.
+    conn.prepare_cached(
         "INSERT INTO chunks (id, conversation_id, project_name, timestamp, content, message_count, summary, seq, is_sidechain, source)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(id) DO UPDATE SET
@@ -620,8 +599,8 @@ pub fn insert_chunk_with_source(
              summary = excluded.summary,
              seq = excluded.seq,
              is_sidechain = excluded.is_sidechain,
-             source = excluded.source",
-        params![
+             source = excluded.source"
+    )?.execute(params![
             chunk.id,
             chunk.conversation_id,
             chunk.project_name,
@@ -632,8 +611,7 @@ pub fn insert_chunk_with_source(
             chunk.seq as i64,
             chunk.is_sidechain as i64,
             source,
-        ],
-    )?;
+        ])?;
 
     conn.execute(
         "INSERT INTO chunk_embeddings (chunk_id, embedding) VALUES (?1, ?2)
@@ -714,7 +692,7 @@ pub fn rescope_sidechain_conversation(
             params![conversation_id, parent_conversation_id],
         )?;
     }
-    super::sidechain_provenance::relink_conversations(&tx, &[conversation_id.into()])?;
+    super::sidechain_provenance::advance_or_repair(&tx, &[conversation_id.into()], needs_repair)?;
     tx.commit()?;
     Ok(())
 }
@@ -1092,70 +1070,10 @@ pub fn conversation_eval_scan(
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
-/// [`conversation_eval_scan`] for several conversations in one query per 200
-/// ids: the rows of each conversation, keyed by conversation id. A
-/// conversation with no chunk is absent from the map.
-pub fn conversation_eval_scan_many(
-    conn: &Connection,
-    conversation_ids: &[String],
-    like_patterns: &[&str],
-    output_patterns: &[&str],
-) -> Result<HashMap<String, Vec<EvalScanRow>>> {
-    let any_of = |first: usize, count: usize| {
-        if count == 0 {
-            "0".to_string()
-        } else {
-            (first..first + count)
-                .map(|i| format!("c.content LIKE ?{i}"))
-                .collect::<Vec<_>>()
-                .join(" OR ")
-        }
-    };
-    let marked = any_of(1, like_patterns.len());
-    let output_marked = any_of(1 + like_patterns.len(), output_patterns.len());
-    let first_id = 1 + like_patterns.len() + output_patterns.len();
-    let mut found: HashMap<String, Vec<EvalScanRow>> = HashMap::new();
-    for batch in conversation_ids.chunks(200) {
-        let marks = (first_id..first_id + batch.len())
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT c.conversation_id, c.id, c.seq, p.author, ({marked}), ({output_marked}),
-                    CASE WHEN p.author = 'assistant'
-                          AND (c.content LIKE '%[Bash:%'
-                               OR c.content LIKE '%external_agent_tool_call: Bash%')
-                         THEN c.content END,
-                    p.source_conv_id
-             FROM chunks c LEFT JOIN chunk_provenance p ON p.chunk_id = c.id
-             WHERE c.conversation_id IN ({marks})"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mut args: Vec<&dyn rusqlite::ToSql> = Vec::new();
-        args.extend(like_patterns.iter().map(|p| p as &dyn rusqlite::ToSql));
-        args.extend(output_patterns.iter().map(|p| p as &dyn rusqlite::ToSql));
-        args.extend(batch.iter().map(|id| id as &dyn rusqlite::ToSql));
-        let rows = stmt.query_map(args.as_slice(), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                EvalScanRow {
-                    id: row.get(1)?,
-                    seq: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                    author: row.get(3)?,
-                    marked: row.get::<_, i64>(4)? != 0,
-                    output_marked: row.get::<_, i64>(5)? != 0,
-                    bash_text: row.get(6)?,
-                    source_conv: row.get(7)?,
-                },
-            ))
-        })?;
-        for row in rows {
-            let (conversation, scan) = row?;
-            found.entry(conversation).or_default().push(scan);
-        }
-    }
-    Ok(found)
-}
+#[path = "eval_scan_fast.rs"]
+mod eval_scan_fast;
+
+pub use eval_scan_fast::conversation_eval_scan_many;
 
 /// The cached trust floor and tool-result share of some chunks, one query per
 /// 500 ids. A chunk the table does not hold is absent from the map; a chunk
@@ -2465,37 +2383,7 @@ pub(super) fn search_projects_matched(
     if projects.contains(&"all") {
         anyhow::bail!("`all` is the unscoped search, not a project");
     }
-    let wanted = serde_json::to_string(projects)?;
-    // (rowid, bm25) of the kept rows, per project, best first.
-    let mut kept: Vec<Vec<(i64, f64)>> = vec![Vec::new(); projects.len()];
-    {
-        let mut stmt = conn.prepare_cached(
-            "SELECT c.rowid, c.project_name, bm25(chunks_fts)
-             FROM chunks c
-             JOIN chunks_fts fts ON fts.rowid = c.rowid
-             WHERE chunks_fts MATCH ?1
-               AND c.project_name IN (SELECT value FROM json_each(?2))
-             ORDER BY fts.rank",
-        )?;
-        let mut rows = stmt.query(params![fts_query, wanted])?;
-        let mut open = projects.len();
-        while let Some(row) = rows.next()? {
-            let name: String = row.get(1)?;
-            let Some(slot) = projects.iter().position(|p| *p == name) else {
-                continue;
-            };
-            if kept[slot].len() >= limit {
-                continue;
-            }
-            kept[slot].push((row.get(0)?, row.get(2)?));
-            if kept[slot].len() == limit {
-                open -= 1;
-                if open == 0 {
-                    break;
-                }
-            }
-        }
-    }
+    let kept = super::chunk_keyword::rank_projects(conn, &fts_query, limit, projects)?;
     let rowids: Vec<i64> = kept.iter().flatten().map(|(rowid, _)| *rowid).collect();
     if rowids.is_empty() {
         return Ok(out);
@@ -3022,24 +2910,22 @@ pub fn get_unenriched_conversations(
     // Uses equality JOIN on conversation_id (not LIKE) for correctness and performance.
     // Ordered by most recent chunk timestamp so recent conversations are enriched first.
     //
-    // The per-conversation MAX is taken in a subquery grouped by
-    // `conversation_id` alone, which streams off `idx_chunks_conversation`.
-    // Grouping the join by `(conversation_id, file_path)` instead built a
-    // temp B-tree over every chunk row: 65.7 MB written to a SQLite temp
-    // file on every call at 777k chunks, i.e. every extraction tick (30 s in
-    // the daemon, 60 s in each MCP server) — ~3.9 GB/h per server. Same rows,
-    // same order; the outer sort only sees one row per conversation.
+    // The enrichment state comes first and the chunks are read last, off
+    // `idx_chunks_conversation`, one row for each conversation that is left:
+    // this runs every 30 s. A conversation's last stored chunk is its newest.
+    // The newest of all its chunks read every row of all that wait, 7.8 GB for
+    // 4,913 conversations, and pushed the search index out of memory.
     let mut stmt = conn.prepare(
-        "SELECT g.conversation_id, MIN(i.file_path)
-         FROM (SELECT conversation_id, MAX(timestamp) AS latest
-               FROM chunks GROUP BY conversation_id) g
-         JOIN import_state i ON i.conversation_id = g.conversation_id
+        "SELECT i.conversation_id, MIN(i.file_path)
+         FROM import_state i
          LEFT JOIN enrichment_state e
-             ON e.conversation_id = g.conversation_id AND e.enrichment_type = ?1
+             ON e.conversation_id = i.conversation_id AND e.enrichment_type = ?1
          WHERE (e.status IS NULL OR e.status IN ('failed', 'pending'))
            AND NOT (?1 = 'ai_narrative' AND COALESCE(e.batch_failures, 0) >= 3)
-         GROUP BY g.conversation_id
-         ORDER BY g.latest DESC
+           AND EXISTS (SELECT 1 FROM chunks c WHERE c.conversation_id = i.conversation_id)
+         GROUP BY i.conversation_id
+         ORDER BY (SELECT c.timestamp FROM chunks c WHERE c.conversation_id = i.conversation_id
+                   ORDER BY c.rowid DESC LIMIT 1) DESC
          LIMIT ?2",
     )?;
     let rows = stmt.query_map(params![enrichment_type, limit as i64], |row| {
@@ -3422,9 +3308,9 @@ pub(crate) fn mark_file_imported_at(
     conn.execute(
         "INSERT INTO import_state (
              file_path, conversation_id, chunks_imported, file_mtime,
-             csr_tool_blocks_suppressed, csr_hook_wrappers_scrubbed
+             csr_tool_blocks_suppressed, csr_hook_wrappers_scrubbed, skill_bodies_suppressed
          )
-         VALUES (?1, ?2, ?3, ?4, 0, 0)
+         VALUES (?1, ?2, ?3, ?4, 0, 0, 0)
          ON CONFLICT(file_path) DO UPDATE SET
              conversation_id = excluded.conversation_id,
              chunks_imported = excluded.chunks_imported,
@@ -3434,9 +3320,9 @@ pub(crate) fn mark_file_imported_at(
     Ok(())
 }
 
-/// Atomically persist import state and apply only newly observed per-file CSR
-/// suppression totals. The import-state row is written before counter deltas;
-/// any failure rolls both back.
+/// Test helper for the current mtime. The import-state row and counter deltas
+/// are committed atomically.
+#[cfg(test)]
 pub(crate) fn mark_file_imported_with_suppression(
     conn: &mut Connection,
     path: &Path,
@@ -3446,7 +3332,7 @@ pub(crate) fn mark_file_imported_with_suppression(
     mark_file_imported_with_suppression_at(conn, path, chunks, suppression, &file_mtime_str(path))
 }
 
-/// [`mark_file_imported_with_suppression`] with the revision the caller parsed,
+/// Record import state and suppression with the revision the caller parsed,
 /// not one sampled now: a file that grew since must still read as changed.
 pub(crate) fn mark_file_imported_with_suppression_at(
     conn: &mut Connection,
@@ -3507,6 +3393,7 @@ pub(crate) fn mark_imported_in(
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_string())
         .unwrap_or_default();
+    let skill_bodies = import_counters::previous_skill_bodies(tx, &path_str)?;
 
     tx.execute(
         "INSERT OR REPLACE INTO import_state
@@ -3524,6 +3411,8 @@ pub(crate) fn mark_imported_in(
         ],
     )?;
     bump_secret_counters(tx, &previous_secrets, &persisted_secrets)?;
+    let skill_count = suppression.skill_bodies_suppressed as i64;
+    import_counters::record_skill_bodies(tx, &path_str, skill_bodies, skill_count)?;
 
     if tool_delta > 0 {
         let split_value = get_meta(tx, "csr_tool_blocks_suppressed")?;
@@ -3539,17 +3428,7 @@ pub(crate) fn mark_imported_in(
             &(current + tool_delta).to_string(),
         )?;
     }
-    if wrapper_delta > 0 {
-        let current = get_meta(tx, "csr_hook_wrappers_scrubbed")?
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(0);
-        set_meta(
-            tx,
-            "csr_hook_wrappers_scrubbed",
-            &(current + wrapper_delta).to_string(),
-        )?;
-    }
-    Ok(())
+    import_counters::add_to_total(tx, "csr_hook_wrappers_scrubbed", wrapper_delta)
 }
 
 /// Meta key for the all-kinds redaction total; per-kind totals sit under
@@ -3651,19 +3530,19 @@ pub fn import_paths_for_conversations(
     Ok(out)
 }
 
-/// Read the stored mtime for an import_state row keyed by an arbitrary `file_path`
-/// string. Aux-source adapters (plans, tasks, ...) key `import_state` by a synthetic
-/// id (e.g. `"plan:<slug>"`) that isn't a real filesystem path, so `is_file_imported`
-/// (which stats the path itself) can't be reused — this never touches the filesystem.
+/// Read the stamp without a stat. A synthetic key such as `plan:<slug>` has no file.
 pub fn get_import_state_mtime(conn: &Connection, file_path: &str) -> Result<Option<String>> {
-    conn.query_row(
-        "SELECT file_mtime FROM import_state WHERE file_path = ?1",
-        params![file_path],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(Into::into)
+    conn.prepare_cached(IMPORT_STAMP)
+        .or_else(|_| conn.prepare_cached("SELECT file_mtime FROM import_state WHERE file_path=?1"))?
+        .query_row([file_path], |row| row.get(0))
+        .optional()
+        .map_err(Into::into)
 }
+
+// SQLite prefers the unique path index, then reads the table for the stamp.
+// Older read-only stores can use that plan until the background installer builds the index.
+const IMPORT_STAMP: &str =
+    "SELECT file_mtime FROM import_state INDEXED BY idx_import_stamp WHERE file_path=?1";
 
 /// Upsert an import_state row with a caller-supplied mtime, for aux-source adapters
 /// whose "file_path" key is synthetic. Mirrors `mark_file_imported`'s INSERT OR
@@ -5971,6 +5850,9 @@ pub fn get_memory_registry_by_origin_session(
     }
     Ok(out)
 }
+
+#[path = "import_counters.rs"]
+mod import_counters;
 
 #[cfg(test)]
 #[path = "queries_tests.rs"]

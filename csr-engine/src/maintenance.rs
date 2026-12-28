@@ -283,6 +283,11 @@ pub struct DbHolder {
 /// Every process other than this one holding `db` or its `-wal` open, per
 /// `lsof`. An error when `lsof` cannot run: nothing can then be verified.
 pub fn other_holders(db: &Path) -> Result<Vec<DbHolder>> {
+    other_holders_within(db, Duration::from_secs(3))
+}
+
+/// [`other_holders`], with the time `lsof` and the name lookups may take.
+fn other_holders_within(db: &Path, limit: Duration) -> Result<Vec<DbHolder>> {
     let wal = PathBuf::from(format!("{}-wal", db.display()));
     let files = [db.to_path_buf(), wal]
         .into_iter()
@@ -291,7 +296,7 @@ pub fn other_holders(db: &Path) -> Result<Vec<DbHolder>> {
     if files.is_empty() {
         return Ok(Vec::new());
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + limit;
     let mut command = std::process::Command::new("lsof");
     command.arg("-t").arg("--").args(&files);
     let output = command_output(
@@ -826,7 +831,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("csr-engine.db");
         std::fs::write(&db, b"").unwrap();
-        assert!(other_holders(&db).unwrap().is_empty());
+        // Here the time limit only guards against a hang; a busy machine needs more.
+        let holders = || other_holders_within(&db, Duration::from_secs(30)).unwrap();
+        assert!(holders().is_empty());
         let mut holder = std::process::Command::new("tail")
             .arg("-f")
             .arg(&db)
@@ -835,7 +842,7 @@ mod tests {
         // lsof sees the child once it has opened the file.
         let mut seen = Vec::new();
         for _ in 0..50 {
-            seen = other_holders(&db).unwrap();
+            seen = holders();
             if !seen.is_empty() {
                 break;
             }

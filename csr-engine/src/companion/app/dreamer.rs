@@ -16,6 +16,7 @@
 //! What the TypeScript ran as processes (the removed `lease.py`, the removed `pane.py`, `git`) is
 //! `outside::Outside`, so the engine never spawns itself and a test puts a stand-in in its place.
 
+pub(crate) mod again;
 mod answers;
 mod look;
 pub mod outside;
@@ -27,6 +28,7 @@ mod verdicts;
 mod ysk_part;
 
 pub use self::answers::{answered, sent_to_claude, settled_in_the_pane, typed_past};
+pub(crate) use self::look::ASKED_NEWS_COOLDOWN_MS;
 use self::{
     look::{dream, Trigger},
     outside::{Here, Outside},
@@ -414,6 +416,16 @@ fn on_digit(outside: Arc<dyn Outside>) -> Handler {
             let kind = e["origin"]["kind"].as_str();
             let yours = matches!(kind, Some("composer" | "bridge"));
             let text = e["text"].as_str().unwrap_or("");
+            // A dream CSR put in the prompt itself opens an errand of CSR's, not a turn of the
+            // person's: the pace and the band read this mark until the next prompt.
+            let errand = {
+                let (outside, text) = (outside.clone(), text.to_owned());
+                tokio::task::spawn_blocking(move || outside.errand(&text)).await?
+            };
+            crate::companion::app::state::mark_errand(&cx, errand)?;
+            if errand {
+                return Ok(Reply::none());
+            }
             let _ = settled_in_the_pane(&cx).await;
             let on = dreams_on(&cx).await;
             if on {

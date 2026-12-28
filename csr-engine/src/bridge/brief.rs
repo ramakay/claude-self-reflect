@@ -11,7 +11,7 @@
 //! A subagent is the vendor hook's to skip: it never calls `deliver_once`.
 //!
 //! Every vendor's prompt hook calls [`deliver_once`] where it called `lead::inject` before. It
-//! records the session's presence (an interactive prompt stamps the owner's window), delivers a
+//! records the session's presence (an apparent interactive prompt locates a delivery window), delivers a
 //! pending handoff or the one room brief, and answers whether it wrote a block. When it
 //! answers true, the hook skips the 512 B push on that prompt; its items stay pending.
 use super::{
@@ -49,6 +49,13 @@ fn clock(at: f64) -> String {
     } else {
         text
     }
+}
+
+pub(super) fn goal_block(line: &str, now: f64) -> String {
+    format!(
+        "{BRIEF_HEADER}, read {}\n{line}\n{BRIDGE_SENTINEL}",
+        clock(now)
+    )
 }
 
 /// A clock time that carries its day when the day is not `now`'s: `19:58 -08:00` today,
@@ -207,8 +214,24 @@ pub(crate) struct Party {
     pub session: String,
     /// Display label, cleaned (`Codex (Astra)`, `Claude Code`).
     pub label: String,
-    /// Pane / `bridge team` session name (`team::name_of`), cleaned.
+    /// The viewer's handle or another party's roster name, cleaned.
     pub name: String,
+}
+
+/// The handle in the brief's `You:` line and on this session's masthead.
+pub(crate) fn session_handle(keep: &Path, provider: Provider, session: &str) -> String {
+    let session = super::team::bare(session);
+    let (name, source) = super::team::name_of_in_keep_cached(
+        keep,
+        provider,
+        session,
+        super::team::Titles::default(),
+    );
+    if source == "dream" {
+        super::team::fallback_name(provider, session)
+    } else {
+        clean(&name)
+    }
 }
 
 fn flat_label(label: &str) -> String {
@@ -229,14 +252,18 @@ impl Party {
         }
     }
 
-    fn named(keep: &Path, provider: Provider, session: &str, label: String) -> Self {
-        let raw = super::team::name_of_in_keep_cached(
-            keep,
-            provider,
-            session,
-            super::team::Titles::default(),
-        )
-        .0;
+    fn named(
+        lookup: &super::team::NameLookup<'_>,
+        provider: Provider,
+        session: &str,
+        label: String,
+    ) -> Self {
+        let raw = if provider == Provider::Claude {
+            lookup.claude(session, Default::default()).1.roster.0
+        } else {
+            super::team::name_of_in_keep_cached(lookup.keep, provider, session, Default::default())
+                .0
+        };
         Self {
             provider,
             session: session.to_owned(),
@@ -312,6 +339,8 @@ pub(crate) struct BriefView {
     #[serde(skip)]
     pub tasks_older_hidden: usize,
     pub asks: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_goal: Option<String>,
     pub verdict: Verdict,
     pub next: String,
     /// Codex and agy only: the command that opens the CSR pane in a second terminal, for a
@@ -358,6 +387,7 @@ pub(crate) fn sample_view() -> BriefView {
             status: "open".into(),
         }],
         tasks_older_hidden: 0,
+        shared_goal: None,
         asks: vec!["Ship the scrub, then `stop` after \"one\" commit".into()],
         verdict: Verdict::Follow,
         next: "Next: follow the lead.".into(),
@@ -368,6 +398,7 @@ pub(crate) fn sample_view() -> BriefView {
 }
 
 /// The room brief for `me`, or `None` when no brief is due (see the module notes). Reads only.
+#[cfg(test)]
 pub(crate) fn build(
     keep: &Path,
     db: &BridgeStore,
@@ -460,6 +491,7 @@ pub(crate) fn render(v: &BriefView) -> String {
         None => "Owner's window: not seen yet.".into(),
     });
     head.extend(v.claude_models.clone());
+    head.extend(v.shared_goal.clone());
     // The block ends with the pane command (design section 5): it closes the next line, after
     // the take tool and the take command, so the next line stays the block's last line.
     let next = match &v.pane {
@@ -498,7 +530,7 @@ thread_local! {
 }
 
 /// True inside a managed worker run (`CSR_BRIDGE_RUN`), which gets no brief.
-fn managed_run() -> bool {
+pub(super) fn managed_run() -> bool {
     #[cfg(test)]
     if MANAGED_RUN.with(std::cell::Cell::get) {
         return true;
@@ -545,7 +577,8 @@ fn room_display_name(
     }
 }
 
-/// The room brief as data for `me`, or `None` when no brief is due. Reads only.
+/// The room brief as data for `me`, or `None` when no brief is due.
+#[cfg(test)]
 pub(crate) fn view(
     keep: &Path,
     db: &BridgeStore,
@@ -554,6 +587,18 @@ pub(crate) fn view(
     mode: Mode,
     now: f64,
 ) -> Result<Option<BriefView>> {
+    view_with_lookup(&super::team::NameLookup::new(keep), db, room, me, mode, now)
+}
+
+pub(super) fn view_with_lookup(
+    lookup: &super::team::NameLookup<'_>,
+    db: &BridgeStore,
+    room: &str,
+    me: &Origin,
+    mode: Mode,
+    now: f64,
+) -> Result<Option<BriefView>> {
+    let keep = lookup.keep;
     if !scope::is_enabled(keep) || !scope::is_provider_enabled(keep, me.provider) || managed_run() {
         return Ok(None);
     }
@@ -579,7 +624,10 @@ pub(crate) fn view(
         .iter()
         .filter(|r| r.room == room && lead::in_progress(r))
         .collect();
-    if view.is_none() && runs.is_empty() && tasks.is_empty() && peers == 0 {
+    let shared_goal =
+        super::goal_consumers::brief_line(keep, db, room, &me.session, me.provider, now);
+    if view.is_none() && runs.is_empty() && tasks.is_empty() && peers == 0 && shared_goal.is_none()
+    {
         return Ok(None);
     }
 
@@ -590,21 +638,30 @@ pub(crate) fn view(
                 .map_or(Provider::Claude, |r| r.provider);
             Some(OwnerPart {
                 this_session: session == me.session,
-                who: Party::named(keep, provider, &session, lead::label(provider, None)),
+                who: Party::named(lookup, provider, &session, lead::label(provider, None)),
                 at,
             })
         }
         None => None,
     };
     let lead = view.as_ref().map(|v| LeadPart {
-        who: Party::named(keep, v.origin.provider, &v.origin.session, clean(&v.label)),
+        who: Party::named(
+            lookup,
+            v.origin.provider,
+            &v.origin.session,
+            clean(&v.label),
+        ),
         standing: v.standing,
         mode: v.mode,
         last_active: v.last_active,
-        driver: v
-            .driver
-            .as_ref()
-            .map(|d| Party::named(keep, d.provider, &d.session, lead::label(d.provider, None))),
+        driver: v.driver.as_ref().map(|d| {
+            Party::named(
+                lookup,
+                d.provider,
+                &d.session,
+                lead::label(d.provider, None),
+            )
+        }),
         term: (v.term > 0).then_some(v.term),
         lease_until: v.lease_until,
         lease_source: v.lease_source.clone(),
@@ -614,7 +671,11 @@ pub(crate) fn view(
     let me_judgment = lead::eligible::judge(&policy, &me_facts);
     let me_eligible =
         me_judgment.eligible && me_judgment.class == Some(lead::eligible::Class::Lead);
-    let verdict = standing::verdict(view.as_ref(), me, mode, me_eligible);
+    let verdict = if db.is_independent(&me.session)? {
+        Verdict::Independent
+    } else {
+        standing::verdict(view.as_ref(), me, mode, me_eligible)
+    };
     let better_candidate = if verdict == Verdict::Take {
         let cfg = super::config::repo_root(Path::new(&me.worktree))
             .ok()
@@ -648,7 +709,7 @@ pub(crate) fn view(
                 .is_some_and(|o| o.session == me.session);
             let winner_display = match &winner.origin {
                 Some(orig) => {
-                    Party::named(keep, orig.provider, &orig.session, clean(&winner.label)).short()
+                    Party::named(lookup, orig.provider, &orig.session, clean(&winner.label)).short()
                 }
                 None => clean(&winner.label),
             };
@@ -658,15 +719,37 @@ pub(crate) fn view(
         None
     };
     let lead_who = lead.as_ref().map(|l| &l.who);
+    let mut team = super::team::roster_with_walk(
+        lookup,
+        db,
+        room,
+        super::team::Viewer {
+            session: &me.session,
+            provider: Some(me.provider),
+            ..Default::default()
+        },
+        now,
+        false,
+    )
+    .unwrap_or_default();
+    super::team::apply_to_roster(&mut team);
+    let name = if me.provider == Provider::Claude {
+        team.iter().find(|m| m.you).map_or_else(
+            || clean(&lookup.claude(&me.session, Default::default()).1.roster.0),
+            |m| clean(&m.name),
+        )
+    } else {
+        session_handle(keep, me.provider, &me.session)
+    };
     Ok(Some(BriefView {
         read_at: now,
         room: room_display_name(keep, db, room, me, view.as_ref(), now),
-        you: Party::named(
-            keep,
-            me.provider,
-            &me.session,
-            lead::label(me.provider, None),
-        ),
+        you: Party {
+            provider: me.provider,
+            session: me.session.clone(),
+            label: lead::label(me.provider, None),
+            name,
+        },
         mode,
         next: next_line(verdict, lead_who, view.as_ref(), better_candidate.as_ref()),
         verdict,
@@ -693,18 +776,8 @@ pub(crate) fn view(
             .collect(),
         tasks_older_hidden: open_tasks.older_hidden,
         asks: owner_asks(db, room, &workers, MAX_ASKS)?,
-        team: super::team::roster_cached(
-            keep,
-            db,
-            room,
-            super::team::Viewer {
-                session: &me.session,
-                provider: Some(me.provider),
-                ..Default::default()
-            },
-            now,
-        )
-        .unwrap_or_default(),
+        shared_goal,
+        team,
         claude_models: super::capacity::read(None, keep, now).words(),
     }))
 }
@@ -732,6 +805,7 @@ fn next_line(
 ) -> String {
     let exe = engine_path();
     match verdict {
+        Verdict::Independent => "Next: independent. Continue your work and use the room to exchange notes.".into(),
         Verdict::Follow => {
             let lead = lead_who
                 .map(Party::short)
@@ -806,9 +880,69 @@ pub(super) fn deliver_prompt(
     now: f64,
     write: impl FnOnce(&str) -> bool,
 ) -> bool {
+    deliver_with_lookup(
+        &super::team::NameLookup::new(keep),
+        db,
+        room,
+        me,
+        (mode, human),
+        now,
+        write,
+    )
+}
+
+pub(super) fn deliver_with_lookup(
+    lookup: &super::team::NameLookup<'_>,
+    db: &BridgeStore,
+    room: &str,
+    me: &Origin,
+    (mode, human): (Mode, bool),
+    now: f64,
+    write: impl FnOnce(&str) -> bool,
+) -> bool {
+    let keep = lookup.keep;
+    let hint = super::helper_assignment::hint(keep, room, me, now);
+    let Some(hint) = hint else {
+        return deliver_without_helper_hint(lookup, db, room, me, (mode, human), now, write);
+    };
+    let mut write = Some(write);
+    let sent = deliver_without_helper_hint(lookup, db, room, me, (mode, human), now, |block| {
+        let joined = format!("{block}\n{}\n[[CSR:BRIDGE]]", hint.words);
+        let fits = joined.len() <= BRIEF_MAX_BYTES;
+        let ok = write
+            .take()
+            .is_some_and(|w| w(if fits { &joined } else { block }));
+        if ok && fits {
+            hint.delivered(keep);
+        }
+        ok
+    });
+    if sent {
+        return true;
+    }
+    if let Some(write) = write {
+        if scope::is_enabled(keep) && write(&format!("{}\n[[CSR:BRIDGE]]", hint.words)) {
+            hint.delivered(keep);
+            return true;
+        }
+    }
+    false
+}
+
+fn deliver_without_helper_hint(
+    lookup: &super::team::NameLookup<'_>,
+    db: &BridgeStore,
+    room: &str,
+    me: &Origin,
+    (mode, human): (Mode, bool),
+    now: f64,
+    write: impl FnOnce(&str) -> bool,
+) -> bool {
+    let keep = lookup.keep;
     if !scope::is_enabled(keep) {
         return false;
     }
+    // Apparent interactive typing is useful for delivery, but never proves physical input.
     if let Err(e) = db.note_presence(&me.session, mode, human, now) {
         tracing::debug!(error = %store::safe_err(&e), "bridge presence skipped");
     }
@@ -824,25 +958,66 @@ pub(super) fn deliver_prompt(
         let _ = db.mark_briefed(&me.session, now);
         return true;
     }
-    if !matches!(db.briefed(&me.session), Ok(false)) {
+    let briefed = db.briefed(&me.session);
+    if managed_run() || matches!(briefed, Ok(true)) {
+        let goals = super::goals::delivery::pending(keep, db, room, me, now);
+        let mut appended = false;
+        let changed = super::goal_consumers::deliver_change(keep, db, room, me, now, |s| {
+            write.take().is_some_and(|w| match &goals {
+                Some(goals) => {
+                    appended = w(&format!("{s}\n{}", goals.block));
+                    appended
+                }
+                None => w(s),
+            })
+        });
+        if let Some(goals) = &goals {
+            // No shared-goal change on this prompt: the derived block goes alone.
+            if let Some(w) = write.take() {
+                appended = w(&goals.block);
+            }
+            if appended {
+                goals.delivered(db);
+            }
+        }
+        return changed || appended;
+    }
+    if !matches!(briefed, Ok(false)) {
         return false;
     }
-    let block = match build(keep, db, room, me, mode, now) {
-        Ok(Some(block)) => block,
-        Ok(None) => return false,
+    let brief = match view_with_lookup(lookup, db, room, me, mode, now) {
+        Ok(view) => view.map(|view| render(&view)),
         Err(e) => {
             tracing::debug!(error = %store::safe_err(&e), "room brief skipped");
             return false;
         }
     };
+    // A solo owner window gets no brief and still gets its goals. Goals that do not fit beside
+    // the brief stay pending and go with the next prompt.
+    let goals = super::goals::delivery::pending(keep, db, room, me, now)
+        .filter(|goals| goals.fits_beside(brief.as_deref(), me.provider));
+    let block = match (&brief, &goals) {
+        (Some(brief), Some(goals)) => format!("{brief}\n{}", goals.block),
+        (Some(brief), None) => brief.clone(),
+        (None, Some(goals)) => goals.block.clone(),
+        (None, None) => return false,
+    };
     let Some(write) = write.take() else {
         return false;
     };
-    if write(&block) {
-        let _ = db.mark_briefed(&me.session, now);
-        return true;
+    if !write(&block) {
+        return false;
     }
-    false
+    if let Some(goals) = &goals {
+        goals.delivered(db);
+    }
+    if let Some(brief) = &brief {
+        if let Some(line) = brief.lines().find(|s| s.starts_with("Shared goal · ")) {
+            super::goal_consumers::remember(db, room, &me.session, line);
+        }
+        let _ = db.mark_briefed(&me.session, now);
+    }
+    true
 }
 
 #[cfg(test)]

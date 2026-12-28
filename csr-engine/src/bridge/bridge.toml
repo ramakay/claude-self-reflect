@@ -4,7 +4,7 @@ lanes = {}
 [defaults]
 timezone = "Etc/UTC"
 watch_poll_secs = 30
-auto_handoff = false
+auto_handoff = true
 
 [safety]
 forbid_args = []

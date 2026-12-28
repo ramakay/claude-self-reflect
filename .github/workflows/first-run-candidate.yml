@@ -26,7 +26,7 @@ jobs:
         env:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: test "$(git rev-parse HEAD)" = "$PR_HEAD"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -37,6 +37,9 @@ jobs:
           cargo build --release --locked --manifest-path csr-engine/Cargo.toml --bin csr-engine
           version="$(node -p 'require("./package.json").version')"
           test "$(csr-engine/target/release/csr-engine --version)" = "csr-engine $version"
+          otool -l csr-engine/target/release/csr-engine > "$RUNNER_TEMP/load-commands"
+          grep -q 'cmd LC_DYLD_CHAINED_FIXUPS' "$RUNNER_TEMP/load-commands"
+          codesign --verify --strict csr-engine/target/release/csr-engine
           mkdir candidate
           archive=csr-engine-aarch64-apple-darwin.tar.gz
           tar -czf "candidate/$archive" -C csr-engine/target/release csr-engine
@@ -117,12 +120,23 @@ jobs:
           python3 .github/scripts/first-run-bridge.py on
           grep -q 'csr:bridge:start' "$HOME/.claude/CLAUDE.md"
           launchctl print "gui/$(id -u)/com.ramakay.csr-engine.daemon" >/dev/null
+      - name: Verify solo Codex setup and native archived transcript readback
+        if: matrix.path == 'curl'
+        run: |
+          package_dir="$RUNNER_TEMP/candidate-native-codex"
+          npm install --prefix "$package_dir" --ignore-scripts --include=optional --no-audit --no-fund \
+            --registry=https://registry.npmjs.org @openai/codex@0.172.0
+          vendor="$package_dir/node_modules/@openai/codex-darwin-arm64/vendor"
+          codex="$(find "$vendor" -type f -name codex -print)"
+          test -x "$codex"
+          python3 -I -B .github/scripts/first-run-codex.py \
+            "$RUNNER_TEMP/candidate-engine/csr-engine" "$codex"
       - name: Verify bridge on writes defaults in a fresh home
         if: matrix.path == 'curl'
         run: |
           binary="$HOME/.local/bin/csr-engine"
           export HOME="$RUNNER_TEMP/bridge-on-home"
-          mkdir -p "$HOME/.codex" "$HOME/.gemini/config"
+          mkdir -p "$HOME/.codex" "$HOME/.gemini/config" "$HOME/.gemini/antigravity-cli"
           test ! -e "$HOME/.claude-self-reflect/csr-companion/bridge.toml"
           "$binary" companion bridge on </dev/null
           test -s "$HOME/.claude-self-reflect/csr-companion/bridge.toml"

@@ -20,6 +20,7 @@ fn undelivered_or_withheld_dream_claim_is_released_but_a_delivered_one_survives(
             Some("session")
         ));
         let mut pending = PendingEffects {
+            trial_line: None,
             reason: None,
             storage: storage.clone(),
             receipts: storage.clone(),

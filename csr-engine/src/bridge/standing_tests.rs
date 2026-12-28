@@ -152,7 +152,9 @@ impl Room {
         let origin = self.origin(Provider::Agy, sid);
         let (pid, start) = me();
         store::explicit_join(&self.db, ROOM, &origin, Some((pid, start)), self.now).unwrap();
-        self.db.note_presence(sid, mode, true, self.now).unwrap();
+        self.db
+            .note_verified_human(sid, mode, true, self.now)
+            .unwrap();
         lead::observe_model(&self.db, &origin, Some("gemini-4-neon-high")).unwrap();
         let process = scope::proc_info(pid).unwrap();
         (
@@ -1078,7 +1080,7 @@ impl Room {
     fn daemon_lead(&self, d: &Daemon, o: &Origin, ago: f64) {
         store::explicit_join(&self.db, ROOM, o, Some(d.bound()), self.now - ago).unwrap();
         self.db
-            .note_presence(&o.session, Mode::Interactive, true, self.now - ago)
+            .note_verified_human(&o.session, Mode::Interactive, true, self.now - ago)
             .unwrap();
         self.write(
             o,
@@ -1457,7 +1459,7 @@ fn model_gate_blocks_worker_and_unknown_models_even_with_force_and_register_run(
     let unknown = r.origin(Provider::Claude, "unknown-claude");
     let (pid, start) = me();
     store::explicit_join(&r.db, ROOM, &unknown, Some((pid, start)), r.now).unwrap();
-    r.db.note_presence(&unknown.session, Mode::Interactive, true, r.now)
+    r.db.note_verified_human(&unknown.session, Mode::Interactive, true, r.now)
         .unwrap();
     let proc_info = scope::proc_info(pid).unwrap();
     let caller = (

@@ -10,8 +10,7 @@
 # <swiftbar.hideDisablePlugin>true</swiftbar.hideDisablePlugin>
 #
 # Refreshes every 30 seconds (per filename convention: .30s.)
-# Install: csr-engine hook install --apply (auto-copies to SwiftBar plugins dir)
-# Manual:  cp scripts/csr-status.30s.sh "$HOME/Library/Application Support/SwiftBar/Plugins/"
+# Install: cp scripts/csr-status.30s.sh "$HOME/Library/Application Support/SwiftBar/Plugins/"
 
 if command -v csr-engine &>/dev/null; then
     output=$(csr-engine status --swiftbar 2>/dev/null)

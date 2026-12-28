@@ -9,23 +9,23 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 use uuid::Uuid;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GuardIncident {
     pub reason: String,
     pub published: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoppedBy {
     pub at: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -45,7 +45,7 @@ impl StoppedBy {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Run {
     #[serde(default)]
     pub supervisor: Option<(u32, i64)>,
@@ -122,11 +122,14 @@ pub fn control(keep: &Path, id: &str) -> Result<PathBuf> {
     let uuid = Uuid::parse_str(id)?;
     Ok(registry(keep).join(uuid.to_string()))
 }
+fn read_state(file: &Path, id: &str) -> Result<Run> {
+    Ok(serde_json::from_slice(
+        &fs::read(file).with_context(|| format!("read run {id}"))?,
+    )?)
+}
+
 pub fn read(keep: &Path, id: &str) -> Result<Run> {
-    let dir = control(keep, id)?;
-    let mut run: Run = serde_json::from_slice(
-        &fs::read(dir.join("state.json")).with_context(|| format!("read run {id}"))?,
-    )?;
+    let mut run = read_state(&control(keep, id)?.join("state.json"), id)?;
     match super::lead::route(keep, &run) {
         Ok(Some(lead)) => run.lead = lead,
         Ok(None) => {}
@@ -163,11 +166,15 @@ pub fn save(keep: &Path, r: &Run) -> Result<()> {
     let data = serde_json::to_string_pretty(&value)?;
     private::write_atomic(&dir.join("state.json"), &data, &dir)?;
     private::write_atomic(&r.directory.join("state.json"), &data, &r.directory)?;
+    if let Err(err) = super::helper_assignment::update(keep, r) {
+        tracing::debug!(error = %store::safe_err(&err), "helper assignment update skipped");
+    }
     Ok(())
 }
 pub fn update<T>(keep: &Path, id: &str, f: impl FnOnce(&mut Run) -> Result<T>) -> Result<T> {
     let guard = lock(&control(keep, id)?.join("state.lock"))?;
     fs2::FileExt::lock_exclusive(&guard)?;
+    let _guard = super::HeldFlock(guard);
     update_locked(keep, id, f)
 }
 
@@ -181,31 +188,128 @@ pub(super) fn update_locked<T>(
     save(keep, &r)?;
     Ok(ret)
 }
-pub fn list(keep: &Path) -> Result<Vec<Run>> {
-    let base = registry(keep);
-    if !base.try_exists()? {
-        return Ok(vec![]);
+/// One list reads each room lead once. The lead record is atomic and contains every run's
+/// launcher, so all adopted runs in a room get a consistent routing decision.
+fn route_list(keep: &Path, runs: &mut [Run]) {
+    let mut leads = HashMap::<String, Option<super::lead::RoomLead>>::new();
+    for run in runs {
+        let lead = leads.entry(run.room.clone()).or_insert_with(|| {
+            match super::lead::record(keep, &run.room) {
+                Ok(record) => record,
+                Err(e) => {
+                    eprintln!("bridge: using the stored run lead: {e}");
+                    None
+                }
+            }
+        });
+        if let Some(lead) = lead.as_ref().filter(|l| l.launchers.contains_key(&run.id)) {
+            run.lead = lead.lead.clone();
+        }
     }
-    let mut runs = Vec::new();
-    for e in fs::read_dir(base)? {
+}
+
+fn state_files(keep: &Path) -> Result<Vec<(String, PathBuf, fs::Metadata)>> {
+    let read = match fs::read_dir(registry(keep)) {
+        Ok(read) => read,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e.into()),
+    };
+    let mut files = Vec::new();
+    for e in read {
         let entry = e?;
         if !entry.file_type()?.is_dir() {
             continue;
         }
-        let p = entry.path();
-        if p.join("state.json").try_exists()? {
-            runs.push(read(
-                keep,
-                p.file_name()
-                    .unwrap()
-                    .to_str()
-                    .context("invalid run directory")?,
-            )?);
-        }
+        let file = entry.path().join("state.json");
+        let metadata = match fs::metadata(&file) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let id = entry.file_name();
+        let id = id.to_str().context("invalid run directory")?;
+        // Keep the validated canonical UUID path used by read(). Normally that is exactly
+        // the directory we just inspected, so no second metadata call is needed.
+        let canonical = control(keep, id)?.join("state.json");
+        let metadata = if canonical == file {
+            metadata
+        } else {
+            fs::metadata(&canonical)?
+        };
+        files.push((id.to_owned(), canonical, metadata));
     }
+    Ok(files)
+}
+
+pub fn list(keep: &Path) -> Result<Vec<Run>> {
+    let mut runs: Vec<Run> = state_files(keep)?
+        .iter()
+        .map(|(id, file, _)| read_state(file, id))
+        .collect::<Result<_>>()?;
+    route_list(keep, &mut runs);
     runs.sort_by(|a, b| a.created.total_cmp(&b.created));
     Ok(runs)
 }
+
+/// One frame's runs and their observed registry mtimes. Used by the team to age out ended
+/// sessions without statting files the frame has just inspected.
+#[derive(Default)]
+pub(crate) struct ViewRuns {
+    rows: Vec<Run>,
+    pub(crate) modified: HashMap<String, Option<SystemTime>>,
+}
+
+impl std::ops::Deref for ViewRuns {
+    type Target = [Run];
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+/// Per-pane cache of raw registry files. It never retains a routing decision or a liveness
+/// reading, and validates the file identity on every frame. The bound limits memory when owners
+/// retain a large amount of run history. Files outside the cache are still read and displayed.
+#[derive(Default)]
+pub(crate) struct ViewCache {
+    entries: HashMap<PathBuf, (crate::companion::gate::Stamp, Run)>,
+    #[cfg(test)]
+    reads: usize,
+}
+
+impl ViewCache {
+    const MAX_FILES: usize = 512;
+
+    pub(crate) fn list(&mut self, keep: &Path) -> Result<ViewRuns> {
+        let files = state_files(keep)?;
+        let mut previous = std::mem::take(&mut self.entries);
+        let mut view = ViewRuns {
+            rows: Vec::with_capacity(files.len()),
+            modified: HashMap::with_capacity(files.len()),
+        };
+        for (id, file, metadata) in files {
+            let stamp = crate::companion::gate::Stamp::from_metadata(&metadata);
+            let run = match previous.remove(&file) {
+                Some((old, run)) if stamp == old => run,
+                _ => {
+                    #[cfg(test)]
+                    {
+                        self.reads += 1;
+                    }
+                    read_state(&file, &id)?
+                }
+            };
+            if self.entries.len() < Self::MAX_FILES {
+                self.entries.insert(file, (stamp, run.clone()));
+            }
+            view.modified.insert(id, metadata.modified().ok());
+            view.rows.push(run);
+        }
+        route_list(keep, &mut view.rows);
+        view.rows.sort_by(|a, b| a.created.total_cmp(&b.created));
+        Ok(view)
+    }
+}
+
 pub fn valid_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
@@ -592,7 +696,7 @@ pub(super) fn stop_by_caller(keep: &Path, id: &str) -> Result<String> {
     }
     Ok(line)
 }
-pub fn holder(w: &Path) -> Result<File> {
+pub fn holder(w: &Path) -> Result<super::HeldFlock> {
     let dir = git(w, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
     let mut file = lock(&Path::new(&dir).join("csr-bridge.lock"))?;
     if fs2::FileExt::try_lock_exclusive(&file).is_err() {
@@ -600,11 +704,160 @@ pub fn holder(w: &Path) -> Result<File> {
         file.read_to_string(&mut s)?;
         anyhow::bail!("worktree locked by {s}")
     }
-    Ok(file)
+    Ok(super::HeldFlock::new(file))
 }
 pub fn mark_holder(file: &mut File, r: &Run) -> Result<()> {
     file.set_len(0)?;
     write!(file, "{}", json!({"run":r.id,"pid":r.pid,"start":r.start}))?;
     file.sync_data()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod view_cache_tests {
+    use super::*;
+
+    fn write_run(keep: &Path, n: usize, room: &str) -> Run {
+        let id = Uuid::from_u128(n as u128 + 1).to_string();
+        let dir = control(keep, &id).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let run: Run = serde_json::from_value(json!({
+            "id": id, "lane": "codex", "worktree": dir, "directory": dir,
+            "label": "test run", "room": room,
+            "lead": {"provider":"claude","session":"original","worktree":"/tmp"},
+            "task_key": "task", "conversation": null, "provider": "codex",
+            "model": "test-model", "created": n as f64, "pid": 0, "start": 0,
+            "argv": "", "state": "done", "detail": "", "last_item": "",
+            "grants": [], "before": [], "after": [], "attempt": 1
+        }))
+        .unwrap();
+        fs::write(dir.join("state.json"), serde_json::to_vec(&run).unwrap()).unwrap();
+        run
+    }
+
+    fn write_lead(keep: &Path, room: &str, lead: &str, ids: &[&str]) {
+        let launches: HashMap<_, _> = ids
+            .iter()
+            .map(|id| {
+                (
+                    *id,
+                    json!({"provider":"claude","session":"original","worktree":"/tmp"}),
+                )
+            })
+            .collect();
+        let state = json!({
+            "lead": {"provider":"codex","session":lead,"worktree":"/tmp"},
+            "launchers": launches, "since": 1., "ended": false,
+            "closing_note": "", "handoff": "", "pending": false
+        });
+        let leads = keep.join("bridge-leads");
+        fs::create_dir_all(&leads).unwrap();
+        fs::write(
+            leads.join(blake3::hash(room.as_bytes()).to_hex().as_str()),
+            state.to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn pane_registry_cache_reads_unchanged_runs_once_and_routes_every_frame() {
+        let temp = tempfile::tempdir().unwrap();
+        let keep = temp.path();
+        let fixture: Vec<_> = (0..100).map(|i| write_run(keep, i, "room-a")).collect();
+        let other = write_run(keep, 100, "room-b");
+        let adopted: Vec<_> = fixture.iter().map(|r| r.id.as_str()).collect();
+        write_lead(keep, "room-a", "first", &adopted);
+        write_lead(keep, "room-b", "other", &[]);
+        let mut cache = ViewCache::default();
+        let start = Instant::now();
+        for _ in 0..20 {
+            let runs = cache.list(keep).unwrap();
+            assert_eq!(runs.len(), 101);
+            assert_eq!(runs[0].lead.session, "first");
+            assert_eq!(runs[100].lead.session, "original", "unadopted run");
+        }
+        let cached = start.elapsed();
+        assert_eq!(
+            cache.reads, 101,
+            "20 frames read only 101 unique state files"
+        );
+        let start = Instant::now();
+        for _ in 0..20 {
+            let runs = list(keep).unwrap();
+            assert_eq!(runs[0].lead.session, "first");
+        }
+        eprintln!(
+            "20 registry frames with 101 runs: cached {cached:?}, uncached {:?}",
+            start.elapsed()
+        );
+
+        // An unchanged state file uses the new lead on the very next frame.
+        write_lead(keep, "room-a", "second", &adopted);
+        assert_eq!(cache.list(keep).unwrap()[0].lead.session, "second");
+        assert_eq!(cache.reads, 101);
+        // Only an atomically replaced state is parsed again, and deleted entries are removed.
+        let mut updated = fixture[0].clone();
+        updated.state = "stopped".into();
+        let aside = updated.directory.join("new-state");
+        fs::write(&aside, serde_json::to_vec(&updated).unwrap()).unwrap();
+        fs::rename(&aside, updated.directory.join("state.json")).unwrap();
+        fs::remove_file(other.directory.join("state.json")).unwrap();
+        let runs = cache.list(keep).unwrap();
+        assert_eq!(runs.len(), 100);
+        assert_eq!(runs[0].state, "stopped");
+        assert_eq!(runs[0].lead.session, "second");
+        assert_eq!(cache.entries.len(), 100);
+        assert_eq!(cache.reads, 102);
+        // Corrupt data is never silently returned from the cache. Recovery is immediate.
+        fs::write(updated.directory.join("state.json"), "bad state").unwrap();
+        assert!(cache.list(keep).is_err());
+        fs::write(
+            updated.directory.join("state.json"),
+            serde_json::to_vec(&updated).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cache.list(keep).unwrap()[0].state, "stopped");
+        assert_eq!(read(keep, &updated.id).unwrap().lead.session, "second");
+    }
+
+    #[test]
+    #[ignore = "isolated Studio measurement"]
+    fn measure_twenty_rosters() {
+        let temp = tempfile::tempdir().unwrap();
+        let keep = temp.path();
+        let fixture: Vec<_> = (0..410).map(|i| write_run(keep, i, "room-test")).collect();
+        let adopted = fixture
+            .iter()
+            .take(100)
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>();
+        write_lead(keep, "room-test", "live", &adopted);
+        let start = Instant::now();
+        for _ in 0..20 {
+            for _ in 0..2 {
+                let mut rows: Vec<_> = state_files(keep)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(id, _, _)| read(keep, &id).unwrap())
+                    .collect();
+                rows.sort_by(|a, b| a.created.total_cmp(&b.created));
+                assert_eq!(rows[0].lead.session, "live");
+                assert_eq!(rows.len(), 410);
+            }
+        }
+        let baseline = start.elapsed();
+        let mut views: Vec<_> = (0..20).map(|_| ViewCache::default()).collect();
+        for stage in ["cold", "warm"] {
+            let start = Instant::now();
+            for view in &mut views {
+                let rows = view.list(keep).unwrap();
+                assert_eq!(rows[0].lead.session, "live");
+                assert_eq!(rows.len(), 410);
+            }
+            eprintln!(
+                "roster48 twenty panes two old reads {baseline:?} {stage} one shared read {:?}",
+                start.elapsed()
+            );
+        }
+    }
 }

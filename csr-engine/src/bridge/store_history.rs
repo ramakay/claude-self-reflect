@@ -14,6 +14,8 @@ pub(crate) struct PullOptions<'a> {
     pub since: Option<f64>,
     pub before: Option<f64>,
     pub thread: Option<&'a str>,
+    /// MCP settles replay only for entries that fit its final response.
+    pub defer_replays: bool,
 }
 
 impl PullOptions<'_> {

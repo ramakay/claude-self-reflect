@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
 
+pub(crate) const CHUNK_EMBEDDING_MODEL: EmbeddingModel = EmbeddingModel::AllMiniLML6V2;
+
 /// Wraps fastembed for 384-dim all-MiniLM-L6-v2 embeddings.
 ///
 /// The ONNX model (fp32 AllMiniLML6V2) is NOT loaded by `new()` — it is
@@ -252,7 +254,7 @@ impl EmbeddingEngine {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_secs(2 * attempt as u64));
             }
-            let options = InitOptions::new(EmbeddingModel::AllMiniLML6V2)
+            let options = InitOptions::new(CHUNK_EMBEDDING_MODEL)
                 .with_cache_dir(cache_dir.clone())
                 .with_show_download_progress(true)
                 .with_intra_threads(threads);

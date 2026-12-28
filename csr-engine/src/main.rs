@@ -7,9 +7,22 @@ use csr_engine::engine;
 use csr_engine::mirror_cli::MirrorAction;
 
 mod assertions_cli;
+mod backfill_cli;
+mod default_paths;
 mod episodes_cli;
+mod stop_parent;
+// The picture panel. Its tests are the `panel` test target, which has it as its crate root; what
+// it reaches through `crate::` there is named here too.
+#[cfg(all(feature = "rune-native", not(test)))]
+#[path = "bin/csr-rune.rs"]
+mod picture;
 use assertions_cli::AssertionsAction;
+use backfill_cli::BackfillAction;
+use default_paths::{default_db_path, default_projects_dir};
 use episodes_cli::EpisodesAction;
+#[cfg(all(feature = "rune-native", not(test)))]
+use picture::*;
+use stop_parent::{begin_stop, StopContinuation};
 
 #[derive(Parser, Debug)]
 // `version` is load-bearing for the installers: they decide whether an already
@@ -62,17 +75,7 @@ enum Commands {
     /// Companion pane and private file writer
     Companion(csr_engine::companion::cli::CompanionArgs),
     /// One-shot setup: import, register MCP, install hooks, install the companion plugin
-    Setup {
-        /// Anthropic API key for AI narrative enrichment (optional)
-        #[arg(long)]
-        anthropic_key: Option<String>,
-        /// Do not install the csr-companion plugin this binary writes
-        #[arg(long)]
-        no_companion: bool,
-        /// Only register this binary as an MCP server with the Codex CLI, then exit
-        #[arg(long)]
-        codex_only: bool,
-    },
+    Setup(csr_engine::setup::SetupArgs),
     /// Remove what setup installed (hooks, MCP entry, plugin, launch agent, data); prints the plan unless --yes
     Uninstall(csr_engine::uninstall::UninstallArgs),
     /// Show system status (JSON by default, --compact for statusline, --swiftbar for menu bar)
@@ -534,48 +537,6 @@ enum Commands {
 }
 
 #[derive(Subcommand, Debug)]
-enum BackfillAction {
-    /// Capture corrections, redirects, and explicit abandoned approaches from transcripts.
-    Intent {
-        /// Ignore events older than this UTC date (YYYY-MM-DD).
-        #[arg(long)]
-        since: Option<String>,
-        /// Restrict to one normalized Claude project name.
-        #[arg(long)]
-        project: Option<String>,
-        /// Print counts without inserting intent_events rows.
-        #[arg(long)]
-        dry_run: bool,
-        /// Compare deterministic events with verified narrator-ledger quotes.
-        #[arg(long)]
-        ledger: Option<PathBuf>,
-    },
-    /// Plan what a re-parse would change. Deletes nothing: a real run refuses,
-    /// CSR text is labeled in search instead.
-    Scrub {
-        /// Print per-conversation plans (the only mode that runs).
-        #[arg(long)]
-        dry_run: bool,
-        /// Restrict the plan to one conversation holding labeled CSR text.
-        #[arg(long)]
-        conversation: Option<String>,
-        /// Only list conversations whose transcript is a CSR agent prompt
-        /// (narrator, ratification, briefing children).
-        #[arg(long)]
-        agent_transcripts: bool,
-        /// Also scrub conversations active in the last 15 minutes (source file
-        /// or newest chunk). Off by default: a live session's hooks may be
-        /// writing them.
-        #[arg(long)]
-        include_active: bool,
-        /// Run even though other processes hold the database open (the
-        /// preflight lists them). Their writes can race the scrub.
-        #[arg(long)]
-        force: bool,
-    },
-}
-
-#[derive(Subcommand, Debug)]
 enum ProvenanceAction {
     /// Re-derive deterministic artifact floors; model-produced legacy rows remain unknown.
     BackfillArtifacts {
@@ -928,20 +889,6 @@ enum CodegraphAction {
     },
 }
 
-fn default_db_path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".claude-self-reflect")
-        .join("csr-engine.db")
-}
-
-fn default_projects_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".claude")
-        .join("projects")
-}
-
 fn main() -> Result<()> {
     // Captured as the literal first thing this process does: engine open and
     // first-launch codesign checks can take seconds, and a binary replaced in
@@ -975,6 +922,8 @@ fn main() -> Result<()> {
     let mcp = args.command.is_none() && (args.serve || !batch);
     csr_engine::malloc_role::prepare(daemon, mcp);
     if let Some(Commands::Companion(action)) = &args.command {
+        #[cfg(all(feature = "rune-native", not(test)))]
+        csr_engine::companion::panel::register(picture::start);
         std::process::exit(csr_engine::companion::cli::run(action));
     }
     // Before the maintenance lock, the runtime and every database open: a plan must change nothing.
@@ -1015,6 +964,20 @@ fn main() -> Result<()> {
         });
         return Ok(());
     }
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let stop = if matches!(&args.command, Some(Commands::Hook { name, .. }) if name == "stop") {
+        let Some(pending) = begin_stop(&args.db_path, &args.projects_dir)? else {
+            return Ok(());
+        };
+        Some(pending)
+    } else {
+        None
+    };
     // Raise the open-file ceiling before any index load so a low soft RLIMIT_NOFILE
     // cannot turn a transient EMFILE inside hnsw_rs's mmap load into a process exit.
     csr_engine::runtime::raise_fd_limit();
@@ -1045,7 +1008,7 @@ fn main() -> Result<()> {
     // `main` calls — see `runtime::tests::run_to_completion_bounds_the_wait_for_an_abandoned_blocking_task`.
     csr_engine::runtime::run_to_completion(
         runtime,
-        run(args, startup_exe),
+        run(args, startup_exe, stop),
         std::time::Duration::from_secs(5),
     )
 }
@@ -1053,33 +1016,18 @@ fn main() -> Result<()> {
 async fn run(
     args: Args,
     startup_exe: Option<(PathBuf, csr_engine::binary_identity::FileIdentity)>,
+    stop: Option<StopContinuation>,
 ) -> Result<()> {
     let startup_identity = startup_exe.as_ref().map(|(_, identity)| *identity);
     let startup_exe_path = startup_exe.map(|(path, _)| path);
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
 
+    // While another program upgrades the store a hook gives up soon; everything else waits for it.
+    if !matches!(&args.command, Some(Commands::Hook { .. })) {
+        csr_engine::storage::setup::set_patience(csr_engine::storage::setup::LONG);
+    }
     // Handle subcommands that don't need Engine::new()
-    if let Some(Commands::Setup {
-        anthropic_key,
-        no_companion,
-        codex_only,
-    }) = args.command
-    {
-        if codex_only {
-            return csr_engine::setup::codex_only();
-        }
-        return csr_engine::setup::handle(
-            &args.db_path,
-            &args.projects_dir,
-            anthropic_key,
-            !no_companion,
-        )
-        .await;
+    if let Some(Commands::Setup(setup)) = args.command {
+        return setup.run(&args.db_path, &args.projects_dir).await;
     }
 
     if let Some(Commands::Status {
@@ -2107,6 +2055,17 @@ async fn run(
         return Ok(());
     }
 
+    if let Some(Commands::Backfill {
+        action: BackfillAction::SkillRows(flags),
+    }) = &args.command
+    {
+        return csr_engine::import::scrub::skill_rows::cli::run(
+            flags,
+            &args.db_path,
+            &args.projects_dir,
+        );
+    }
+
     if let Some(Commands::Codegraph {
         action: CodegraphAction::Backfill { dry_run },
     }) = args.command
@@ -2420,33 +2379,25 @@ async fn run(
         // cost of a hook process on a large corpus. Hooks that only import or
         // write run on the import-only engine, which skips that load and the
         // re-dump. Everyone else needs the loaded index.
-        let stdin_started = std::time::Instant::now();
-        let input = csr_engine::hooks::read_stdin_json();
-        let stdin_elapsed = stdin_started.elapsed();
-        // Stop returns at once: the transcript work moves to a detached worker.
-        // Before the engine is built, so the fast path pays for none of it.
-        // A worker that did not start leaves the spool and this process drains
-        // that key under the worker's lock. Only the kill switch, a missing
-        // session id or a failed spool write fall through to the inline handler
-        // below, so no Stop is lost.
-        if name == "stop" {
-            match csr_engine::hooks::stop_work::detach_stop(
-                &args.db_path,
-                &args.projects_dir,
-                &input,
-                stdin_elapsed,
-            ) {
-                csr_engine::hooks::stop_work::Handoff::Detached => return Ok(()),
-                csr_engine::hooks::stop_work::Handoff::DrainHere(key) => {
-                    return csr_engine::hooks::stop_work::drain_here(
-                        &args.db_path,
-                        &args.projects_dir,
-                        &key,
-                    )
-                    .await;
-                }
-                csr_engine::hooks::stop_work::Handoff::Inline => {}
+        let (input, stdin_elapsed) = match stop {
+            Some(StopContinuation::Drain(key)) => {
+                return csr_engine::hooks::stop_work::drain_here(
+                    &args.db_path,
+                    &args.projects_dir,
+                    &key,
+                )
+                .await;
             }
+            Some(StopContinuation::Inline(input, elapsed)) => (*input, elapsed),
+            None => {
+                let began = std::time::Instant::now();
+                let input = csr_engine::hooks::read_stdin_json();
+                (input, began.elapsed())
+            }
+        };
+        if csr_engine::hooks::store_open::is_late() {
+            let (db, projects) = (&args.db_path, &args.projects_dir);
+            return csr_engine::hooks::store_open::late(db, projects, name, &input);
         }
         // PostToolUse now fires for every Bash call. One that wrote no file has
         // nothing to record: leave before the engine, the database and the
@@ -2460,8 +2411,7 @@ async fn run(
         // a writer that holds the lock: with the lock held past the probe, the
         // edit goes to the spool without opening anything, and if the engine
         // cannot be built for any other reason it goes there too.
-        let post_tool_use = name == "post-tool-use";
-        if post_tool_use
+        if name == "post-tool-use"
             && csr_engine::hooks::post_tool_use::spool_if_database_busy(
                 &args.db_path,
                 &input,
@@ -2470,34 +2420,10 @@ async fn run(
         {
             return Ok(());
         }
-        let built = {
-            // Hook stdout is the injection channel. A stale or missing cache
-            // makes `Engine::new` rebuild through hnsw_rs, which prints to
-            // stdout; keep that off the channel until the handler owns it.
-            let _quiet = csr_engine::hooks::StdoutQuarantine::begin();
-            (|| -> anyhow::Result<engine::Engine> {
-                if let Some(proxied) =
-                    engine::Engine::new_proxied(&args.db_path, &args.projects_dir)?
-                {
-                    Ok(proxied)
-                } else if csr_engine::hooks::hook_needs_index(name, &input) {
-                    engine::Engine::new_for_hook(&args.db_path, &args.projects_dir)
-                } else {
-                    engine::Engine::new_import_only(&args.db_path, &args.projects_dir)
-                }
-            })()
-        };
-        let eng = match built {
-            Ok(eng) => eng,
-            Err(e) if post_tool_use => {
-                let spooled =
-                    csr_engine::hooks::post_tool_use::spool_without_database(&args.db_path, &input);
-                eprintln!(
-                    "CSR: engine unavailable ({e:#}); {spooled} graph snapshot(s) spooled (non-fatal)"
-                );
-                return Ok(());
-            }
-            Err(e) => return Err(e),
+        // A store that another program holds is no error of the hook's.
+        let (db, projects) = (&args.db_path, &args.projects_dir);
+        let Some(eng) = csr_engine::hooks::store_open::open(db, projects, name, &input)? else {
+            return Ok(());
         };
         csr_engine::hooks::dispatch_hook(name, &eng, input, stdin_elapsed).await?;
         return Ok(());
@@ -2508,7 +2434,7 @@ async fn run(
         std::fs::create_dir_all(parent)?;
     }
 
-    // `--bench` never reaches `serve_mcp`, so it must not claim stdout: a
+    // `--bench` never reaches `mcp::late`, so it must not claim stdout: a
     // claim that is dropped without `into_async_writer` ever being called
     // leaks the saved descriptor and leaves fd 1 pointed at stderr for
     // whatever's left of the process. Settling this ahead of the
@@ -2536,8 +2462,8 @@ async fn run(
     // scoped guard around `Engine::new` alone (as the hook path uses) would
     // not cover that. Claim fd 1 for the rest of the process up front; `None`
     // for non-serving commands. A failed claim returns an error before startup.
-    // Once the claim succeeds, `serve_mcp` is
-    // reached unless the process instead exits on an error from `Engine::new`
+    // Once the claim succeeds, `mcp::late` takes it
+    // unless the process instead exits on an error from `Engine::new`
     // or one of `--import`/`--enrich`/`--backfill-saga` via `?` — and in that
     // case the leaked descriptor dies with the process, since `--bench` (the
     // one branch that would otherwise return early past this point) has
@@ -2553,22 +2479,20 @@ async fn run(
     // A plain MCP server leaves the index, the model, imports and enrichment
     // to a live daemon. Explicit maintenance flags keep the full engine.
     let maintenance = args.import || args.enrich || args.backfill_saga;
-    // A proxied server reads a few rows per tool call: a small page cache
-    // (see `storage::MCP_READ_CACHE_KIB`). The full engine keeps the default.
-    let proxied = if should_serve && !maintenance {
-        csr_engine::storage::set_read_cache_kib(csr_engine::storage::MCP_READ_CACHE_KIB);
-        let proxied = engine::Engine::new_proxied(&args.db_path, &args.projects_dir)?;
-        if proxied.is_none() {
-            csr_engine::storage::set_read_cache_kib(csr_engine::storage::DEFAULT_READ_CACHE_KIB);
-        }
-        proxied
-    } else {
-        None
+    let server = csr_engine::mcp::late::Start {
+        stdout: jsonrpc_stdout,
+        startup_identity,
+        startup_exe_path,
+        db_path: args.db_path.clone(),
+        watch: args.watch,
     };
-    let eng = match proxied {
-        Some(eng) => eng,
-        None => engine::Engine::new(&args.db_path, &args.projects_dir)?,
-    };
+    if should_serve && !maintenance {
+        let (db, projects) = (args.db_path, args.projects_dir);
+        return server
+            .serve(move || engine::Engine::new_for_server(&db, &projects))
+            .await;
+    }
+    let eng = engine::Engine::new(&args.db_path, &args.projects_dir)?;
 
     if args.import || args.enrich {
         // Both paths embed heavily and immediately — warm eagerly instead
@@ -2576,8 +2500,8 @@ async fn run(
         // to explain it. `--serve`/hooks never hit this branch.
         eng.embeddings().warm()?;
     }
-
     if args.import {
+        csr_engine::tail_heal::foreground_import(&eng, &args.db_path).await?;
         let count = eng.import_conversations(args.limit).await?;
         tracing::info!(count, "conversations imported");
     }
@@ -2598,23 +2522,12 @@ async fn run(
         print!("{}", stats.format_text());
     }
 
-    // Start file watcher if requested (runs as background task)
-    let _watcher_handle = if args.watch && eng.is_proxied() {
-        tracing::info!("daemon live: it imports transcripts, --watch not started");
-        None
-    } else if args.watch {
-        Some(eng.start_watcher())
-    } else {
-        None
-    };
-
     if should_serve {
-        // Once, before the first request can read the assertions table.
-        csr_engine::storage::assertions::refresh_at_startup(eng.storage(), &args.db_path);
-        eng.serve_mcp(jsonrpc_stdout, startup_identity, startup_exe_path)
-            .await?;
-    } else if args.watch {
+        return server.serve(move || Ok(eng)).await;
+    }
+    if args.watch {
         // If watching (with or without import), keep the process alive
+        let _watcher_handle = eng.start_watcher();
         tracing::info!("watching for new conversations. Press Ctrl+C to stop.");
         tokio::signal::ctrl_c().await?;
     }

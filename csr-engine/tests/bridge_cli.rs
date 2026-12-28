@@ -10,6 +10,10 @@ use tempfile::TempDir;
 
 #[path = "support/exec_script.rs"]
 mod exec_script;
+#[path = "support/bridge_cli_handles.rs"]
+mod handles;
+#[path = "support/bridge_cli_worker_routing.rs"]
+mod worker_routing;
 #[path = "support/bridge_cli_worker_stream.rs"]
 mod worker_stream;
 
@@ -204,8 +208,10 @@ fn ok(o: Output) -> String {
     );
     String::from_utf8(o.stdout).unwrap()
 }
+/// A stand-in program; as agy it answers `login --status` with "signed in".
 fn script(path: &Path, body: &str) {
-    exec_script::write_executable(path, format!("#!/bin/sh\nset -eu\n{body}\n"));
+    let signed_in = r#"[ "${1-}" != login ] || exit 0"#;
+    exec_script::write_executable(path, format!("#!/bin/sh\nset -eu\n{signed_in}\n{body}\n"));
 }
 struct Fixture {
     _tmp: TempDir,
@@ -221,21 +227,27 @@ mod messages;
 #[test]
 fn status_shows_the_owner_auto_handoff_setting() {
     let f = Fixture::new();
-    assert_eq!(f.call(&["setup-handoff-state"]).trim(), "off");
-    assert!(f
-        .call(&["status"])
-        .lines()
-        .any(|line| line == "Auto lead hand-off: off (setup can turn it on)"));
-
-    let policy = f
-        .policy
-        .replace("[defaults]", "[defaults]\nauto_handoff = true");
-    fs::write(f.keep.join("bridge.toml"), policy).unwrap();
-    assert_eq!(f.call(&["setup-handoff-state"]).trim(), "on");
-    assert!(f
-        .call(&["status"])
-        .lines()
-        .any(|line| line == "Auto lead hand-off: on (below floor + 5 points)"));
+    let config = f.keep.join("bridge.toml");
+    for (setting, current, expected) in [
+        ("", "on", "Auto lead hand-off: on (below floor + 5 points)"),
+        (
+            "auto_handoff = false\n",
+            "off",
+            "Auto lead hand-off: off (setup can turn it on)",
+        ),
+        (
+            "auto_handoff = true\n",
+            "on",
+            "Auto lead hand-off: on (below floor + 5 points)",
+        ),
+    ] {
+        let policy = f
+            .policy
+            .replace("[defaults]\n", &format!("[defaults]\n{setting}"));
+        fs::write(&config, policy).unwrap();
+        assert_eq!(f.call(&["setup-handoff-state"]).trim(), current);
+        assert!(f.call(&["status"]).lines().any(|line| line == expected));
+    }
 
     let consent = f.keep.join("bridge.json");
     fs::write(&consent, r#"{"on":false}"#).unwrap();
@@ -248,6 +260,17 @@ fn status_shows_the_owner_auto_handoff_setting() {
         f.call(&["setup-handoff-state", "--enabling-bridge"]).trim(),
         "on"
     );
+    let invalid = f
+        .policy
+        .replace("[defaults]", "[defaults]\nauto_handoff = \"yes\"");
+    fs::write(&config, invalid).unwrap();
+    let result = f
+        .cli()
+        .args(["setup-handoff-state", "--enabling-bridge"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
 }
 
 impl Fixture {
@@ -346,13 +369,13 @@ kickoff="{root}/kit"
             root = root.display()
         );
         let mut policy = policy;
-        for (name, provider) in [("neon", "agy"), ("astra", "codex"), ("writer", "claude")] {
+        for (name, provider) in [("neon", "agy"), ("sol", "codex"), ("writer", "claude")] {
             policy.push_str(&format!(
                 r#"[lanes.{name}]
 provider="{provider}"
 allow_unguarded={unguarded}
 binary="{root}/{provider}"
-model="test-model"
+model="{model}"
 args={args}
 env_unset=["CLAUDE_CODE_SESSION_ID","CODEX_COMPANION_SESSION_ID"]
 gates=["quota"]
@@ -363,6 +386,11 @@ grants.command=["git -C {{worktree}} status"]
 "#,
                 root = root.display(),
                 unguarded = provider == "codex",
+                model = if provider == "codex" {
+                    "gpt-6.2-sol"
+                } else {
+                    "test-model"
+                },
                 args = if provider == "codex" {
                     r#"["-c","agents.enabled=false","--json"]"#
                 } else {
@@ -502,7 +530,7 @@ fn gates_and_workdir_refusals() {
             .replace("on_unknown=\"warn\"", "on_unknown=\"block\""),
     )
     .unwrap();
-    let denied = f.start("astra", &f.repo);
+    let denied = f.start("sol", &f.repo);
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("gate unknown"));
 }
@@ -549,7 +577,7 @@ fn codex_guard_checks_trust_and_only_denies_commands_inside_a_worker() {
     )
     .unwrap();
     let refuses = || {
-        let output = f.start("astra", &f.repo);
+        let output = f.start("sol", &f.repo);
         assert!(!output.status.success());
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("Codex PreToolUse guard unavailable")
@@ -580,7 +608,7 @@ fn codex_guard_checks_trust_and_only_denies_commands_inside_a_worker() {
     trust(&hash, false);
     refuses();
     trust(&hash, true);
-    let run = f.id("astra", &f.repo);
+    let run = f.id("sol", &f.repo);
     assert_eq!(f.wait(&run)["unguarded"], false);
     for inside in [true, false] {
         for (line, denied) in [
@@ -626,7 +654,7 @@ fn codex_guard_checks_trust_and_only_denies_commands_inside_a_worker() {
     }
     trust("sha256:stale", true);
     fs::write(f.keep.join("bridge.toml"), &f.policy).unwrap();
-    let unguarded = f.id("astra", &f.repo);
+    let unguarded = f.id("sol", &f.repo);
     assert_eq!(f.wait(&unguarded)["unguarded"], true);
     let rows: Value = serde_json::from_str(&f.call(&["ps", "--json"])).unwrap();
     assert!(rows
@@ -687,11 +715,11 @@ fn agy_checks_new_revision_before_creating_a_branch_or_directory() {
 fn budget1_codex_resume_preserves_sandbox_and_run_dir() {
     let f = Fixture::new();
     let policy = f.policy.replace(
-        "[lanes.astra]\n",
-        "[lanes.astra]\nsandbox=\"workspace-write\"\n",
+        "[lanes.sol]\n",
+        "[lanes.sol]\nsandbox=\"workspace-write\"\n",
     );
     fs::write(f.keep.join("bridge.toml"), policy).unwrap();
-    let run = f.id("astra", &f.repo);
+    let run = f.id("sol", &f.repo);
     assert_eq!(f.wait(&run)["state"], "done");
     f.call(&["resume", &run]);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -770,7 +798,7 @@ fn budget1_cli_rejects_start_without_a_meter_baseline() {
 fn providers_resume_and_route_to_agy_lead() {
     let f = Fixture::new();
     for (lane, provider, flag, id) in [
-        ("astra", "codex", "resume", "codex-worker"),
+        ("sol", "codex", "resume", "codex-worker"),
         ("writer", "claude", "--resume", "claude-worker"),
         ("neon", "agy", "--conversation", "agy-worker"),
     ] {
@@ -808,7 +836,7 @@ fn providers_resume_and_route_to_agy_lead() {
         if provider == "codex" {
             assert!(
                 argv.contains("-c\nagents.enabled=false\n--json\n")
-                    && argv.contains("-m\ntest-model\n")
+                    && argv.contains("-m\ngpt-6.2-sol\n")
             );
         }
         f.call(&[
@@ -822,7 +850,7 @@ fn providers_resume_and_route_to_agy_lead() {
         let args = fs::read_to_string(f.root.join(format!("{provider}.argv"))).unwrap();
         assert!(args.contains(&format!("{flag}\n{id}\n")) && !args.contains("--last"));
         if provider == "codex" {
-            assert!(args.contains("-m\ntest-model\n"));
+            assert!(args.contains("-m\ngpt-6.2-sol\n"));
         }
         // Pre-deliver the reply so the ask's normal four-minute wait finishes immediately.
         f.call(&[
@@ -861,8 +889,8 @@ fn linked_worktree_lock_and_pid_mismatch() {
         .output()
         .unwrap());
     fs::write(f.root.join("hold"), "").unwrap();
-    let id = f.id("astra", &w);
-    let refusal = f.start("astra", &w);
+    let id = f.id("sol", &w);
+    let refusal = f.start("sol", &w);
     assert!(
         !refusal.status.success() && String::from_utf8_lossy(&refusal.stderr).contains(&id),
         "{refusal:?}"
@@ -1106,7 +1134,7 @@ fn builder_round_trip_checks_hook_and_clean_release() {
             &format!("slot=[\"{}/slot\"]", f.root.display()),
         );
     fs::write(f.keep.join("bridge.toml"), policy).unwrap();
-    let id = f.id("astra", &f.repo);
+    let id = f.id("sol", &f.repo);
     assert_eq!(f.wait(&id)["state"], "done");
     let worker = || {
         let mut c = f.cli();
@@ -1212,13 +1240,13 @@ fn no_builder_lane_validates_only_with_studio_none_kit_and_no_builder_gates() {
 fn no_builder_run_writes_local_md_commits_locally_through_hooks_and_refuses_build_release() {
     let f = Fixture::new();
     let policy = format!(
-        "{}\n[kits.plain]\nrules=\"{root}/kit\"\nstudio=\"none\"\nkickoff=\"{root}/kit\"\n[lanes.plain_astra]\nprovider=\"codex\"\nallow_unguarded=true\nbinary=\"{root}/codex\"\nmodel=\"test-model\"\nargs=[\"-c\",\"agents.enabled=false\",\"--json\"]\nenv_unset=[]\ngates=[\"quota\"]\nkit=\"plain\"\nmax_live=2\ngrants.command=[\"git -C {{worktree}} status\"]\n",
+        "{}\n[kits.plain]\nrules=\"{root}/kit\"\nstudio=\"none\"\nkickoff=\"{root}/kit\"\n[lanes.plain_sol]\nprovider=\"codex\"\nallow_unguarded=true\nbinary=\"{root}/codex\"\nmodel=\"test-model\"\nargs=[\"-c\",\"agents.enabled=false\",\"--json\"]\nenv_unset=[]\ngates=[\"quota\"]\nkit=\"plain\"\nmax_live=2\ngrants.command=[\"git -C {{worktree}} status\"]\n",
         f.policy.replace("gates=[\"quota\"]\nbuilder=\"test\"", "gates=[\"quota\",\"disk\"]\nbuilder=\"test\""),
         root = f.root.display()
     );
     fs::write(f.keep.join("bridge.toml"), &policy).unwrap();
 
-    let id = f.id("plain_astra", &f.repo);
+    let id = f.id("plain_sol", &f.repo);
     let s = f.wait(&id);
     assert_eq!(s["state"], "done", "{s}");
     let dir = f.run_dir(&id);
@@ -1742,7 +1770,7 @@ fn local_commit_rollback_preserves_unrelated_staged_work_and_handles_staging_fai
 ) {
     let f = Fixture::new();
     let policy = format!(
-        "{}\n[kits.plain]\nrules=\"{root}/kit\"\nstudio=\"none\"\nkickoff=\"{root}/kit\"\n[lanes.plain_astra]\nprovider=\"codex\"\nallow_unguarded=true\nbinary=\"{root}/codex\"\nmodel=\"test-model\"\nargs=[\"-c\",\"agents.enabled=false\",\"--json\"]\nenv_unset=[]\ngates=[\"quota\"]\nkit=\"plain\"\nmax_live=2\ngrants.command=[\"git -C {{worktree}} status\"]\n",
+        "{}\n[kits.plain]\nrules=\"{root}/kit\"\nstudio=\"none\"\nkickoff=\"{root}/kit\"\n[lanes.plain_sol]\nprovider=\"codex\"\nallow_unguarded=true\nbinary=\"{root}/codex\"\nmodel=\"test-model\"\nargs=[\"-c\",\"agents.enabled=false\",\"--json\"]\nenv_unset=[]\ngates=[\"quota\"]\nkit=\"plain\"\nmax_live=2\ngrants.command=[\"git -C {{worktree}} status\"]\n",
         f.policy,
         root = f.root.display()
     );
@@ -1771,7 +1799,7 @@ fn local_commit_rollback_preserves_unrelated_staged_work_and_handles_staging_fai
         ],
     );
 
-    let id = f.id("plain_astra", &f.repo);
+    let id = f.id("plain_sol", &f.repo);
     assert_eq!(f.wait(&id)["state"], "done");
     let commit_files = |dir: &Path, run: &str, files: &[&str]| {
         f.cli()
@@ -1872,7 +1900,7 @@ fn local_commit_rollback_preserves_unrelated_staged_work_and_handles_staging_fai
     let out = ok(f
         .cli()
         .current_dir(&unborn)
-        .args(["run", "plain_astra", "--brief"])
+        .args(["run", "plain_sol", "--brief"])
         .arg(f.root.join("brief"))
         .arg("--worktree")
         .arg(&unborn)

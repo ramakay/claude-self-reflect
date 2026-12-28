@@ -1,9 +1,14 @@
+pub use super::panel::Face;
 use super::{
+    bell,
     cli::PaneArgs,
     dormant,
     herdr_events::Watcher as HerdrEvents,
+    neon::vendor_dreamer,
     pane::Pane,
+    panel::{self, Shown},
     paths::{self, Paths},
+    pid_file::{remove_pid_file, PidFile, Record},
     private,
     render::{
         kitty::{self, Drawn},
@@ -23,12 +28,9 @@ use crossterm::{
 };
 use serde_json::json;
 use std::{
-    fs::{self, FileTimes, OpenOptions},
+    fs,
     io::{self, IsTerminal, Write},
-    os::unix::{
-        fs::{MetadataExt, OpenOptionsExt},
-        process::CommandExt,
-    },
+    os::unix::{fs::MetadataExt, process::CommandExt},
     panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{
@@ -39,7 +41,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 thread_local! {
-    static PANIC_LOCATION:  std::cell::RefCell<Option<String>> = const {
+    static PANIC_LOCATION: std::cell::RefCell<Option<String>> = const {
         std::cell::RefCell::new(None)
     };
 }
@@ -53,6 +55,7 @@ pub(super) fn write_frame(
     replay: &mut std::collections::VecDeque<Event>,
     mut pending: impl FnMut() -> io::Result<Option<Event>>,
 ) -> io::Result<Vec<event::MouseEvent>> {
+    let _writing = super::terminal_pace::Writing::begin();
     let mut dropped = Vec::new();
     if let Some(prefix) = bytes
         .strip_suffix(kitty::SYNC_OFF.as_bytes())
@@ -60,6 +63,11 @@ pub(super) fn write_frame(
     {
         out.write_all(prefix)?;
         out.flush()?;
+        // A press that waited behind wheel reports was aimed at the picture before them, too.
+        while let Some(Event::Mouse(m)) = replay.front().filter(|e| pressed_left(e)) {
+            dropped.push(*m);
+            replay.pop_front();
+        }
         let drained = loop {
             match pending() {
                 Ok(Some(Event::Mouse(m))) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
@@ -78,6 +86,9 @@ pub(super) fn write_frame(
         out.flush()?;
     }
     Ok(dropped)
+}
+fn pressed_left(event: &Event) -> bool {
+    matches!(event, Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left))
 }
 static ENDING: AtomicBool = AtomicBool::new(false);
 /// Counts the loop's turns, for the watchdog to see that it is going round.
@@ -111,22 +122,28 @@ fn lost(was_terminal: bool, is_terminal: bool, look: impl FnOnce() -> Input) -> 
     was_terminal && (!is_terminal || look() == Input::Gone)
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Input {
+pub(super) enum Input {
     Quiet,
     Ready,
     Gone,
+    /// Nothing from the terminal, but a wake or a word from herdr (`bell`).
+    Rung,
 }
-/// Wait up to `wait` for the terminal `fd` to have bytes for us, or to hang up.
-fn wait_on(fd: libc::c_int, wait: Duration) -> Input {
-    let mut tty = libc::pollfd {
+/// Wait up to `wait` for the terminal `fd` to have bytes for us, or to hang up, or for the bell.
+pub(super) fn wait_on(fd: libc::c_int, wait: Duration) -> Input {
+    let mut both = [fd, bell::pipe()].map(|fd| libc::pollfd {
         fd,
         events: libc::POLLIN,
         revents: 0,
-    };
+    });
     let millis = wait.as_millis().min(i32::MAX as u128) as libc::c_int;
     // An interrupted wait (a signal came) is a quiet one: the loop looks at its flag next.
-    if unsafe { libc::poll(&mut tty, 1, millis) } <= 0 {
+    if unsafe { libc::poll(both.as_mut_ptr(), 2, millis) } <= 0 {
         return Input::Quiet;
+    }
+    let [tty, bell] = both;
+    if tty.revents == 0 && bell.revents != 0 {
+        return Input::Rung;
     }
     if tty.revents & libc::POLLNVAL != 0 {
         // The descriptor cannot be polled (macOS says so of some live terminals): it is no
@@ -141,11 +158,24 @@ fn wait_on(fd: libc::c_int, wait: Duration) -> Input {
         Input::Quiet
     }
 }
-/// How long a wait for input goes before crossterm is asked about what it holds already (a
-/// resize arrives by a signal, not on the terminal) and the terminal is looked at again.
-const LOOK: Duration = Duration::from_millis(100);
-/// Crossterm's events, up to `wait`, with the terminal looked at before every call into it.
+/// Whether a key or a click lies in the terminal that the loop has not read yet: it draws.
+pub(super) fn key_waits() -> bool {
+    // SAFETY: asks about a descriptor and changes nothing.
+    let terminal = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
+    terminal && wait_on(libc::STDIN_FILENO, Duration::ZERO) == Input::Ready
+}
+/// An event that is here now, without a wait for one.
+fn ready_event() -> io::Result<Option<Event>> {
+    if next_input(Duration::ZERO)? == Input::Ready {
+        return event::read().map(Some);
+    }
+    Ok(None)
+}
+/// Crossterm's events, up to `wait`, with the terminal looked at before every call into it. On
+/// the way (`bell::looks`) crossterm is asked about what it holds already: a resize arrives by a
+/// signal, not on the terminal.
 fn next_input(wait: Duration) -> io::Result<Input> {
+    let look = bell::looks(wait);
     let start = Instant::now();
     loop {
         TICKS.fetch_add(1, Ordering::Relaxed);
@@ -160,12 +190,25 @@ fn next_input(wait: Duration) -> io::Result<Input> {
         if left.is_zero() || ENDING.load(Ordering::Relaxed) {
             return Ok(Input::Quiet);
         }
-        match wait_on(libc::STDIN_FILENO, left.min(LOOK)) {
+        match wait_on(libc::STDIN_FILENO, left.min(look)) {
             Input::Gone => return Ok(Input::Gone),
+            Input::Rung => return Ok(Input::Quiet),
             Input::Ready if event::poll(Duration::ZERO)? => return Ok(Input::Ready),
             _ => (),
         }
     }
+}
+
+/// The processor time this thread has used. Not the clock: on a busy machine a read takes longer
+/// and costs the same.
+fn worked() -> Duration {
+    let mut at = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the call only fills the struct it is given.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut at) };
+    Duration::new(at.tv_sec as u64, at.tv_nsec as u32)
 }
 
 pub struct TerminalGuard {
@@ -180,6 +223,7 @@ impl TerminalGuard {
         Ok(guard)
     }
     fn resume(&self) -> io::Result<()> {
+        panel::quiet();
         if self.raw {
             terminal::enable_raw_mode()?;
             // Focus reports tell a pane outside herdr whether anyone looks at it (`dormant.rs`).
@@ -189,6 +233,7 @@ impl TerminalGuard {
         io::stdout().flush()
     }
     pub fn restore() {
+        panel::loud();
         // A terminal that is gone has nothing to restore, and a write to it would only fail.
         if tty_gone() {
             return;
@@ -243,20 +288,6 @@ impl Drop for Signals {
     }
 }
 
-/// Mark the pid file as lately seen: its modification time is the pane's heartbeat.
-pub(super) fn touch(path: &Path) {
-    if let Ok(file) = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-    {
-        let _ = file.set_times(
-            FileTimes::new()
-                .set_accessed(SystemTime::now())
-                .set_modified(SystemTime::now()),
-        );
-    }
-}
 struct BeatState {
     seen: Instant,
     stopped: bool,
@@ -266,7 +297,7 @@ pub struct Heartbeat {
     thread: Option<JoinHandle<()>>,
 }
 impl Heartbeat {
-    pub fn start(path: Option<PathBuf>, every: Duration, stall: Duration) -> Self {
+    pub fn start(record: Option<Record>, every: Duration, stall: Duration) -> Self {
         let state = Arc::new((
             Mutex::new(BeatState {
                 seen: Instant::now(),
@@ -275,7 +306,7 @@ impl Heartbeat {
             Condvar::new(),
         ));
         let shared = state.clone();
-        let thread = path.map(|path| {
+        let thread = record.map(|record| {
             thread::spawn(move || {
                 let (lock, wake) = &*shared;
                 let mut state = lock.lock().unwrap();
@@ -289,7 +320,7 @@ impl Heartbeat {
                         continue;
                     }
                     drop(state);
-                    touch(&path);
+                    record.beat();
                     state = lock.lock().unwrap();
                 }
             })
@@ -316,36 +347,6 @@ impl Drop for Heartbeat {
         self.stop();
     }
 }
-pub(super) struct PidFile {
-    pub(super) path: Option<PathBuf>,
-}
-impl PidFile {
-    pub(super) fn new(paths: &Paths, sid: &str) -> io::Result<Self> {
-        let path = paths.kept_file("panes", sid);
-        if let Some(p) = &path {
-            private::write_atomic(
-                p,
-                &json!({ "pid": std::process::id() }).to_string(),
-                &paths.keep,
-            )?;
-        }
-        Ok(Self { path })
-    }
-}
-impl Drop for PidFile {
-    fn drop(&mut self) {
-        if let Some(p) = &self.path {
-            remove_pid_file(p);
-        }
-    }
-}
-/// Remove the pid file at `path`, if it is this process's.
-fn remove_pid_file(path: &Path) {
-    if paths::read_json(path)["pid"] == std::process::id() {
-        let _ = fs::remove_file(path);
-    }
-}
-
 /// How long the loop may go without turning, with the terminal gone or an end asked for, before
 /// the watchdog ends the pane.
 const STUCK: Duration = Duration::from_secs(2);
@@ -634,8 +635,14 @@ impl Reload {
         Ok(true)
     }
 }
-/// How often a pane asks herdr which session its agent pane runs.
-const FOLLOW: Duration = Duration::from_secs(5);
+/// How often the loop stats the engine binary. A reload waits a second of stable stamps anyway,
+/// so a look every pass (five a second while quiet) saw nothing more than one a second does.
+const RELOAD_EVERY: Duration = Duration::from_secs(1);
+/// Whether the loop should look at the engine binary now: at once the first time, on a forced
+/// restart, and else once the last look is `RELOAD_EVERY` old.
+fn reload_look_due(last: Option<Instant>, now: Instant, force: bool) -> bool {
+    force || last.is_none_or(|at| now.saturating_duration_since(at) >= RELOAD_EVERY)
+}
 /// The pane's own arguments with `--sid` set to `sid`: any given one dropped, the new one last.
 pub(super) fn with_sid(args: &[std::ffi::OsString], sid: &str) -> Vec<std::ffi::OsString> {
     let mut out = Vec::with_capacity(args.len() + 2);
@@ -680,6 +687,7 @@ fn recover_terminal(
     Ok(true)
 }
 pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
+    let picture = panel::picked(&paths);
     let running = std::env::current_exe()?;
     let home = std::env::var_os(HOME_ENGINE)
         .map(PathBuf::from)
@@ -691,7 +699,10 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
         Reload::switch(&exe, Instant::now())
     };
     let mut looked = Instant::now();
-    let mut followed = Instant::now();
+    let mut reload_looked: Option<Instant> = None;
+    // When herdr was last asked which session the agent pane runs, and whether something was heard
+    // of that session since.
+    let (mut followed, mut news) = (Instant::now(), false);
     let mut reload_error = None;
     let epoch = Arc::new(AtomicUsize::new(0));
     let panics = epoch.clone();
@@ -699,20 +710,32 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
     let mut pane = Pane::new(paths.clone(), args);
     pane.enable_cards();
     pane.herdr = super::phone::Herdr::from_env(&paths.home);
+    // Before the terminal, the pid file and the pipe: a start that fails leaves nothing behind.
+    let mut pane = match picture {
+        None => Shown::Cards(Box::new(pane)),
+        Some(make) => Shown::Face(panel::start(|| make(pane, args))?),
+    };
+    // Whether the terminal has shown a page of the picture panel yet.
+    let mut pictured = false;
     // Declared before the pane's pipe, lock and pid file, so it is dropped after them: a SIGTERM
     // that comes while they are being removed must still be caught, or it would end the process
     // between the pipe's removal and the lock's and leave the lock behind.
     let _signals = Signals::install();
     let sid = args.sid.as_deref().unwrap_or("");
-    let mine = PidFile::new(&paths, sid)?;
+    let mine = match &pane {
+        Shown::Face(_) => PidFile::counting(&paths, sid)?,
+        Shown::Cards(_) => PidFile::new(&paths, sid)?,
+    };
     // The relay's wakes arrive here, where no pid is trusted: see `wake.rs`.
     let mut wake_pipe = wake::Listener::open(&paths.keep, sid);
+    let _bell = wake_pipe.as_ref().and_then(bell::Bell::hang);
     let mut beat = Heartbeat::start(
-        mine.path.clone(),
+        mine.record.clone(),
         Duration::from_secs(5),
         Duration::from_secs(120),
     );
     let terminal = TerminalGuard::enter()?;
+    let mut dreamer = vendor_dreamer::Watch::new(&paths, pane.root(), args, terminal.raw);
     let mut watchdog = Watchdog::start(
         wake_pipe.as_ref().and_then(wake::Listener::cleaner),
         mine.path.clone(),
@@ -753,6 +776,8 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
         Instant::now(),
     );
     let mut stirred = false;
+    // The last key, click, scroll, resize or focus.
+    let mut touched = Instant::now();
     let mut replay: std::collections::VecDeque<Event> =
         super::wake_input::take_events().into_iter().collect();
     // How the terminal says it is looked at (outside herdr, the only word there is), and for how
@@ -792,12 +817,25 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
             TICKS.fetch_add(1, Ordering::Relaxed);
             let now = paths::now();
             pressed |= recover_terminal(&epoch, &mut restored, &mut drawn, || terminal.resume())?;
+            if pane.face().is_some() && boundary.failures >= if pictured { 3 } else { 1 } {
+                // It drew off-screen at its start and cannot draw now: the classic panel can.
+                watchdog.stop();
+                TerminalGuard::restore();
+                if let Some(dreamer) = &mut dreamer {
+                    dreamer.cancel();
+                }
+                pane.release_vendor_view();
+                unsafe { libc::alarm(0) };
+                let error = panel::give_up(&boundary.last);
+                anyhow::bail!("the classic panel did not start: {error}");
+            }
             if boundary.failures >= 3 {
                 restart_due.get_or_insert_with(|| Instant::now() + Duration::from_secs(30));
             } else {
                 restart_due = None;
             }
-            let force = restart_due.is_some_and(|due| Instant::now() >= due);
+            let force = restart_due.is_some_and(|due| Instant::now() >= due)
+                || panel::again_due(now, touched.elapsed());
             if looked.elapsed() >= Duration::from_secs(1) {
                 looked = Instant::now();
                 let target = engine_target(&paths.keep, &home);
@@ -808,10 +846,18 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                         Reload::switch(&target, looked)
                     };
                     exe = target;
+                    reload_looked = None;
                 }
             }
             let reloading = reload_error.clone();
-            match reload.poll(&exe, Instant::now(), force) {
+            let due = reload_look_due(reload_looked, Instant::now(), force);
+            let polled = if due {
+                reload_looked = Some(Instant::now());
+                reload.poll(&exe, Instant::now(), force)
+            } else {
+                Ok(false)
+            };
+            match polled {
                 Ok(true) => {
                     if stopping() {
                         break;
@@ -824,11 +870,14 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                         unsafe { libc::alarm(1) };
                     }
                     TerminalGuard::restore();
+                    if let Some(dreamer) = &mut dreamer {
+                        dreamer.cancel();
+                    }
                     pane.release_vendor_view();
                     reload_error = Some(failed_exec(
                         || {
                             unsafe { libc::alarm(0) };
-                            std::process::Command::new(&exe)
+                            panel::fresh_try(&mut std::process::Command::new(&exe))
                                 .args(std::env::args_os().skip(1))
                                 .env(HOME_ENGINE, &home)
                                 .envs(crate::malloc_role::carried())
@@ -843,7 +892,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                     drawn = None;
                 }
                 Err(error) => reload_error = Some(format!("engine reload: {error}")),
-                Ok(false) if reload.settled() => reload_error = None,
+                Ok(false) if due && reload.settled() => reload_error = None,
                 Ok(false) => (),
             }
             // A `/clear` or a resume gave the agent pane a new session id, and nothing tells
@@ -852,9 +901,9 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
             if let Some(agent) = args
                 .agent
                 .as_deref()
-                .filter(|_| followed.elapsed() >= FOLLOW)
+                .filter(|_| followed.elapsed() >= bell::follow(touched.elapsed(), news))
             {
-                followed = Instant::now();
+                (followed, news) = (Instant::now(), false);
                 let state = send::session_state(&paths, agent);
                 absence.observe(followed, &state);
                 let moved = state.moved_from(sid);
@@ -865,6 +914,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                     watchdog.stop();
                     TerminalGuard::restore();
                     let argv: Vec<_> = std::env::args_os().skip(1).collect();
+                    drop(dreamer.take());
                     pane.release_vendor_view();
                     reload_error = Some(failed_exec(
                         || {
@@ -889,12 +939,17 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
             if events.as_ref().is_some_and(HerdrEvents::agent_gone) {
                 break;
             }
+            // Another tab hides the panel; its own brings it back.
+            if let Some(tab) = events.as_ref().and_then(HerdrEvents::take_focus) {
+                pressed |= pane.face().is_some_and(|face| face.focused(&tab));
+            }
             // The relay says the session did something: draw when the debounce lets it.
             let (now_wake, pipe_soon) = wake_pipe
                 .as_mut()
                 .map_or((false, false), wake::Listener::take);
             let status_moved = events.as_ref().is_some_and(HerdrEvents::take_status);
             let soon_wake = pipe_soon || status_moved;
+            news |= now_wake || status_moved;
             if now_wake || soon_wake {
                 let at = Instant::now();
                 if now_wake {
@@ -912,6 +967,9 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                 working: events.as_ref().is_some_and(HerdrEvents::working),
             };
             idle.observe(Instant::now(), seen);
+            if seen.input {
+                touched = Instant::now();
+            }
             for (on, cause) in [
                 (
                     now_wake,
@@ -1013,6 +1071,9 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                             .and_then(wake::Listener::hold_across_exec);
                         let mut rest =
                             dormant::rest_env(transcript.as_deref(), tail.offset(), handed);
+                        if let Some(dreamer) = &mut dreamer {
+                            dreamer.cancel();
+                        }
                         if let Some(sources) = pane.release_vendor_view() {
                             rest = dormant::rest_env(None, None, handed);
                             rest.push((dormant::VENDOR_SOURCES, sources.into()));
@@ -1043,17 +1104,131 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                     }
                 }
             }
+            if let Some(dreamer) = &mut dreamer {
+                dreamer.tick(now);
+            }
             // The Shift Map's hold is up and it folds: draw it now.
             pressed |= pane.map_wait(now).1;
             // A compaction ended: draw it now.
             pressed |= pane.compaction_gone();
+            // An answer to a goal is in the store, or could not be written: say so now.
+            #[cfg(feature = "rune-native")]
+            {
+                pressed |= pane.native_goals_settled();
+            }
+            let away = pane.face().is_some_and(|face| face.away());
+            pane.calm(touched.elapsed() >= bell::CALM_AFTER);
             let tick = !pressed && pane.arrival_wait(now) == Some(Duration::ZERO);
-            if (boundary.failures > 0 && (boundary.ready(now) || pressed))
+            let due = (boundary.failures > 0 && (boundary.ready(now) || pressed))
                 || (boundary.failures == 0
                     && (pressed
                         || tick
-                        || (last.elapsed() >= Duration::from_secs(1) && pane.due(now))))
-            {
+                        || (!away && last.elapsed() >= wake.rest() && pane.due(now))));
+            // A picture that failed waits for its next try: no motion draws it before that.
+            let moving = boundary.failures == 0 && pane.animating().is_some();
+            let rows_cols = (due || moving).then(|| terminal::size().unwrap_or((60, 30)));
+            if let (Some((cols, rows)), Some(face)) = (rows_cols, pane.face()) {
+                let mut pressed_late = false;
+                let fresh = drawn.is_none();
+                let before = worked();
+                // A key or a click has read what it needed by itself. Its picture does not wait
+                // for everything to be read once more.
+                let read = due && (woke || !input_redraw);
+                let mut data = false;
+                let frame = boundary.run(&paths, now, || {
+                    // An arrival's step reads nothing again: the old pane's `arrival_frame`.
+                    data = read && !(tick && !fresh && face.arrive(now));
+                    face.draw(cols as usize, rows as usize, data, fresh)
+                });
+                // Before the card goes out, and without asking for a draw at once: the next try
+                // waits for `boundary.due`, as the classic panel's does.
+                recover_terminal(&epoch, &mut restored, &mut drawn, || terminal.resume())?;
+                let covered_wake = data && frame.is_some();
+                pictured |= frame.as_ref().is_some_and(|bytes| !bytes.is_empty());
+                let failed = frame.is_none();
+                let mut output = match frame {
+                    Some(bytes) => bytes,
+                    // The next turn of the loop starts the classic panel: no card on the way.
+                    None if !pictured || boundary.failures >= 3 => vec![],
+                    None => boundary.card(cols as usize, now).into_bytes(),
+                };
+                // A motion's frame, or a draw nobody sees, says nothing about what a read costs.
+                if read && !tick && !fresh && !away {
+                    wake.cost(worked().saturating_sub(before));
+                }
+                if let Some(error) = &reload_error {
+                    let card = Boundary {
+                        last: error.clone(),
+                        due: now,
+                        failures: 0,
+                    };
+                    output.extend_from_slice(card.card(cols as usize, now).as_bytes());
+                }
+                // The face keeps its own screen; this only says one is up. After a failed draw
+                // none is.
+                drawn = (!failed).then(|| kitty::Drawn {
+                    cols: cols as usize,
+                    rows: rows as usize,
+                    written: vec![],
+                    placed: vec![],
+                    ids: vec![],
+                });
+                if !output.is_empty() {
+                    let mut stdout = io::stdout().lock();
+                    let redraw = terminal.raw && input_redraw;
+                    let dropped =
+                        write_frame(&mut stdout, &output, redraw, &mut replay, ready_event)?;
+                    drop(stdout);
+                    for click in dropped {
+                        // Aimed at the picture before this one: it counts only where both have
+                        // the same goal under it.
+                        let took = pane
+                            .face()
+                            .is_some_and(|face| face.late_click(click.column, click.row));
+                        pressed_late |= took;
+                        if took {
+                            let (row, col) = (click.row, click.column);
+                            let entry = json!({"row": row, "col": col, "at": now, "face": true,
+                                "late": true, "dropped": false});
+                            log_click(&paths, &entry);
+                        } else {
+                            record_click(&mut pane, &paths, click, now, true);
+                        }
+                    }
+                    traffic.record(if due { "due" } else { "motion" }, output.len());
+                    if due {
+                        pane.arrival_shown(paths::now());
+                    }
+                }
+                input_redraw = pressed_late;
+                if let Some(mut file) = frame_log.as_ref().and_then(|log| {
+                    fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(log)
+                        .ok()
+                }) {
+                    let why = match (tick, woke, pressed, due) {
+                        (true, ..) => "arrival",
+                        (_, true, ..) => "wake",
+                        (.., true, _) => "pressed",
+                        (.., true) => "due",
+                        _ => "motion",
+                    };
+                    let _ = writeln!(file, "{why}");
+                }
+                if due {
+                    pressed = pressed_late;
+                }
+                if read {
+                    last = Instant::now();
+                    if covered_wake {
+                        wake.drew_full(last);
+                    } else {
+                        wake.drew(last);
+                    }
+                }
+            } else if due {
                 let (cols, rows) = terminal::size().unwrap_or((60, 30));
                 // A draw a wake earned is told from the clock's and the gate's own, so a test of
                 // the debounce counts only its own.
@@ -1064,6 +1239,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                 } else {
                     "due"
                 };
+                let mut read_sources = false;
                 let frame = boundary.run(&paths, now, || {
                     if tick
                         && drawn
@@ -1074,8 +1250,10 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                             return frame;
                         }
                     }
+                    read_sources = true;
                     pane.frame(cols as usize, rows as usize, now)
                 });
+                let covered_wake = read_sources && frame.is_some();
                 // This draw is a full repaint already, and it clears `pressed`.
                 recover_terminal(&epoch, &mut restored, &mut drawn, || terminal.resume())?;
                 let mut output = Vec::new();
@@ -1121,18 +1299,8 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                     drawn = None;
                 }
                 let mut stdout = io::stdout().lock();
-                let dropped = write_frame(
-                    &mut stdout,
-                    &output,
-                    terminal.raw && input_redraw,
-                    &mut replay,
-                    || {
-                        if next_input(Duration::ZERO)? == Input::Ready {
-                            return event::read().map(Some);
-                        }
-                        Ok(None)
-                    },
-                )?;
+                let redraw = terminal.raw && input_redraw;
+                let dropped = write_frame(&mut stdout, &output, redraw, &mut replay, ready_event)?;
                 drop(stdout);
                 for click in dropped {
                     record_click(&mut pane, &paths, click, now, true);
@@ -1157,19 +1325,27 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                 }
                 pressed = false;
                 last = Instant::now();
-                wake.drew(last);
+                if covered_wake {
+                    wake.drew_full(last);
+                } else {
+                    wake.drew(last);
+                }
             }
             pressed |= recover_terminal(&epoch, &mut restored, &mut drawn, || terminal.resume())?;
             // A pane that paints no picture for a while lets its frame buffers go.
             super::render::drain_frame_caches_if_quiet(Instant::now());
+            if let Some(face) = pane.face() {
+                face.quiet();
+            }
             // A wake that is waiting for its gathering or its spacing shortens the poll.
-            let wait = wake.next().map_or(Duration::from_millis(200), |at| {
+            let wait = wake.next().map_or(bell::longest(touched.elapsed()), |at| {
                 at.saturating_duration_since(Instant::now())
                     .clamp(Duration::from_millis(5), Duration::from_millis(200))
             });
             let wait = pane
                 .arrival_wait(paths::now())
                 .map_or(wait, |next| wait.min(next));
+            let wait = pane.animating().map_or(wait, |next| wait.min(next));
             // A scroll that woke a resting pane comes first, once the first frame is on screen.
             let replaying = drawn.is_some() && !replay.is_empty();
             let input = if replaying {
@@ -1205,22 +1381,67 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                     }
                     Event::Mouse(m) => match m.kind {
                         MouseEventKind::Down(MouseButton::Left) => {
-                            if !record_click(&mut pane, &paths, m, now, false) {
+                            if let Some(face) = pane.face() {
+                                // Its targets are its own: the log says what was open around it.
+                                let seen = |p: &Pane| p.click_target(0, 0)["popup"].clone();
+                                let mut entry = json!({
+                                    "row": m.row, "col": m.column, "at": now, "face": true,
+                                    "view": face.pane_ref().view, "popup": seen(face.pane_ref()),
+                                });
+                                face.click(m.column, m.row);
+                                entry["after"] = seen(face.pane_ref());
+                                log_click(&paths, &entry);
+                            } else if !record_click(&mut pane, &paths, m, now, false) {
                                 break;
                             }
                             // A tap on the popup's "c copy" puts the text out as the key does.
-                            if let Some(text) = pane.take_copy() {
-                                copy_to_clipboard(&text);
-                            }
+                            pane.put_out();
                             input_redraw = true;
                         }
                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                            let mark = pane.ui_mark();
-                            pane.scroll(super::wake_input::scroll_step(m.kind));
-                            input_redraw |= pane.ui_mark() != mark;
+                            if let Some(face) = pane.face() {
+                                // Every report already here goes into the next page.
+                                let at = super::wake_input::wheel_run(
+                                    m,
+                                    &mut replay,
+                                    ready_event,
+                                    |m| {
+                                        let up = m.kind == MouseEventKind::ScrollUp;
+                                        face.scroll(m.column, m.row, up);
+                                    },
+                                )?;
+                                if at.is_some() {
+                                    face.hover(at);
+                                }
+                                input_redraw = true;
+                            } else {
+                                let mark = pane.ui_mark();
+                                pane.scroll(super::wake_input::scroll_step(m.kind));
+                                input_redraw |= pane.ui_mark() != mark;
+                            }
+                        }
+                        MouseEventKind::Moved if pane.face().is_some() => {
+                            // Only where it is now counts, not the way there.
+                            let mut at = (m.column, m.row);
+                            while replay.is_empty() && next_input(Duration::ZERO)? == Input::Ready {
+                                match event::read()? {
+                                    Event::Mouse(m) if m.kind == MouseEventKind::Moved => {
+                                        at = (m.column, m.row);
+                                    }
+                                    other => replay.push_back(other),
+                                }
+                            }
+                            if let Some(face) = pane.face() {
+                                face.hover(Some(at));
+                            }
                         }
                         _ => (),
                     },
+                    Event::FocusLost => {
+                        if let Some(face) = pane.face() {
+                            face.hover(None);
+                        }
+                    }
                     Event::Key(k) if k.kind != event::KeyEventKind::Release => {
                         if k.modifiers.contains(KeyModifiers::CONTROL)
                             && k.code == KeyCode::Char('c')
@@ -1229,10 +1450,16 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                             break;
                         }
                         let key = match k.code {
+                            KeyCode::Char(c) if pane.editing_goal() => c.to_string(),
+                            KeyCode::Char('G') => "G".into(),
+                            KeyCode::Enter => "enter".into(),
+                            KeyCode::Backspace => "backspace".into(),
                             // Shift+T is its own key (the Team sheet); `t` is Monologue.
                             KeyCode::Char('T') => "T".into(),
                             // Shift+N: "Where the work stands"; `n` is the next folded card.
                             KeyCode::Char('N') => "N".into(),
+                            // The classic panel's keys for the Codex compactor.
+                            KeyCode::Char(c @ ('A' | 'C')) if pane.face().is_none() => c.into(),
                             KeyCode::Char(c) => c.to_lowercase().to_string(),
                             KeyCode::Esc => "escape".into(),
                             KeyCode::Tab if k.modifiers.contains(KeyModifiers::SHIFT) => {
@@ -1251,14 +1478,21 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                         last_key = Some(Instant::now());
                         // A key the pane does not answer leaves the page as it was: no frame.
                         let mark = pane.ui_mark();
-                        if !(key == "q" && typing) && !pane.key(&key) {
-                            ENDING.store(true, Ordering::Relaxed);
-                            break;
+                        if pane.editing_goal() || !(key == "q" && typing) {
+                            let kept = match pane.face() {
+                                Some(face) => {
+                                    // Its picture is its own: draw whatever the key did.
+                                    input_redraw = true;
+                                    face.key(&key)
+                                }
+                                None => pane.key(&key),
+                            };
+                            if !kept {
+                                ENDING.store(true, Ordering::Relaxed);
+                                break;
+                            }
                         }
-                        if let Some(text) = pane.take_copy() {
-                            copy_to_clipboard(&text);
-                            input_redraw = true;
-                        }
+                        input_redraw |= pane.put_out();
                         input_redraw |= pane.ui_mark() != mark;
                     }
                     _ => (),
@@ -1273,6 +1507,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
         }
         Ok(())
     })();
+    drop(dreamer);
     watchdog.stop();
     beat.stop();
     std::panic::set_hook(hook);
@@ -1283,27 +1518,6 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
         unsafe { libc::raise(libc::SIGTERM) };
     }
     result
-}
-/// Put `text` on the clipboard: an OSC 52 sequence for terminals that pass it on, and `pbcopy`
-/// on a Mac, where herdr may not. Best effort; a failure is silent.
-fn copy_to_clipboard(text: &str) {
-    use base64::Engine;
-    print!(
-        "\x1b]52;c;{}\x07",
-        base64::engine::general_purpose::STANDARD.encode(text)
-    );
-    let _ = io::stdout().flush();
-    if cfg!(target_os = "macos") {
-        if let Ok(mut child) = std::process::Command::new("pbcopy")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            let _ = child.wait();
-        }
-    }
 }
 #[cfg(test)]
 mod tests {
@@ -1433,10 +1647,10 @@ mod tests {
     #[test]
     fn test_the_heartbeat_stops_when_the_loop_stalls_and_when_stopped() {
         let d = tempfile::tempdir().unwrap();
-        let path = d.path().join("pid");
-        File::create(&path).unwrap();
+        let mine = PidFile::new(&Paths::new(d.path().into()), "s").unwrap();
+        let path = mine.path.clone().unwrap();
         let mut beat = Heartbeat::start(
-            Some(path.clone()),
+            mine.record.clone(),
             Duration::from_millis(10),
             Duration::from_millis(60),
         );
@@ -1485,6 +1699,39 @@ mod reload_regressions {
         assert!(reload
             .poll(&path, now + Duration::from_secs(4), false)
             .unwrap());
+    }
+    /// Matched counters: a quiet pane's loop turns every 200 ms. Looks at the engine binary
+    /// per 10 simulated seconds, before (every pass) and after (the gate).
+    #[test]
+    fn a_quiet_loop_looks_at_the_engine_once_a_second_not_every_pass() {
+        let start = Instant::now();
+        let (mut last, mut looks, passes) = (None, 0, 50);
+        for pass in 0..passes {
+            let now = start + Duration::from_millis(200 * pass);
+            if reload_look_due(last, now, false) {
+                last = Some(now);
+                looks += 1;
+            }
+        }
+        assert_eq!((passes, looks), (50, 10), "before: 50 looks, after: 10");
+    }
+    #[test]
+    fn a_forced_restart_and_a_new_target_look_at_once() {
+        let now = Instant::now();
+        assert!(
+            reload_look_due(None, now, false),
+            "first pass, or a new target"
+        );
+        assert!(!reload_look_due(
+            Some(now),
+            now + Duration::from_millis(999),
+            false
+        ));
+        assert!(reload_look_due(Some(now), now + RELOAD_EVERY, false));
+        assert!(
+            reload_look_due(Some(now), now, true),
+            "force skips the wait"
+        );
     }
     #[test]
     fn the_override_file_points_the_pane_at_a_build_and_its_removal_brings_it_home() {
@@ -1618,7 +1865,7 @@ mod failed_exec_tests {
         let path = mine.path.as_ref().unwrap().clone();
         let before = mtime(&path);
         let mut beat = Heartbeat::start(
-            Some(path.clone()),
+            mine.record.clone(),
             Duration::from_millis(5),
             Duration::from_secs(1),
         );

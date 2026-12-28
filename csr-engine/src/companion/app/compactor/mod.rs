@@ -17,6 +17,7 @@
 
 mod flow;
 pub mod outside;
+pub mod panel;
 pub mod rules;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -101,6 +102,9 @@ pub struct Compactor {
     pub(crate) armed: Option<Arc<Armed>>,
     pub(crate) timers: Vec<u64>,
     pub(crate) compacting: bool,
+    /// How far the compaction under way is, and with what: a cancel counts until it is asked for.
+    pub(crate) stage: panel::Stage,
+    pub(crate) making: Option<Arc<Armed>>,
     /// The owner's binding sentences this session.
     pub(crate) rules: Vec<String>,
     /// The files this session's Edit and Write calls wrote, its subagents' too.

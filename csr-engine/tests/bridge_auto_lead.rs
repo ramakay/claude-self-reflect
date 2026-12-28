@@ -5,6 +5,7 @@ use csr_engine::bridge::{
 use serde_json::json;
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     process::Command,
     time::{Duration, Instant},
 };
@@ -47,8 +48,20 @@ fn observer_cannot_launch_or_install_but_can_read_bridge_ps() {
         "since": now, "ended": false, "handoff": "Fixture handoff", "pending": false,
         "closing_note": "", "launchers": {}
     }).to_string()).unwrap();
+    // On a busy machine git is slow. The lead check waited 150 ms and then let the command through.
+    let slow = home.path().join("slow");
+    fs::create_dir(&slow).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let git = slow.join("git");
+    fs::write(
+        &git,
+        format!("#!/bin/sh\nsleep 0.3\nPATH='{path}' exec git \"$@\"\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
     let invoke = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_csr-engine"))
+            .env("PATH", format!("{}:{path}", slow.display()))
             .env("HOME", home.path())
             .env("CODEX_HOME", home.path().join(".codex"))
             .env_remove("CSR_BRIDGE_RUN")

@@ -12,6 +12,10 @@ struct Room {
 
 impl Room {
     fn new() -> Self {
+        Self::new_at(store::now_secs())
+    }
+
+    fn new_at(now: f64) -> Self {
         let home = tempfile::tempdir().unwrap();
         let repo = home.path().join("repo");
         assert!(std::process::Command::new("git")
@@ -39,9 +43,8 @@ impl Room {
             session: uuid::Uuid::new_v4().to_string(),
             worktree,
         };
-        let now = store::now_secs();
         store::explicit_join(&db, &key, &lead, None, now).unwrap();
-        db.note_presence(&lead.session, store::Mode::Interactive, true, now)
+        db.note_verified_human(&lead.session, store::Mode::Interactive, true, now)
             .unwrap();
         fs::create_dir_all(keep.join("usage")).unwrap();
         fs::write(
@@ -91,7 +94,7 @@ impl Room {
         )
         .unwrap();
         self.db
-            .note_presence(&peer.session, store::Mode::Interactive, true, self.now)
+            .note_verified_human(&peer.session, store::Mode::Interactive, true, self.now)
             .unwrap();
         let model = match provider {
             Provider::Claude => "claude-opus-5-5",
@@ -174,7 +177,7 @@ impl Room {
 }
 
 #[test]
-fn addressed_work_triggers_one_successor_and_public_history_stays_available() {
+fn a_gone_lead_gets_one_successor_and_public_history_stays_available() {
     let room = Room::new();
     room.budgets(80., 61., 49.);
     let successor = room.peer(Provider::Codex, true);
@@ -204,8 +207,8 @@ fn addressed_work_triggers_one_successor_and_public_history_stays_available() {
         .mark_session_left(&room.lead.session, room.now + 1.)
         .unwrap();
     room.tick(61.);
-    assert_eq!(room.state().lead, room.lead);
-    assert!(room.items(ItemKind::Decision).is_empty());
+    assert_eq!(room.state().lead, successor);
+    assert_eq!(room.items(ItemKind::Decision).len(), 1);
     room.db
         .publish(
             PublishRequest {
@@ -305,6 +308,9 @@ fn typing_peer(room: &Room, provider: Provider, at: f64) -> Origin {
         at,
         |_| true,
     );
+    room.db
+        .note_verified_human(&peer.session, store::Mode::Interactive, true, at)
+        .unwrap();
     assert!(
         room.db.human_window(&room.key).unwrap() == Some((peer.session.clone(), at)),
         "room leadership"
@@ -552,6 +558,69 @@ fn factory_hold_ignores_a_live_run_from_the_previous_lead() {
 }
 
 #[test]
+fn monitor_recovers_only_a_fresh_exact_interactive_turn() {
+    let room = Room::new();
+    let mut state = room.state();
+    state.lead = room.peer(Provider::Codex, true);
+    state.mode = Some(store::Mode::Interactive);
+    state.ended = true;
+    state.term = 28;
+    state.ended_at = Some(room.now + 2.);
+    save(&room.keep, &room.key, &state).unwrap();
+    let recover =
+        |at| super::reopen_interactive(&room.keep, &room.db, &room.key, &state, Some(at)).unwrap();
+    let turn = |sid: &str, key: &str, at: f64, end: Option<f64>| {
+        room.db
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO bridge_turns
+                 (room, session, provider, key, started_at, updated_at, ended_at)
+                 VALUES (?1, ?2, 'codex', ?3, ?4, ?4, ?5)",
+                    rusqlite::params![room.key, sid, key, at, end],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    let sid = &state.lead.session;
+    turn(
+        &room.peer(Provider::Codex, true).session,
+        "other",
+        room.now,
+        None,
+    );
+    assert!(!recover(room.now));
+    turn(sid, "old", room.now, None);
+    assert!(!recover(room.now + 3.));
+    assert!(!recover(room.now + 180.));
+    turn(sid, "done", room.now + 1., Some(room.now + 1.));
+    assert!(!recover(room.now + 2.));
+    turn(sid, "current", room.now + 3., Some(room.now + 3.));
+    assert!(!recover(room.now + 180.));
+    let mut changed = room.state();
+    changed.term += 1;
+    save(&room.keep, &room.key, &changed).unwrap();
+    assert!(!recover(room.now + 4.));
+    changed.mode = Some(store::Mode::Headless);
+    changed.term = state.term;
+    save(&room.keep, &room.key, &changed).unwrap();
+    assert!(!recover(room.now + 4.));
+    save(&room.keep, &room.key, &state).unwrap();
+    room.tick(5.);
+    assert!(!room.state().ended);
+    assert_eq!(room.state().term, 28);
+    assert!(room.state().ended_at.is_none());
+    assert!(!recover(room.now + 6.));
+    let mut legacy = room.state();
+    legacy.mode = None;
+    legacy.ended = true;
+    save(&room.keep, &room.key, &legacy).unwrap();
+    assert!(!recover(room.now + 7.));
+    turn(sid, "fresh", room.now + 8., None);
+    assert!(recover(room.now + 9.));
+}
+
+#[test]
 fn resumed_interactive_lead_reopens_its_current_term() {
     let room = Room::new();
     let mut state = room.state();
@@ -566,15 +635,26 @@ fn resumed_interactive_lead_reopens_its_current_term() {
 }
 
 #[test]
-fn a_missing_opt_in_keeps_the_lead_even_below_the_floor() {
+fn a_missing_handoff_setting_moves_the_lead_below_the_floor() {
     let room = Room::new();
     room.config("");
+    room.budgets(12., 61., 49.);
+    let codex = room.peer(Provider::Codex, true);
+    room.tick(0.);
+    assert_eq!(room.state().lead, codex);
+    assert_eq!(room.items(ItemKind::Decision).len(), 1);
+    assert!(room.items(ItemKind::Blocker).is_empty());
+}
+
+#[test]
+fn an_invalid_handoff_setting_keeps_the_lead_below_the_floor() {
+    let room = Room::new();
+    room.config("auto_handoff = \"yes\"\n");
     room.budgets(12., 61., 49.);
     room.peer(Provider::Codex, true);
     room.tick(0.);
     assert_eq!(room.state().lead, room.lead);
     assert!(room.items(ItemKind::Decision).is_empty());
-    assert!(room.items(ItemKind::Blocker).is_empty());
 }
 
 #[test]
@@ -636,6 +716,43 @@ fn no_live_candidate_posts_one_blocker_without_changing_the_lead() {
         assert!(blockers[0].contains(provider), "missing blocked provider");
     }
     assert_eq!(blockers[0].matches("resets").count(), 3);
+}
+
+#[test]
+fn gone_lead_blocker_does_not_instruct_the_independent_relay_to_take() {
+    let room = Room::new();
+    let relay = room.peer(Provider::Claude, true);
+    room.db
+        .with_conn(|conn| store::set_independent_conn(conn, &relay.session, true))
+        .unwrap();
+    room.worker(&room.peer(Provider::Agy, false));
+    let mut state = room.state();
+    state.ended = true;
+    save(&room.keep, &room.key, &state).unwrap();
+    room.tick(61.);
+    let now = room.now + 61.;
+    let (push, ids) = room.db.prepare_push(&relay.session, now).unwrap().unwrap();
+    assert!(push.contains("1 waiting items"));
+    assert!(!push.contains("lead take"));
+    let pulled = room
+        .db
+        .pull_list(
+            &relay.session,
+            &room.key,
+            None,
+            Some(&[ItemKind::Blocker]),
+            2,
+            now,
+        )
+        .unwrap();
+    assert_eq!(pulled.len(), 1);
+    assert!(!pulled[0].item.summary.contains("lead take"));
+    let (item, _) = room
+        .db
+        .pull_item(&relay.session, &room.key, &ids[0], 0, now)
+        .unwrap()
+        .unwrap();
+    assert!(!item.summary.contains("lead take"));
 }
 
 #[test]
@@ -800,7 +917,7 @@ fn seat_off_ignores_a_persisted_seat_in_election_and_monitor() {
     let room = Room::new();
     let peer = room.peer(Provider::Agy, true);
     room.db
-        .note_presence(&peer.session, store::Mode::Headless, false, room.now)
+        .note_verified_human(&peer.session, store::Mode::Headless, false, room.now)
         .unwrap();
     let seat = seat::Seat {
         run: "missing-old-run".into(),
@@ -925,9 +1042,23 @@ fn t4_challenge_respects_min_term_and_moves_when_challenger_outranks_after_900s(
     room.db
         .touch_session(&codex.session, None, None, room.now + 600.)
         .unwrap();
+    room.db
+        .note_verified_human(
+            &codex.session,
+            store::Mode::Interactive,
+            true,
+            room.now + 600.,
+        )
+        .unwrap();
     room.tick(901.);
     assert_eq!(room.state().lead, codex);
 }
+
+#[path = "term_71_tests.rs"]
+mod term_71_tests;
+
+#[path = "t4_active_tests.rs"]
+mod t4_active_tests;
 
 #[test]
 fn auto_handoff_off_posts_one_notice_and_moves_nothing() {
@@ -1114,7 +1245,7 @@ fn two_claude_sessions_auto_handoff_names_both_by_pane_name_and_short_id() {
 
     let later = room.now + 510. * 60.;
     room.db
-        .note_presence(&challenger.session, store::Mode::Interactive, true, later)
+        .note_verified_human(&challenger.session, store::Mode::Interactive, true, later)
         .unwrap();
     room.db
         .touch_session(&challenger.session, None, None, later)
@@ -1205,7 +1336,7 @@ fn prompt_submit_handoff_tells_winner_and_loser_in_you_words() {
 
     let later = room.now + 510. * 60.;
     room.db
-        .note_presence(&challenger.session, store::Mode::Interactive, true, later)
+        .note_verified_human(&challenger.session, store::Mode::Interactive, true, later)
         .unwrap();
     room.db
         .touch_session(&challenger.session, None, None, later)
@@ -1455,7 +1586,7 @@ fn failed_flush_consumes_winner_claim_and_retries_loser_notice_on_next_prompt() 
 
     let later = room.now + 510. * 60.;
     room.db
-        .note_presence(&challenger.session, store::Mode::Interactive, true, later)
+        .note_verified_human(&challenger.session, store::Mode::Interactive, true, later)
         .unwrap();
     room.db
         .touch_session(&challenger.session, None, None, later)
@@ -1620,7 +1751,7 @@ fn delayed_loser_is_told_current_lead_after_chain_transfer_and_scoped_by_provide
     agy_state.checked_at = room.now;
     save(&room.keep, &room.key, &agy_state).unwrap();
     room.db
-        .note_presence(
+        .note_verified_human(
             &c_agy.session,
             store::Mode::Interactive,
             true,
@@ -1745,4 +1876,109 @@ fn manual_take_marks_picked_up_and_does_not_re_deliver_at_next_prompt() {
         },
     ));
     assert!(loser_out[0].contains("You no longer lead this room: "));
+}
+
+#[cfg(feature = "rune-native")]
+#[test]
+fn rune_room_quota_transfer_preserves_the_assignment_and_fences_previous_term() {
+    let room = Room::new();
+    let winner = room.peer(Provider::Codex, true);
+    let worker = room.peer(Provider::Agy, true);
+    let run = room.worker(&worker);
+    let mut first = room.state();
+    first.term = 7;
+    save(&room.keep, &room.key, &first).unwrap();
+    room.budgets(64., 61., 96.);
+    for origin in [&room.lead, &winner] {
+        room.db.mark_briefed(&origin.session, room.now).unwrap();
+    }
+    let home = room._home.path();
+    let interactive =
+        std::env::var_os("CSR_RUNE_TEST_RENDEZVOUS").as_deref() == Some(std::ffi::OsStr::new("1"));
+    if interactive {
+        let p = crate::companion::paths::Paths::new(home.into());
+        let db = rusqlite::Connection::open(&p.db).unwrap();
+        db.execute_batch(include_str!("../../../tests/fixtures/companion/home.sql"))
+            .unwrap();
+        fs::write(home.join(".csr-rune-review"), b"test-only").unwrap();
+        println!(
+            "ROOM {}",
+            json!({"home":home,"repo":room.lead.worktree,"observer":winner.session})
+        );
+    }
+    let checkpoint = |stage: &str, term: u64, expected: &Origin| {
+        assert!(scope::is_enabled(&room.keep));
+        let state = room.state();
+        assert_eq!(&state.lead, expected);
+        assert_eq!(state.term, term);
+        println!(
+            "CHECKPOINT {stage} term={term} lead={:?}",
+            expected.provider
+        );
+        if interactive {
+            let start = std::time::Instant::now();
+            while !home.join(stage).is_file() {
+                assert!(start.elapsed().as_secs() < 180, "studio observer timed out");
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            assert_eq!(
+                room.state().term,
+                term,
+                "opening the observer changed leadership"
+            );
+            assert_eq!(&room.state().lead, expected);
+        }
+    };
+    checkpoint("before", 7, &room.lead);
+    room.budgets(13., 61., 96.);
+    let cfg = config::load(
+        &room.keep,
+        &config::repo_root(Path::new(&room.lead.worktree)).unwrap(),
+    )
+    .unwrap()
+    .config;
+    let reading =
+        report::reading_for_model(Some(&cfg), &room.keep, Provider::Claude, None, room.now);
+    let left = reading.weekly_left_pct.unwrap();
+    let threshold = reading.weekly_floor_pct + cfg.defaults.auto_handoff_margin_pct;
+    assert!(left < threshold);
+    println!("ELECTION run={} Claude={left}% floor={}% margin={} threshold={threshold}% Codex=61% worker=agy96%",run.id,reading.weekly_floor_pct,cfg.defaults.auto_handoff_margin_pct);
+    room.tick(0.);
+    checkpoint("after", 8, &winner);
+    let handed = run_state::read(&room.keep, &run.id).unwrap();
+    assert_eq!(handed.lead, winner);
+    assert_eq!(handed.conversation, run.conversation);
+    assert_eq!(handed.state, run.state);
+    assert_eq!(room.state().launchers[&run.id], room.lead);
+    assert_eq!(
+        crate::bridge::run_cli::ps_rows(&room.keep).unwrap().len(),
+        1
+    );
+    let stale = LEAD_TERM_ENV.with(|v| v.replace(Some("7".into())));
+    let denied = check_term_fence(Some(&room.db), &room.key, Some(&first));
+    LEAD_TERM_ENV.with(|v| v.replace(stale));
+    assert!(denied.is_err(), "stale lead term accepted");
+    println!("FENCE run={} rejected={}", run.id, denied.unwrap_err());
+    let mut announcements = 0;
+    for elapsed in [5., 10.] {
+        crate::bridge::brief::deliver_once(
+            &room.keep,
+            &room.db,
+            &room.key,
+            &winner,
+            store::Mode::Interactive,
+            room.now + elapsed,
+            |s| {
+                announcements += s.matches("You are now the lead of this room").count();
+                true
+            },
+        );
+    }
+    assert_eq!(announcements, 1);
+    room.tick(61.);
+    assert_eq!(room.state().term, 8);
+    assert_eq!(room.state().lead, winner);
+    assert_eq!(room.items(ItemKind::Decision).len(), 1);
+    println!("RECEIPT run={} attempts=2 delivered={announcements} decisions={} term={} assigned={} conversation_preserved=true",run.id,room.items(ItemKind::Decision).len(),room.state().term,handed.lead.provider.as_str());
+    assert!(scope::is_enabled(&room.keep));
 }

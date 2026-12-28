@@ -206,6 +206,12 @@ pub struct Composition {
 }
 /// The layout width in pt that the pictures' x positions are measured in.
 pub const LAYOUT_WIDTH: f32 = W;
+pub mod page_facts;
+#[path = "panel_parts.rs"]
+mod panel_parts;
+#[path = "tide_type.rs"]
+pub mod tide_type;
+pub use panel_parts::*;
 /// One of the circles of the quota row. A tap on a circle opens the `i` page cut to its facts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gauge {
@@ -248,7 +254,7 @@ pub struct Open {
     pub stack: Option<usize>,
 }
 /// The threads timeline's heading and its subtitle.
-const MONOLOGUE: &str = "Monologue";
+pub(super) const MONOLOGUE: &str = "Monologue";
 const MONOLOGUE_SUB: &str = "the session thinking out loud";
 /// Room the Monologue heading and subtitle take above the first row, in layout points.
 pub(super) const MONOLOGUE_H: f32 = 42.;
@@ -327,12 +333,7 @@ impl Composition {
         }
         pending.sort_by(|a, b| num(&b["at"]).total_cmp(&num(&a["at"])));
         let top = pending.first().cloned().unwrap_or(Value::Null);
-        let missing = Value::Null;
-        let look = if data["look"]["session"] == s["id"] {
-            &data["look"]
-        } else {
-            &missing
-        };
+        let look = dreams::pane_look(data, string(&s["id"]));
         // A dream queue can be empty in a busy session. Usage can arrive before its transcript.
         let empty_session =
             masthead::ctx_now(&data["claude_fields"], data["claude_at"].as_f64(), s)
@@ -581,18 +582,16 @@ impl Composition {
             codex_week: data["codex"]["week"].clone(),
             csr_cost: InstrumentCost::from_week(&data["value"]),
             dream: DreamCard {
-                reader: if data["reader"]["neon"] == true {
-                    "Neon"
-                } else {
-                    "Claude"
-                },
+                reader: super::dreamer_heading::reader_label(&data["reader"]),
                 reader_status: super::dreamer_heading::status(&data["reader"]),
                 state,
                 handed: array(&data["dreams"])
                     .iter()
                     .filter(|d| {
                         d["session"] == s["id"]
-                            && matches!(string(&d["answer"]), "ask_claude" | "sent")
+                            && d["answer"] == "ask_claude"
+                            && d["duck"] != "sent"
+                            && d["verdict"].is_null()
                     })
                     .count(),
                 allowance: (
@@ -1015,113 +1014,13 @@ pub(crate) fn meta(c: &Composition) -> String {
     if let Some(b) = budget(&d.budget) {
         bits.push(format!("dreamer {b}"));
     }
-    if d.handed > 0 {
-        bits.push(format!("{} asked the agent", d.handed));
-    }
+    dream_delivery_meta(d, &mut bits);
     if d.carried {
         bits.push("carried".into());
     }
     bits.join(" · ")
 }
-/// A card's tier (PANE_RULES.md #3): 0 is never folded, 1 never folds and stays small, 2 folds
-/// into the stack row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CardSpec {
-    /// The titles a `CardRegion` of this card carries.
-    pub titles: &'static [&'static str],
-    pub tier: u8,
-    /// Its `STACKABLE` index when it folds into the stack.
-    pub stack: Option<usize>,
-}
-/// Every card the picture draws. A card not listed here fails the pane contract suite.
-pub const CARD_REGISTRY: &[CardSpec] = &[
-    super::header::SPEC,
-    CardSpec {
-        titles: &["hero"],
-        tier: 0,
-        stack: None,
-    },
-    CardSpec {
-        titles: &["stack"],
-        tier: 0,
-        stack: None,
-    },
-    CardSpec {
-        titles: &["Context"],
-        tier: 0,
-        stack: None,
-    },
-    CardSpec {
-        titles: &["Agents", "Dreams"],
-        tier: 0,
-        stack: None,
-    },
-    CardSpec {
-        titles: &[MONOLOGUE],
-        tier: 0,
-        stack: None,
-    },
-    CardSpec {
-        titles: &[CHANGES],
-        tier: 0,
-        stack: None,
-    },
-    CardSpec {
-        titles: &[super::bridge_card::TITLE],
-        tier: 0,
-        stack: None,
-    },
-    CardSpec {
-        titles: &[super::bridge_section::BRIDGE_TITLE],
-        tier: 0,
-        stack: None,
-    },
-    CardSpec {
-        titles: &["figure facts"],
-        tier: 0,
-        stack: None,
-    },
-    CardSpec {
-        titles: &["notice"],
-        tier: 1,
-        stack: None,
-    },
-    CardSpec {
-        titles: &["agents"],
-        tier: 1,
-        stack: None,
-    },
-    CardSpec {
-        titles: &["help"],
-        tier: 1,
-        stack: None,
-    },
-    CardSpec {
-        titles: &[CONFUSED_TITLE],
-        tier: 2,
-        stack: Some(0),
-    },
-    CardSpec {
-        titles: &[SHOULD_BE_TITLE],
-        tier: 2,
-        stack: Some(1),
-    },
-    CardSpec {
-        titles: &[LOST_TITLE],
-        tier: 2,
-        stack: None,
-    },
-    CardSpec {
-        titles: &["Where the work stands", "This session"],
-        tier: 2,
-        stack: Some(2),
-    },
-    CardSpec {
-        titles: &["CSR performance"],
-        tier: 2,
-        stack: Some(3),
-    },
-];
+pub use super::card_registry::{CardSpec, CARD_REGISTRY};
 /// The stack row as drawn: where it is, the stackable cards it holds (`STACKABLE` indexes), the
 /// span of each title drawn (left, right, kind) for taps, and the card open under it.
 #[derive(Clone, Debug, Default)]
@@ -1272,6 +1171,9 @@ fn card_rows(items: &[Value]) -> usize {
 /// The rows a list's card takes at `cap`. The "Same page?" card keeps two: its numbers alone are
 /// not the card.
 fn rows_at(items: &[Value], cap: usize) -> usize {
+    if study_home() && cap > 0 && !items.is_empty() {
+        return 1;
+    }
     let same_page = items.first().is_some_and(|i| i["same_page"] == true);
     card_rows(items).min(if same_page { cap.max(2) } else { cap })
 }
@@ -1356,7 +1258,7 @@ const DRILL_MIN_LINES: usize = 4;
 /// Fewest Monologue rows a page keeps on screen, however short the pane.
 const PAGE_MIN_ROWS: usize = 3;
 /// The Changes page's heading.
-const CHANGES: &str = "Changes";
+pub(super) const CHANGES: &str = "Changes";
 /// The footer of a page that holds more rows than fit: which rows are shown, and how to scroll.
 fn scroll_footer(from: usize, shown: usize, total: usize) -> String {
     format!(
@@ -2014,90 +1916,6 @@ fn assemble(
         }
     }
     (out, short)
-}
-fn starter_questions() -> [(&'static str, &'static str); 8] {
-    [
-        (
-            "What did we decide about this repo?",
-            "Find a decision and its source session.",
-        ),
-        (
-            "What was unfinished last time?",
-            "Recover the next steps from earlier work.",
-        ),
-        (
-            "Why did we change this file?",
-            "Follow the conversation behind the code.",
-        ),
-        (
-            "Where did we fix this bug before?",
-            "Find earlier attempts and the final fix.",
-        ),
-        (
-            "What did I ask the agent to remember?",
-            "Look up saved instructions and preferences.",
-        ),
-        (
-            "Show the history of this function.",
-            "Find prior edits and their context.",
-        ),
-        (
-            "What changed in the last session?",
-            "Review the session's evidenced work.",
-        ),
-        (
-            "Which approach did we reject?",
-            "Retrieve alternatives and their reasons.",
-        ),
-    ]
-}
-/// "Try a question" with as many starter questions as fit between `cursor` and `bottom`.
-fn starter_cards(canvas: &mut Canvas, f: &Fonts, mut cursor: f32, bottom: f32, t: &Tokens) {
-    let title = heading(t);
-    let body = sans(theme::BODY_SIZE, t.regular);
-    let caption = sans(theme::CAPTION_SIZE, t.regular);
-    if bottom - cursor < theme::TITLE_LINE + S3 + theme::BODY_LINE + theme::CAPTION_LINE {
-        return;
-    }
-    label(
-        canvas,
-        f,
-        "Try a question",
-        IX,
-        cursor + f.cap(title),
-        theme::TITLE_SIZE,
-        t.ink,
-        t.bold,
-    );
-    cursor += theme::TITLE_LINE + S3;
-    for (question, hint) in starter_questions() {
-        if cursor + theme::BODY_LINE + theme::CAPTION_LINE > bottom {
-            break;
-        }
-        single(
-            canvas,
-            f,
-            question,
-            IX,
-            cursor + f.cap(body),
-            IW,
-            theme::BODY_SIZE,
-            t.ink,
-            t,
-        );
-        single(
-            canvas,
-            f,
-            hint,
-            IX,
-            cursor + theme::BODY_LINE + f.cap(caption),
-            IW,
-            theme::CAPTION_SIZE,
-            t.quiet,
-            t,
-        );
-        cursor += theme::BODY_LINE + theme::CAPTION_LINE + S3;
-    }
 }
 /// A mark only where the outcome is known; an unknown outcome says nothing.
 fn history_mark(outcome: &str) -> Option<&'static str> {
@@ -2933,6 +2751,11 @@ pub(super) fn label(
     };
     // A heading is the pane's serif; the rows' larger heading size carries a larger icon.
     let is_heading = size == theme::TITLE_SIZE || size == theme::row_title_size();
+    let size = if is_heading && tide_type::active() {
+        tide_type::HEADING.pane_size()
+    } else {
+        size
+    };
     let k = if is_heading {
         size / theme::TITLE_SIZE
     } else {
@@ -2944,12 +2767,21 @@ pub(super) fn label(
     } else {
         x
     };
-    let st = if is_heading {
+    let st = if is_heading && tide_type::active() {
+        sans(size, tide_type::HEADING.weight)
+    } else if is_heading {
         serif(size, w)
     } else {
         sans(size, w)
     };
-    c.text(f, &icons::line(s), x, y, st, col, A::L);
+    let mut ink = col;
+    if is_heading && !c.dry && !s.trim().is_empty() {
+        if let Some(titles) = &mut c.heading_runs {
+            titles.push(c.runs.len());
+            ink[3] = 0;
+        }
+    }
+    c.text(f, &icons::line(s), x, y, st, ink, A::L);
 }
 /// How far a "Context" heading reaches from the card's inner left edge: its icon, then its word.
 fn context_title_w(f: &Fonts, t: &Tokens) -> f32 {
@@ -2957,6 +2789,9 @@ fn context_title_w(f: &Fonts, t: &Tokens) -> f32 {
 }
 /// The style of every card heading: the serif the dreamer's question is set in, at one size.
 pub(super) fn heading(t: &Tokens) -> St {
+    if tide_type::active() {
+        return sans(tide_type::HEADING.pane_size(), tide_type::HEADING.weight);
+    }
     serif(theme::TITLE_SIZE, t.bold)
 }
 /// The Context card's headings, at the rows' larger heading size.
@@ -2965,6 +2800,9 @@ pub(super) fn dash_heading(t: &Tokens) -> St {
 }
 pub(super) fn panel(c: &mut Canvas, y: f32, h: f32, t: &Tokens) {
     c.panels.push((y, h));
+    if material() {
+        return;
+    }
     c.shadow(M, y, CW, h, 24., t.ambient_shadow);
     c.shadow(M, y, CW, h, 24., t.contact_shadow);
     c.glass(
@@ -3182,6 +3020,7 @@ pub struct Metrics {
     pub stack: Option<StackRow>,
     /// Every run of text drawn: left, top, right, bottom in layout pt, and the words.
     pub text_runs: Vec<(f32, f32, f32, f32, String)>,
+    pub heading_runs: Vec<usize>,
     /// Top and height of every card panel drawn (`panel`): the contract matches each to a
     /// registered card region, so a card cannot draw without registering.
     pub panels: Vec<(f32, f32)>,
@@ -3261,6 +3100,10 @@ pub struct Metrics {
     pub bridge_node_hits: Vec<(f32, f32, f32, f32)>,
 }
 fn question_layout(f: &Fonts, q: &str, width: u32, t: &Tokens) -> (St, Vec<String>) {
+    if tide_type::active() {
+        let st = sans(tide_type::BODY.pane_size(), tide_type::BODY.weight);
+        return (st, f.wrap_balanced(q, st, IW));
+    }
     let size = (24. + (width as f32 - 704.) / 256. * 6.).clamp(22., 30.);
     let st = serif(size, t.bold);
     (st, f.wrap_balanced(q, st, IW))
@@ -3289,7 +3132,13 @@ pub fn draw(
     let fonts = fonts()?;
     let f = &*fonts;
     f.used.borrow_mut().clear();
-    let t = theme.tokens();
+    let journal = tide_type::active() && tide_type::journal();
+    let local = if journal {
+        theme.journal_tokens()
+    } else {
+        *theme.tokens()
+    };
+    let t = &local;
     // `l`, `t`, and `g` open a page: one card (Changes, Monologue, or Bridge) over the whole pane.
     let page = open.threads || open.changes || open.bridge || open.usage;
     let ratio = width as f32 / (W * S);
@@ -3379,7 +3228,11 @@ pub fn draw(
     };
     let (qs, question) = question_layout(f, &c.question(), width, t);
     let mut question = if no_question { vec![] } else { question };
-    let question_line_height = (qs.size * 1.25).round();
+    let question_line_height = if tide_type::active() {
+        tide_type::BODY.pane_line()
+    } else {
+        (qs.size * 1.25).round()
+    };
     let has_answers = c.dream.state == Batch::Ready || c.offer;
     // The hero keeps to 30% of the pane-derived height: a long question or status loses its
     // last lines ("…") instead of growing the canvas, which would shrink every font (rule 2).
@@ -3408,6 +3261,10 @@ pub fn draw(
             }
     };
     let (full_q, full_s, full_m) = (question.len(), status_lines.len(), meta_rows.len());
+    if study_home() && !page && !c.offer {
+        question.truncate(2);
+        status_lines.truncate(1);
+    }
     while hero_rest(meta_rows.len()) + hero_text_h(question.len(), status_lines.len()) > hero_budget
     {
         if status_lines.len() > 1 {
@@ -3487,6 +3344,7 @@ pub fn draw(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let (help_title_line, help_body, help_body_line, help_caption, help_caption_line) = help_type();
     let sell_h = if c.repo_recap.is_some() {
         P * 2.
             + theme::TITLE_LINE
@@ -3495,7 +3353,7 @@ pub fn draw(
             + S3
             + recap_lines.len() as f32 * theme::BODY_LINE
     } else if c.empty_session || c.offer {
-        P * 2. + theme::TITLE_LINE + S3 + 3. * (theme::BODY_LINE + theme::CAPTION_LINE) + 2. * S4
+        P * 2. + help_title_line + S3 + 3. * (help_body_line + help_caption_line) + 2. * S4
     } else {
         0.
     };
@@ -3503,7 +3361,7 @@ pub fn draw(
     // With an accordion open, the "What CSR can do" card keeps its first line only: it never
     // folds (T1), but it yields its other two lines to the card the reader asked for.
     let help_lean = if c.repo_recap.is_none() && empty_help > 0. {
-        P * 2. + theme::TITLE_LINE + S3 + theme::BODY_LINE + theme::CAPTION_LINE
+        P * 2. + help_title_line + S3 + help_body_line + help_caption_line
     } else {
         empty_help
     };
@@ -4112,7 +3970,9 @@ pub fn draw(
     let card_gap = S3;
     let (figure_h, help_h) = if open.usage {
         let room = page_h - fig_detail_h - if fig_detail_h > 0. { S3 } else { 0. };
-        let height = if dash.is_none() && (!quotas_only || usage_page::vendor_rows(c).is_some()) {
+        let height = if material() && dash.is_none() && usage_page::vendor_rows(c).is_some() {
+            room.min(560.)
+        } else if dash.is_none() && (!quotas_only || usage_page::vendor_rows(c).is_some()) {
             room
         } else {
             usage_page::card_h(c, room, figure_richest.max(figure_closed_floor))
@@ -4129,9 +3989,14 @@ pub fn draw(
         }
     };
     let height = maxh;
-    let mut canvas = Canvas::pooled(W, height);
+    let mut canvas = Canvas::for_page(W, height);
     canvas.output_scale = (width as f32 / W).min(available_height as f32 / height);
-    canvas.background(t);
+    if journal && !page && open.popup.is_none() {
+        canvas.heading_runs = Some(Vec::new());
+    }
+    if !material() {
+        canvas.background(t);
+    }
     let mut cards: Vec<CardRegion> = vec![];
     top_bar.draw(&mut canvas, f, c, t, &mut cards);
     let mut y = m_top;
@@ -4171,7 +4036,11 @@ pub fn draw(
             super::dreamer_heading::draw(&mut canvas, f, c, y, t, no_question);
             let mut cursor = y + P + theme::row_title_line() + S2;
             for line in &question {
-                canvas.text(f, line, IX, cursor + f.cap(qs), qs, t.ink, A::L);
+                let mut ink = t.ink;
+                if material() && open.popup.is_none() {
+                    ink[3] = 0;
+                }
+                canvas.text(f, line, IX, cursor + f.cap(qs), qs, ink, A::L);
                 cursor += question_line_height;
             }
             if !meta_rows.is_empty() && !no_question {
@@ -4238,7 +4107,7 @@ pub fn draw(
                 ] {
                     let w = canvas.text(
                         f,
-                        label,
+                        answer_label(label, answer, journal),
                         x,
                         b,
                         sans(theme::row_caption_size(), t.medium),
@@ -4378,9 +4247,13 @@ pub fn draw(
             canvas.text(
                 f,
                 &if items.len() > 1 {
-                    format!("1 of {} · tap opens", items.len())
+                    format!(
+                        "1 of {} · {}",
+                        items.len(),
+                        if journal { "Open ›" } else { "tap opens" }
+                    )
                 } else {
-                    "tap opens".to_owned()
+                    (if journal { "Open ›" } else { "tap opens" }).to_owned()
                 },
                 IX + IW,
                 y + P + f.cap(row_caption),
@@ -4418,7 +4291,7 @@ pub fn draw(
         if same_page {
             canvas.text(
                 f,
-                "tap opens",
+                if journal { "Open ›" } else { "tap opens" },
                 IX + IW,
                 y + P + f.cap(row_caption),
                 row_caption,
@@ -4434,12 +4307,14 @@ pub fn draw(
                 row_body,
                 IW,
             )];
-            words.extend(f.wrap_max(
-                string(&items[0]["words"]),
-                row_body,
-                IW,
-                shown.saturating_sub(1),
-            ));
+            if shown > 1 {
+                words.extend(f.wrap_max(
+                    string(&items[0]["words"]),
+                    row_body,
+                    IW,
+                    shown.saturating_sub(1),
+                ));
+            }
             for (at, words) in words.iter().enumerate() {
                 observation_rows.push((ObsCard::Confusing, 0, row_y + theme::row_body_line() / 2.));
                 let base = row_y + f.cap(row_body);
@@ -4454,7 +4329,11 @@ pub fn draw(
         if shown < items.len() {
             canvas.text(
                 f,
-                &format!("{shown} of {} · o opens", items.len()),
+                &format!(
+                    "{shown} of {} · {}",
+                    items.len(),
+                    if journal { "Open ›" } else { "o opens" }
+                ),
                 IX + IW,
                 y + P + f.cap(row_caption),
                 row_caption,
@@ -4802,7 +4681,15 @@ pub fn draw(
                 river_icon(&mut canvas, f, row.kind, spine_x, b - 4., t);
                 let when = row.time_label(c.now);
                 if !when.is_empty() {
-                    single(&mut canvas, f, &when, IX, b, 62., 9.5, t.quiet, t);
+                    if let Some((date, time)) = when
+                        .rsplit_once(' ')
+                        .filter(|(_, time)| material() && time.contains(':'))
+                    {
+                        single(&mut canvas, f, date, IX, b - 5., 62., 10., t.quiet, t);
+                        single(&mut canvas, f, time, IX, b + 6., 62., 10., t.ink, t);
+                    } else {
+                        single(&mut canvas, f, &when, IX, b, 62., 9.5, t.quiet, t);
+                    }
                 }
                 let mut x = IX + 88.;
                 let mood = row.mood();
@@ -5158,7 +5045,7 @@ pub fn draw(
                 t.ink,
                 t.bold,
             );
-            cursor += theme::TITLE_LINE + S3;
+            cursor += help_title_line + S3;
             let features = [
                 (
                     Icon::Brain,
@@ -5176,30 +5063,21 @@ pub fn draw(
             let sell_lines = if accordion { 1 } else { features.len() };
             let sells = vendor_copy::composition_sells(c);
             for (line, (icon, caption_text)) in sells.iter().zip(features).take(sell_lines) {
-                let base = cursor + f.cap(body);
-                canvas.icon(f, icon, IX, base, 14., theme::BODY_SIZE, t.mint);
+                let base = cursor + f.cap(sans(help_body, t.medium));
+                canvas.icon(f, icon, IX, base, 14., help_body, t.mint);
                 let x = IX + 14. + ICON_GAP;
-                label(
-                    &mut canvas,
-                    f,
-                    line,
-                    x,
-                    base,
-                    theme::BODY_SIZE,
-                    t.ink,
-                    t.medium,
-                );
+                label(&mut canvas, f, line, x, base, help_body, t.ink, t.medium);
                 label(
                     &mut canvas,
                     f,
                     caption_text,
                     x,
-                    cursor + theme::BODY_LINE + f.cap(caption),
-                    theme::CAPTION_SIZE,
+                    cursor + help_body_line + f.cap(sans(help_caption, t.regular)),
+                    help_caption,
                     t.quiet,
                     t.regular,
                 );
-                cursor += theme::BODY_LINE + theme::CAPTION_LINE + S4;
+                cursor += help_body_line + help_caption_line + S4;
             }
             if c.empty_session {
                 starter_cards(&mut canvas, f, cursor, help_y + help_draw_h - P, t);
@@ -5218,6 +5096,10 @@ pub fn draw(
     let mut popup_keys = vec![];
     let mut popup_scroll_max = 0;
     if let Some(detail) = open.popup.and_then(|at| c.detail(at)) {
+        if detail.heading == super::goals::TITLE {
+            cards.clear();
+            cards.push(CardRegion::new(super::goals::TITLE, 0., height, 1));
+        }
         popup_scroll_max = observation::handed_scroll_max(f, &detail, height, t);
         popup_keys = observation::overlay(
             &mut canvas,
@@ -5235,13 +5117,15 @@ pub fn draw(
     // Lanczos3 a row at a time: no copy of the canvas, no whole-picture f32 buffer (`resample`).
     let size = (canvas.pm.width(), canvas.pm.height());
     let to = (fitted_width, content_h.max(1));
-    let fitted = super::resample::lanczos3_resize(canvas.pm.data(), size, to)?;
+    let fitted = super::resample::fit_page(canvas.pm.data(), size, to)?;
     // The canvas is spent: its buffer, and the resized one below, wait for the next frame.
     let spent = std::mem::replace(&mut canvas.pm, tiny_skia::Pixmap::new(1, 1)?);
     super::bufpool::keep(spent.take());
     let left = (width - fitted_width) / 2;
     let mut backdrop = Canvas::pooled(width as f32 / S, fitted_height as f32 / S);
-    backdrop.background(t);
+    if !material() {
+        backdrop.background(t);
+    }
     let mut output = image::RgbaImage::from_raw(width, fitted_height, backdrop.pm.take())?;
     image::imageops::overlay(&mut output, &fitted, i64::from(left), 0);
     super::bufpool::keep(fitted.into_raw());
@@ -5259,6 +5143,7 @@ pub fn draw(
             clipped: clipped.then_some(fit_need),
             stack: stack_row,
             text_runs: std::mem::take(&mut canvas.runs),
+            heading_runs: canvas.heading_runs.take().unwrap_or_default(),
             panels: std::mem::take(&mut canvas.panels),
             csr_cost: c.csr_cost.clone(),
             quota_gauges: canvas.quota_gauges.clone(),
@@ -6537,7 +6422,6 @@ fn draw_context_mid(
 #[path = "text_strip.rs"]
 mod text_strip;
 pub use text_strip::{acts, strip};
-
 #[cfg(test)]
 #[path = "figure_geometry_tests.rs"]
 mod figure_geometry_tests;

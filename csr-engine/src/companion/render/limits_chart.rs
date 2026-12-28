@@ -25,9 +25,81 @@ pub(super) struct Limits {
     outs: Vec<Option<f64>>,
 }
 
+/// Reading age is independent of the quota percentage and its reset time.
+pub(super) fn current_at(at: Option<f64>, now: f64) -> bool {
+    at.is_some_and(|at| at > 0. && at <= now + 60. && now - at <= 3600.)
+}
+
+/// The three card gauges share the current frame with the rendered meters.
+pub(super) fn current_vendor(
+    c: &Composition,
+    vendor: &str,
+    used: f64,
+    resets: f64,
+    last: Option<f64>,
+) -> bool {
+    if resets <= c.now || !(0.0..=100.).contains(&used) {
+        return false;
+    }
+    let index = match vendor {
+        "Claude" => Some(0),
+        "Codex" => Some(1),
+        "Gemini" => Some(2),
+        _ => None,
+    };
+    if let Some(index) = index {
+        let Some(g) = c.bridge.card.weekly[index] else {
+            return false;
+        };
+        if g.stale()
+            || (g.percent - used).abs() > 0.5
+            || g.resets_at.is_none_or(|t| {
+                t <= c.now || (t - resets).abs() >= crate::companion::forecast::SAME_WINDOW
+            })
+        {
+            return false;
+        }
+        if index == 0 {
+            return current_at(last, c.now);
+        }
+    }
+    array(&c.figure["vendors"]).iter().any(|v| {
+        v["vendor"] == vendor
+            && v["known"] == true
+            && v["len"].as_f64().is_some_and(|n| n >= 604800.)
+            && current_at(v["at"].as_f64(), c.now)
+            && v["resets"].as_f64().is_none_or(|at| at > c.now)
+    })
+}
+
+pub(super) fn stale_week(c: &Composition) -> bool {
+    crate::companion::render::instrument::material()
+        && array(&c.figure["series"]).iter().any(|s| {
+            !current_vendor(
+                c,
+                string(&s["vendor"]),
+                num(&s["used"]),
+                num(&s["resets"]),
+                array(&s["points"]).last().and_then(|p| p[0].as_f64()),
+            )
+        })
+}
+
 impl Limits {
     pub(super) fn of(c: &Composition) -> Limits {
-        let cols = crate::companion::contract::limits(c);
+        let mut cols = crate::companion::contract::limits(c);
+        if crate::companion::render::instrument::material() {
+            for col in &mut cols {
+                if !current_at(col.at, c.now) && !col.unknown {
+                    col.tick = None;
+                    col.parts.clear();
+                    col.sev = "quiet".into();
+                    col.line = format!("Last reading {:.0}% used · stale", col.used);
+                    col.used = 0.;
+                    col.unknown = true;
+                }
+            }
+        }
         // Claude's windows are the outlook's, every other vendor's the forecast's meters.
         let rows: Vec<&Value> = array(&c.figure["outlook"]["windows"])
             .iter()
@@ -44,7 +116,7 @@ impl Limits {
             .collect();
         Limits {
             cols,
-            series: vendor_forecast::Series::all(&c.figure["series"]),
+            series: vendor_forecast::Series::for_frame(c),
             now: c.now,
             outs,
         }
@@ -63,6 +135,10 @@ impl Limits {
             .zip(&self.outs)
             .filter(|(l, _)| !is_model(l))
             .map(|(l, out)| {
+                // Its own line says why there is no reading and how to put it right.
+                if !l.why.is_empty() && !l.line.is_empty() {
+                    return l.line.clone();
+                }
                 let mut row = format!(
                     "{} {} {}",
                     l.group,
@@ -232,8 +308,10 @@ pub(super) fn draw(
     for (l, &x) in ls.iter().zip(&xs) {
         let ink = dash_sev_ink(&l.sev, t);
         let mid = x + w / 2.;
-        // An unknown meter is an empty column under a "?", never a 0%.
-        let pct = if l.unknown {
+        // An unknown meter is an empty column under why ("signed out") or a "?", never a 0%.
+        let pct = if l.unknown && !l.why.is_empty() {
+            f.fit(&l.why, pct_st, w + 2. * COL_GAP)
+        } else if l.unknown {
             "?".to_owned()
         } else {
             format!("{}%", l.used.round() as i64)
@@ -349,4 +427,18 @@ pub(super) fn draw(
         y += drow();
     }
     y
+}
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::*;
+
+    #[test]
+    fn reading_age_is_bounded_and_requires_a_timestamp() {
+        assert!(current_at(Some(6400.), 10000.));
+        assert!(!current_at(Some(6399.), 10000.));
+        assert!(!current_at(None, 10000.));
+        assert!(!current_at(Some(10061.), 10000.));
+        assert!(current_at(Some(10060.), 10000.));
+    }
 }

@@ -708,11 +708,16 @@ pub fn commit_infos(
     let ids: Vec<_> = ids.into_iter().collect();
     let mut out = std::collections::BTreeMap::new();
     for chunk in ids.chunks(400) {
-        let mut args = vec!["show", "-s", "--format=%H%x00%P%x00%s%x00"];
-        args.extend_from_slice(chunk);
-        let Some(text) = super::paths::git(root, &args) else {
+        let Some(text) = commit_batch(root, chunk) else {
             for id in chunk {
-                out.insert((*id).to_owned(), commit_info(root, id));
+                // A single id has no other results to salvage: the fallback would
+                // start the same failed Git read a second time.
+                let info = if chunk.len() == 1 {
+                    (false, String::new())
+                } else {
+                    commit_info(root, id)
+                };
+                out.insert((*id).to_owned(), info);
             }
             continue;
         };
@@ -744,6 +749,19 @@ pub fn commit_infos(
     }
     out
 }
+/// Many commits with one Git process. Git leaves out the ones the repository no longer has;
+/// without that word one of them fails them all, and each is asked for alone: 268 processes and
+/// two seconds before the first page.
+fn commit_batch(root: &std::path::Path, ids: &[&str]) -> Option<String> {
+    let mut args = vec![
+        "show",
+        "-s",
+        "--ignore-missing",
+        "--format=%H%x00%P%x00%s%x00",
+    ];
+    args.extend_from_slice(ids);
+    super::paths::git(root, &args)
+}
 fn commit_info(root: &std::path::Path, oid: &str) -> (bool, String) {
     let text = super::paths::git(root, &["show", "-s", "--format=%H%x00%P%x00%s", oid])
         .unwrap_or_default();
@@ -755,6 +773,45 @@ fn commit_info(root: &std::path::Path, oid: &str) -> (bool, String) {
     )
 }
 
+#[cfg(test)]
+mod commit_tests {
+    use super::*;
+    #[test]
+    fn a_commit_that_is_gone_does_not_fail_the_others() {
+        let d = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| super::super::paths::git(d.path(), args).unwrap();
+        git(&["init", "-q"]);
+        for subject in ["first", "second"] {
+            git(&[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "--no-verify",
+                "-m",
+                subject,
+            ]);
+        }
+        let (new, old) = (git(&["rev-parse", "HEAD"]), git(&["rev-parse", "HEAD~1"]));
+        let gone = "1".repeat(40);
+        // One process answers for the two that are there.
+        let text = commit_batch(d.path(), &[&new, &gone, &old]).expect("the batch failed");
+        assert!(text.contains("first") && text.contains("second"), "{text}");
+        let short = old[..9].to_owned();
+        let infos = commit_infos(d.path(), &[new.clone(), gone.clone(), short.clone()]);
+        assert_eq!(infos[&new], (false, "second".into()));
+        assert_eq!(infos[&short], (false, "first".into()));
+        assert_eq!(infos[&gone], (false, String::new()));
+        // Alone it is no other commit's subject either.
+        assert_eq!(
+            commit_infos(d.path(), std::slice::from_ref(&gone))[&gone],
+            (false, String::new())
+        );
+    }
+}
 #[cfg(test)]
 mod usage_cache_tests {
     use super::*;

@@ -7,10 +7,44 @@ use super::{
 use crate::companion::contract::{dreamer_tag, dreamer_title};
 use crate::companion::dreams;
 
+pub(super) fn reader_label(reader: &serde_json::Value) -> &'static str {
+    use crate::companion::neon::routing::Lane;
+    match reader["native"].as_str() {
+        Some("Codex") => return "Codex",
+        Some("agy") => return "agy",
+        _ => {}
+    }
+    match reader.get("lane") {
+        Some(value) if value.is_null() => "Reader",
+        Some(value) => value
+            .as_str()
+            .and_then(Lane::parse)
+            .map_or("Reader", Lane::label),
+        None if reader["neon"] == true => "Neon",
+        None => "Claude",
+    }
+}
+
+fn vendor(reader: &str) -> Vendor {
+    match reader {
+        "Neon" | "agy" | "Claude via AGY" | "GPT via AGY" => Vendor::Antigravity,
+        "Codex Sol" | "Codex" => Vendor::Codex,
+        _ => Vendor::Claude,
+    }
+}
+
 pub(super) fn status(reader: &serde_json::Value) -> String {
     let reason = reader["denied_reason"]
         .as_str()
         .or_else(|| (reader["denied"] == true).then_some("neon-denied:rate limit"));
+    if let Some(reason) = reason.and_then(|s| s.strip_prefix("reader-denied:")) {
+        return format!(" · {reason}");
+    }
+    if reader["native"].is_string() {
+        return reason
+            .and_then(|why| why.split_once(':').map(|(_, text)| format!(" · {text}")))
+            .unwrap_or_default();
+    }
     crate::companion::neon::reasons::heading_status(
         reader["neon"] == true,
         reader["split"] == true,
@@ -30,6 +64,9 @@ pub(super) fn quiet_summary(c: &Composition) -> String {
     } else {
         c.dream.reader
     };
+    if reader == "Reader" {
+        return format!("Dreamer paused{}", c.dream.reader_status);
+    }
     let agent = match c.bridge.card.viewer() {
         crate::bridge::item::Provider::Claude => "Claude",
         crate::bridge::item::Provider::Codex => "Codex",
@@ -38,9 +75,9 @@ pub(super) fn quiet_summary(c: &Composition) -> String {
     let handed = if c.dream.handed == 0 {
         String::new()
     } else if c.dream.handed == 1 {
-        format!(" 1 question went to {agent}.")
+        format!(" 1 request to {agent}, not confirmed.")
     } else {
-        format!(" {} questions went to {agent}.", c.dream.handed)
+        format!(" {} requests to {agent}, not confirmed.", c.dream.handed)
     };
     let base = if c.dream.state == Batch::Dreaming {
         format!("{reader} is reading this session now.{handed}")
@@ -78,16 +115,11 @@ pub(super) fn draw_quiet_banner(
     let base = quiet_summary(c);
     let status = c.dream.reader_status.trim();
     let mut x = IX;
-    if !stopped {
-        let vendor = if c.dream.reader == "Neon" {
-            Vendor::Antigravity
-        } else {
-            Vendor::Claude
-        };
+    if !stopped && c.dream.reader != "Reader" {
         x += 20.;
         vendor_marks::before(
             canvas,
-            vendor,
+            vendor(c.dream.reader),
             x,
             y + (h + f.cap(st)) / 2. - f.cap(st) / 2.,
             16.,
@@ -95,7 +127,7 @@ pub(super) fn draw_quiet_banner(
         );
     }
     let avail = IX + IW - x;
-    let with_status = if !stopped && !status.is_empty() {
+    let with_status = if !stopped && c.dream.reader != "Reader" && !status.is_empty() {
         let candidate = format!("{base}{status}");
         if f.width(&candidate, st) <= avail {
             candidate
@@ -175,23 +207,24 @@ pub(super) fn draw(
         let reader = format!("{}{}", c.dream.reader, c.dream.reader_status);
         let reader_x = IX + IW - f.width(&reader, caption);
         let size = 18.;
-        let prefix = "powered by";
+        let prefix = if c.dream.reader == "Reader" {
+            ""
+        } else {
+            "powered by"
+        };
         let prefix_right = reader_x - size - 8.;
         let left = prefix_right - f.width(prefix, caption);
-        let vendor = if c.dream.reader == "Neon" {
-            Vendor::Antigravity
-        } else {
-            Vendor::Claude
-        };
-        canvas.text(f, prefix, prefix_right, base, caption, t.quiet, A::R);
-        vendor_marks::before(
-            canvas,
-            vendor,
-            reader_x,
-            base - f.cap(caption) / 2.,
-            size,
-            t,
-        );
+        if !prefix.is_empty() {
+            canvas.text(f, prefix, prefix_right, base, caption, t.quiet, A::R);
+            vendor_marks::before(
+                canvas,
+                vendor(c.dream.reader),
+                reader_x,
+                base - f.cap(caption) / 2.,
+                size,
+                t,
+            );
+        }
         canvas.text(f, &reader, reader_x, base, caption, t.quiet, A::L);
         left - S2
     } else {

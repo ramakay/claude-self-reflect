@@ -535,7 +535,16 @@ pub fn import_plan(engine: &Engine, plan: &PlanDoc) -> Result<usize> {
         return Err(error);
     }
 
-    storage.upsert_import_state_explicit(&conv_id, &conv_id, new_chunks.len(), &plan.mtime)?;
+    storage.with_immediate_transaction(|tx| {
+        crate::storage::sidechain_provenance::drain_import(tx, &conv_id)?;
+        crate::storage::queries::upsert_import_state_explicit(
+            tx,
+            &conv_id,
+            &conv_id,
+            new_chunks.len(),
+            &plan.mtime,
+        )
+    })?;
     storage.record_secrets_redacted(&conv_id, &secrets)?;
 
     Ok(new_chunks.len())
@@ -718,6 +727,7 @@ mod tests {
     #[test]
     fn import_plan_chunks_and_provenance() {
         let storage = Storage::open_memory().unwrap();
+        while storage.import_index_step().unwrap() {}
         let engine = test_engine(Arc::new(storage));
 
         let body = distinctive_body("lapi");
@@ -754,6 +764,16 @@ mod tests {
         assert!(created > 0);
 
         let storage = engine.storage();
+        storage
+            .with_connection(|db| {
+                assert_eq!(
+                    db.query_row("SELECT count(*) FROM relink_dirty", [], |r| r
+                        .get::<_, i64>(0))?,
+                    0
+                );
+                Ok(())
+            })
+            .unwrap();
         let ids = storage
             .get_chunk_ids_for_conversation("plan:lapi-plan")
             .unwrap();

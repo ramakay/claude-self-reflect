@@ -4,7 +4,8 @@
 //! `$.process.spawn` and talks to it over a Unix socket (`POST /event|/after|/step|/press`);
 //! the child talks back by writing JSON lines on stdout, which the relay runs as `$` calls and
 //! answers on `/step`. `host` is that trampoline, `session` and `store` are what handlers
-//! remember, `dispatch` routes a request to the handler for its hook key.
+//! remember, `dispatch` routes a request to the handler for its hook key. A companion panel of
+//! this user posts to the same socket, at `/panel`: it asks the session's compactor.
 
 pub mod dispatch;
 pub mod emit;
@@ -133,6 +134,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/after", route("/after"))
         .route("/step", route("/step"))
         .route("/press", route("/press"))
+        .route("/panel", route("/panel"))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(app)
 }
@@ -375,6 +377,49 @@ mod tests {
             UnixStream::from_std(a).unwrap().peer_cred()
         });
         assert!(!same_user(Ok(cred.unwrap()), uid.wrapping_add(1)));
+    }
+
+    /// The panel's press, whole: the socket in the folder the relay is given, the real router and
+    /// table, and only for a session this engine serves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panel_reaches_the_compactor_of_a_session_this_engine_serves() {
+        use crate::companion::{claude_compact::press, compact_press::Did, paths::Paths};
+        let dir = tempfile::Builder::new()
+            .prefix("cc")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let home = Paths::new(dir.path().into());
+        let run_dir = emit::socket_dir(None, dir.path());
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let (push, _lines) = mpsc::unbounded_channel();
+        let app = App::new(
+            Hub::new(push),
+            Arc::new(crate::companion::store::Store::at(
+                dir.path().join("companion.db"),
+            )),
+            Arc::new(SystemClock),
+            Arc::new(Log::default()),
+            default_table(),
+        );
+        let listener = OwnerOnly {
+            inner: UnixListener::bind(run_dir.join("sess-one-1.sock")).unwrap(),
+            uid: unsafe { libc::getuid() },
+        };
+        let served = router(app.clone());
+        tokio::spawn(async move { axum::serve(listener, served).await });
+        let cancel = |home: Paths| async move {
+            tokio::task::spawn_blocking(move || press(&home, "sess-one", "cancel"))
+                .await
+                .unwrap()
+        };
+        assert!(matches!(cancel(home.clone()).await, Did::Failed(_)));
+        assert_eq!(app.session_count(), 0, "a panel opens no session");
+        app.handle(
+            "/event",
+            &json!({"v": env!("CARGO_PKG_VERSION"), "sid": "sess-one", "cwd": "/", "k": "none"}),
+        )
+        .await;
+        assert_eq!(cancel(home).await, Did::Nothing, "nothing counts down");
     }
 
     /// A compaction's conversation up to the relay's `BIG` (3.5 MiB) is posted whole: the

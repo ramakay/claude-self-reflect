@@ -52,7 +52,7 @@ impl PageRepeats {
 
     /// `repeats / rows`; `None` before any row was seen.
     pub fn rate(&self) -> Option<f64> {
-        (self.rows > 0).then(|| self.repeats as f64 / self.rows as f64)
+        (self.rows > 0).then_some(self.repeats as f64 / self.rows as f64)
     }
 }
 

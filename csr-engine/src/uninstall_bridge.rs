@@ -2,13 +2,8 @@
 //! - `$CODEX_HOME/hooks.json` (else `~/.codex/hooks.json`): removes ONLY hook
 //!   commands invoking `csr-engine companion bridge ...`, preserving every
 //!   foreign hook and key byte-equal when none of ours exist.
-//! - `~/.gemini/config/hooks.json`: removes ONLY the `"csr-bridge"` hook entry
-//!   when its commands invoke `csr-engine`, preserving all foreign hooks.
-//! - `~/.gemini/config/mcp_config.json`: removes ONLY the `"claude-self-reflect"`
-//!   server when its `command` runs `csr-engine`, preserving all foreign servers.
-//! - `~/.gemini/antigravity-cli/settings.json`: removes ONLY the 3 CSR bridge
-//!   `mcp(claude-self-reflect/csr_bridge_*)` rules from `permissions.allow`,
-//!   preserving all foreign `allow`, `deny`, `ask`, and other keys.
+//! - agy hooks, MCP entry and permissions: compare each entry with the install
+//!   receipt. An owned legacy registration permits removing the three old grants.
 //! - `$CODEX_HOME/config.toml` (else `~/.codex/config.toml`): removes ONLY CSR's
 //!   3 `[mcp_servers.claude-self-reflect.tools.csr_bridge_*]` `approval_mode = "approve"`
 //!   tables, preserving comments, foreign servers, and custom tool settings.
@@ -18,12 +13,18 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::{
-    codex_config, command_is_csr_engine, edit_json, mcp_entry, mcp_entry_is_ours, read_config,
-    write_backup, write_temp, Edited, CONFIG_CAP, MCP_NAME,
+    codex_config, command_is_csr_engine, edit_json, mcp_entry, read_config, write_backup,
+    write_temp, Edited, CONFIG_CAP,
 };
 
-/// Top-level key CSR writes in `~/.gemini/config/hooks.json`.
-pub const AGY_HOOK_KEY: &str = "csr-bridge";
+pub(crate) fn edit_codex_memory(
+    path: &Path,
+    edit: impl FnMut(&mut Value) -> bool,
+) -> anyhow::Result<bool> {
+    edit_json(path, edit)
+        .map(|result| matches!(result, Edited::Written(_)))
+        .map_err(anyhow::Error::msg)
+}
 
 /// Codex's hooks file: `$CODEX_HOME/hooks.json`, else `<home>/.codex/hooks.json`.
 fn codex_hooks_path(home: &Path) -> PathBuf {
@@ -33,19 +34,9 @@ fn codex_hooks_path(home: &Path) -> PathBuf {
     }
 }
 
-/// agy's user-level hooks file: `<home>/.gemini/config/hooks.json`.
-fn agy_hooks_path(home: &Path) -> PathBuf {
-    home.join(".gemini/config/hooks.json")
-}
-
 /// agy's user-level MCP config: `<home>/.gemini/config/mcp_config.json`.
 fn agy_mcp_path(home: &Path) -> PathBuf {
     home.join(".gemini/config/mcp_config.json")
-}
-
-/// agy's user-level settings/permissions file: `<home>/.gemini/antigravity-cli/settings.json`.
-fn agy_settings_path(home: &Path) -> PathBuf {
-    crate::bridge::setup_agy::settings_file(home)
 }
 
 /// Parse the leading words of a POSIX-quoted hook command line.
@@ -97,24 +88,57 @@ pub(crate) fn strip_codex_bridge_hooks(doc: &mut Value) -> usize {
         let Some(entries) = entries_val.as_array_mut() else {
             continue;
         };
-        for entry in entries.iter_mut() {
+        let before_groups = entries.len();
+        entries.retain_mut(|entry| {
+            let matcher = entry
+                .get("matcher")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             if let Some(inner) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
                 let before = inner.len();
                 inner.retain(|h| {
-                    !h.get("command")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_csr_bridge_hook_command)
+                    let Some(command) = h.get("command").and_then(Value::as_str) else {
+                        return true;
+                    };
+                    let owned_matcher = match event.as_str() {
+                        "PostToolUse" => matches!(matcher.as_deref(), Some(".*" | "^apply_patch$")),
+                        "PreToolUse" => matcher.as_deref() == Some("Bash"),
+                        _ => matcher.is_none(),
+                    };
+                    let event_matches = match event.as_str() {
+                        "SessionStart" => matches!(
+                            command.split_whitespace().last(),
+                            Some("session-start" | "session-start-memory")
+                        ),
+                        "SessionEnd" => command.ends_with(" codex session-end"),
+                        "UserPromptSubmit" => matches!(
+                            command.split_whitespace().last(),
+                            Some("prompt-submit" | "prompt-submit-memory")
+                        ),
+                        "PostToolUse" => matches!(
+                            command.split_whitespace().last(),
+                            Some("post-tool-use" | "post-tool-use-local")
+                        ),
+                        "PreToolUse" => command.ends_with(" codex pre-tool-use"),
+                        "Stop" => matches!(
+                            command.split_whitespace().last(),
+                            Some("stop" | "stop-what-if")
+                        ),
+                        "PreCompact" => command.ends_with(" codex pre-compact"),
+                        "PostCompact" => command.ends_with(" codex post-compact"),
+                        _ => false,
+                    };
+                    !(owned_matcher
+                        && event_matches
+                        && is_csr_bridge_hook_command(command)
+                        && h == &serde_json::json!({"type":"command","command":command}))
                 });
                 removed += before - inner.len();
+                return before == 0 || !inner.is_empty();
             }
-        }
-        entries.retain(|entry| {
-            entry
-                .get("hooks")
-                .and_then(Value::as_array)
-                .is_none_or(|inner| !inner.is_empty())
+            true
         });
-        if entries.is_empty() {
+        if before_groups > 0 && entries.is_empty() {
             empty_events.push(event.clone());
         }
     }
@@ -124,46 +148,11 @@ pub(crate) fn strip_codex_bridge_hooks(doc: &mut Value) -> usize {
     removed
 }
 
-/// True when an agy named hook object (`hooks.json["csr-bridge"]`) contains at
-/// least one command invoking `csr-engine companion bridge ...` (and no foreign commands).
-fn agy_named_hook_is_ours(entry: &Value) -> bool {
-    let Some(obj) = entry.as_object() else {
-        return false;
-    };
-    let mut saw_ours = false;
-    for (key, val) in obj {
-        if key == "enabled" {
-            continue;
-        }
-        let Some(groups) = val.as_array() else {
-            continue;
-        };
-        for group in groups {
-            let hooks = group
-                .get("hooks")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or_else(|| std::slice::from_ref(group));
-            for h in hooks {
-                let Some(cmd) = h.get("command").and_then(Value::as_str) else {
-                    return false;
-                };
-                if is_csr_bridge_hook_command(cmd) {
-                    saw_ours = true;
-                } else {
-                    return false;
-                }
-            }
-        }
-    }
-    saw_ours
-}
-
 /// Remove CSR bridge hook entries from `$CODEX_HOME/hooks.json` (or `~/.codex/hooks.json`).
 pub(super) fn codex_bridge_hooks_step(home: &Path, apply: bool, out: &mut Vec<String>) -> bool {
     let path = codex_hooks_path(home);
-    if !apply {
-        return match read_config(&path) {
+    let hooks_ok = if !apply {
+        match read_config(&path) {
             Ok(None) => true,
             Ok(Some((_, mut doc))) => {
                 let n = strip_codex_bridge_hooks(&mut doc);
@@ -179,110 +168,54 @@ pub(super) fn codex_bridge_hooks_step(home: &Path, apply: bool, out: &mut Vec<St
                 out.push(format!("codex hooks: {e}"));
                 false
             }
-        };
-    }
-    let mut removed = 0usize;
-    match edit_json(&path, |doc| {
-        removed = strip_codex_bridge_hooks(doc);
-        removed > 0
-    }) {
-        Ok(Edited::Missing | Edited::Unchanged) => true,
-        Ok(Edited::Written(backup)) => {
-            out.push(format!(
-                "codex hooks: removed {removed} CSR bridge hook(s) from {} (backup {})",
-                path.display(),
-                backup.display()
-            ));
-            true
         }
-        Err(e) => {
-            out.push(format!("codex hooks: {e}; left untouched"));
-            false
-        }
-    }
-}
-
-/// Remove CSR's agy bridge hook (`~/.gemini/config/hooks.json["csr-bridge"]`),
-/// agy MCP registration (`~/.gemini/config/mcp_config.json["mcpServers"]["claude-self-reflect"]`),
-/// and the 3 CSR bridge MCP allow rules from `~/.gemini/antigravity-cli/settings.json`.
-pub(super) fn agy_step(home: &Path, apply: bool, out: &mut Vec<String>) -> bool {
-    let hooks_ok = agy_hooks_step(home, apply, out);
-    let mcp_ok = agy_mcp_step(home, apply, out);
-    let perms_ok = agy_permissions_step(home, apply, out);
-    hooks_ok && mcp_ok && perms_ok
-}
-
-/// Remove ONLY CSR's 3 `mcp(claude-self-reflect/csr_bridge_*)` rules from
-/// `permissions.allow`, returning the count removed.
-pub(crate) fn strip_agy_bridge_permissions(doc: &mut Value) -> usize {
-    let Some(root) = doc.as_object_mut() else {
-        return 0;
-    };
-    let Some(perms) = root.get_mut("permissions").and_then(Value::as_object_mut) else {
-        return 0;
-    };
-    let Some(allow) = perms.get_mut("allow").and_then(Value::as_array_mut) else {
-        return 0;
-    };
-    let before = allow.len();
-    allow.retain(|entry| {
-        !entry
-            .as_str()
-            .is_some_and(|rule| crate::bridge::setup_agy::AGY_BRIDGE_ALLOW_RULES.contains(&rule))
-    });
-    let removed = before - allow.len();
-    if removed == 0 {
-        return 0;
-    }
-    if allow.is_empty() {
-        perms.remove("allow");
-    }
-    if perms.is_empty() {
-        root.remove("permissions");
-    }
-    removed
-}
-
-fn agy_permissions_step(home: &Path, apply: bool, out: &mut Vec<String>) -> bool {
-    let path = agy_settings_path(home);
-    if !apply {
-        return match read_config(&path) {
-            Ok(None) => true,
-            Ok(Some((_, mut doc))) => {
-                let n = strip_agy_bridge_permissions(&mut doc);
-                if n > 0 {
-                    out.push(format!(
-                        "agy permissions: would remove {n} CSR bridge allow rule(s) from {} (backup first)",
-                        path.display()
-                    ));
-                }
+    } else {
+        let mut removed = 0usize;
+        match edit_json(&path, |doc| {
+            removed = strip_codex_bridge_hooks(doc);
+            removed > 0
+        }) {
+            Ok(Edited::Missing | Edited::Unchanged) => true,
+            Ok(Edited::Written(backup)) => {
+                out.push(format!(
+                    "codex hooks: removed {removed} CSR bridge hook(s) from {} (backup {})",
+                    path.display(),
+                    backup.display()
+                ));
                 true
             }
             Err(e) => {
-                out.push(format!("agy permissions: {e}"));
+                out.push(format!("codex hooks: {e}; left untouched"));
                 false
             }
-        };
-    }
-    let mut removed = 0usize;
-    match edit_json(&path, |doc| {
-        removed = strip_agy_bridge_permissions(doc);
-        removed > 0
-    }) {
-        Ok(Edited::Missing | Edited::Unchanged) => true,
-        Ok(Edited::Written(backup)) => {
-            out.push(format!(
-                "agy permissions: removed {removed} CSR bridge allow rule(s) from {} (backup {})",
-                path.display(),
-                backup.display()
-            ));
-            true
         }
-        Err(e) => {
-            out.push(format!("agy permissions: {e}; left untouched"));
-            false
-        }
+    };
+    hooks_ok
+        && crate::hooks::host_memory_settings::uninstall(
+            home,
+            crate::bridge::item::Provider::Codex,
+            apply,
+            out,
+        )
+}
+
+/// Remove receipt-owned agy configuration.
+pub(super) fn agy_step(home: &Path, apply: bool, out: &mut Vec<String>) -> bool {
+    let result = std::env::current_exe()
+        .map_err(anyhow::Error::from)
+        .and_then(|binary| {
+            crate::bridge::setup_agy::uninstall(home, &std::fs::canonicalize(binary)?, apply, out)
+        });
+    if let Err(error) = result {
+        out.push(format!("agy uninstall: {error:#}"));
+        return false;
     }
+    crate::hooks::host_memory_settings::uninstall(
+        home,
+        crate::bridge::item::Provider::Agy,
+        apply,
+        out,
+    )
 }
 
 /// Remove CSR's 3 bridge tool approval tables from `$CODEX_HOME/config.toml`
@@ -384,137 +317,6 @@ pub(super) fn codex_bridge_approvals_step_at(
     true
 }
 
-fn agy_hooks_step(home: &Path, apply: bool, out: &mut Vec<String>) -> bool {
-    let path = agy_hooks_path(home);
-    if !apply {
-        return match read_config(&path) {
-            Ok(None) => true,
-            Ok(Some((_, doc))) => {
-                if let Some(entry) = doc.get(AGY_HOOK_KEY) {
-                    if agy_named_hook_is_ours(entry) {
-                        out.push(format!(
-                            "agy hooks: would remove '{AGY_HOOK_KEY}' from {} (backup first)",
-                            path.display()
-                        ));
-                    } else {
-                        out.push(format!(
-                            "agy hooks: '{AGY_HOOK_KEY}' in {} does not run csr-engine; left in place",
-                            path.display()
-                        ));
-                    }
-                }
-                true
-            }
-            Err(e) => {
-                out.push(format!("agy hooks: {e}"));
-                false
-            }
-        };
-    }
-    let mut foreign = false;
-    match edit_json(&path, |doc| {
-        let Some(obj) = doc.as_object_mut() else {
-            return false;
-        };
-        let Some(entry) = obj.get(AGY_HOOK_KEY) else {
-            return false;
-        };
-        if !agy_named_hook_is_ours(entry) {
-            foreign = true;
-            return false;
-        }
-        obj.remove(AGY_HOOK_KEY).is_some()
-    }) {
-        Ok(Edited::Missing) => true,
-        Ok(Edited::Unchanged) => {
-            if foreign {
-                out.push(format!(
-                    "agy hooks: '{AGY_HOOK_KEY}' in {} does not run csr-engine; left in place",
-                    path.display()
-                ));
-            }
-            true
-        }
-        Ok(Edited::Written(backup)) => {
-            out.push(format!(
-                "agy hooks: removed '{AGY_HOOK_KEY}' from {} (backup {})",
-                path.display(),
-                backup.display()
-            ));
-            true
-        }
-        Err(e) => {
-            out.push(format!("agy hooks: {e}; left untouched"));
-            false
-        }
-    }
-}
-
-fn agy_mcp_step(home: &Path, apply: bool, out: &mut Vec<String>) -> bool {
-    let path = agy_mcp_path(home);
-    if !apply {
-        return match read_config(&path) {
-            Ok(None) => true,
-            Ok(Some((_, doc))) => {
-                if let Some(entry) = mcp_entry(&doc) {
-                    if mcp_entry_is_ours(entry) {
-                        out.push(format!(
-                            "agy mcp: would remove '{MCP_NAME}' from {} (backup first)",
-                            path.display()
-                        ));
-                    } else {
-                        out.push(format!(
-                            "agy mcp: '{MCP_NAME}' in {} does not run csr-engine; left in place",
-                            path.display()
-                        ));
-                    }
-                }
-                true
-            }
-            Err(e) => {
-                out.push(format!("agy mcp: {e}"));
-                false
-            }
-        };
-    }
-    let mut foreign = false;
-    match edit_json(&path, |doc| {
-        let Some(entry) = mcp_entry(doc) else {
-            return false;
-        };
-        if !mcp_entry_is_ours(entry) {
-            foreign = true;
-            return false;
-        }
-        doc.get_mut("mcpServers")
-            .and_then(Value::as_object_mut)
-            .is_some_and(|servers| servers.remove(MCP_NAME).is_some())
-    }) {
-        Ok(Edited::Missing) => true,
-        Ok(Edited::Unchanged) => {
-            if foreign {
-                out.push(format!(
-                    "agy mcp: '{MCP_NAME}' in {} does not run csr-engine; left in place",
-                    path.display()
-                ));
-            }
-            true
-        }
-        Ok(Edited::Written(backup)) => {
-            out.push(format!(
-                "agy mcp: removed '{MCP_NAME}' from {} (backup {})",
-                path.display(),
-                backup.display()
-            ));
-            true
-        }
-        Err(e) => {
-            out.push(format!("agy mcp: {e}; left untouched"));
-            false
-        }
-    }
-}
-
 /// Remove the managed bridge block (`<!-- csr:bridge:start -->` ... `end`) from the global
 /// instruction files of Claude Code, Codex and agy, whatever the bridge consent says. Text outside
 /// the markers is untouched and a backup copy is written first. Plan-only mode writes nothing.
@@ -568,8 +370,9 @@ pub(super) fn agy_registered_binary(home: &Path) -> Option<PathBuf> {
     let Ok(Some((_, doc))) = read_config(&agy_mcp_path(home)) else {
         return None;
     };
-    let cmd = mcp_entry(&doc)?.get("command")?.as_str()?;
-    (Path::new(cmd).is_absolute() && command_is_csr_engine(cmd)).then(|| PathBuf::from(cmd))
+    let path = crate::bridge::setup_agy::resolved_command(mcp_entry(&doc)?)?;
+    let current = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    (path == current).then_some(path)
 }
 
 #[cfg(test)]
@@ -765,19 +568,18 @@ approval_mode = \"prompt\"
         )
         .unwrap();
 
-        let rep =
-            setup_agy::install_into(home, Path::new("/Users/dev/.local/bin/csr-engine")).unwrap();
+        let rep = setup_agy::install_into(home, &std::env::current_exe().unwrap()).unwrap();
         assert!(rep.permissions_changed);
 
         let mut dry_out = Vec::new();
-        assert!(agy_permissions_step(home, false, &mut dry_out));
-        assert_eq!(dry_out.len(), 1);
-        assert!(dry_out[0].contains("would remove 3"));
+        assert!(agy_step(home, false, &mut dry_out));
+        assert_eq!(dry_out.len(), 3);
+        assert!(dry_out[0].contains("would remove 19"));
 
         let mut apply_out = Vec::new();
-        assert!(agy_permissions_step(home, true, &mut apply_out));
-        assert_eq!(apply_out.len(), 1);
-        assert!(apply_out[0].contains("removed 3"));
+        assert!(agy_step(home, true, &mut apply_out));
+        assert_eq!(apply_out.len(), 3);
+        assert!(apply_out[0].contains("removed 19"));
 
         let after: Value =
             serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
@@ -796,7 +598,7 @@ approval_mode = \"prompt\"
         );
 
         let mut second_out = Vec::new();
-        assert!(agy_permissions_step(home, true, &mut second_out));
+        assert!(agy_step(home, true, &mut second_out));
         assert!(second_out.is_empty());
     }
 }

@@ -1,6 +1,6 @@
 //! The daemon's launchd agent plist, as `csr-engine setup` writes it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{DaemonAgentSpec, DAEMON_LABEL, DAEMON_PLIST_MARKER};
@@ -30,6 +30,30 @@ pub(super) fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+impl DaemonAgentSpec {
+    /// PATH for the daemon: where `claude` is, where this binary is, then the usual places. Setup
+    /// owns PATH; every other key comes from `env`.
+    ///
+    /// A binary in one of the usual places does not move that place up. From `/usr/local/bin` it
+    /// put that folder ahead of Homebrew's, and on an Apple silicon Mac moved over from an Intel
+    /// one the `git` there can be the Intel build: each git call of the daemon then ran translated.
+    pub(super) fn path_env(&self) -> String {
+        let usual = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from);
+        let own = self.engine.parent().map(Path::to_path_buf);
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        dirs.extend(self.claude_dir.clone());
+        dirs.extend(own.filter(|dir| !usual.contains(dir)));
+        dirs.push(self.home.join(".local/bin"));
+        dirs.extend(usual);
+        let mut seen = std::collections::HashSet::new();
+        dirs.retain(|d| seen.insert(d.clone()));
+        dirs.iter()
+            .map(|d| d.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(":")
+    }
 }
 
 /// The agent plist. Every path is absolute. The database and projects folder are

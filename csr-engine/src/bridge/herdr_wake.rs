@@ -16,6 +16,16 @@ pub(super) enum Observation<'a> {
     Rollout(&'a str),
 }
 
+pub(super) fn wake_id(text: &str) -> Option<&str> {
+    let id = text.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+    let hex = id.strip_prefix("b1_")?;
+    (hex.len() == 16
+        && hex
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
+    .then_some(id)
+}
+
 pub(super) fn register(
     db: &BridgeStore,
     sent: &PublishOutcome,
@@ -49,17 +59,7 @@ pub(super) fn matches_turn(
     prompt: Option<&str>,
     now: f64,
 ) -> bool {
-    let Some(id) = prompt
-        .and_then(|text| text.strip_prefix(PREFIX)?.strip_suffix(SUFFIX))
-        .filter(|id| {
-            id.strip_prefix("b1_").is_some_and(|hex| {
-                hex.len() == 16
-                    && hex
-                        .bytes()
-                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-            })
-        })
-    else {
+    let Some(id) = prompt.and_then(wake_id) else {
         return false;
     };
     let (turn, from_hook) = match observation {

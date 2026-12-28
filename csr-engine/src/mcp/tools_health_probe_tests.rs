@@ -2,6 +2,9 @@ use super::*;
 use crate::import::ConversationChunk;
 use crate::provenance::Speaker;
 
+#[path = "w1_dev_replay.rs"]
+mod dev_replay;
+
 fn chunk(id: &str, conversation: &str, project: &str) -> ConversationChunk {
     ConversationChunk {
         id: id.into(),

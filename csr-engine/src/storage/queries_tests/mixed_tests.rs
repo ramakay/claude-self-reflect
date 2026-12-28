@@ -200,6 +200,41 @@ fn unenriched_conversations_match_the_grouped_join_they_replace() {
     assert_eq!(all.iter().filter(|(conv, _)| conv == "conv-4").count(), 1);
 }
 
+/// The queue is asked every 30 seconds, and a conversation that waits may have
+/// thousands of chunks: only the last one is read.
+#[test]
+fn the_extraction_queue_reads_one_chunk_of_each_conversation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut conn = mem();
+    let tx = conn.transaction().unwrap();
+    for n in 0..3_000 {
+        let mut chunk = test_chunk(&format!("c{n}"), "content");
+        chunk.conversation_id = format!("conv-{}", n % 3);
+        chunk.timestamp = format!("2026-08-01T00:{:02}:{:02}Z", n / 60, n % 60);
+        insert_chunk(&tx, &chunk, &[0.1; 4]).unwrap();
+    }
+    for conv in 0..3 {
+        let (file, id) = (format!("/p/{conv}.jsonl"), format!("conv-{conv}"));
+        upsert_import_state_explicit(&tx, &file, &id, 1_000, "2026-09-01T00:00:00Z").unwrap();
+    }
+    tx.commit().unwrap();
+    let steps = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = steps.clone();
+    conn.progress_handler(
+        100,
+        Some(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    let queue = get_unenriched_conversations(&conn, "extracted_v3", 5).unwrap();
+    let ids: Vec<&str> = queue.iter().map(|(conv, _)| conv.as_str()).collect();
+    assert_eq!(ids, ["conv-2", "conv-1", "conv-0"], "the newest first");
+    let cost = steps.load(Ordering::Relaxed);
+    assert!(cost < 20, "{cost} hundred steps for 3 conversations");
+}
+
 #[test]
 fn fts5_search_reflections_returns_bm25_order_with_zero_based_ordinals() {
     let conn = mem();

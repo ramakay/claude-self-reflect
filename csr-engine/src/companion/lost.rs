@@ -391,22 +391,53 @@ pub fn lost_log(paths: &Paths, project: Option<&str>) -> HashMap<String, (String
     });
     said
 }
-/// The threads a look showed finished, by the session a thread went quiet in and its key: when,
-/// and the words that show it. A key is a hash of the thread's words, so two sessions can share
-/// one; finishing it in one says nothing of the other.
-pub fn lost_done(paths: &Paths) -> HashMap<(String, String), (f64, String)> {
-    let mut done = HashMap::new();
-    super::tail::scan(&paths.keep.join("lost-found.jsonl"), |r| {
-        if r["answer"] == "done" {
-            if let (Some(sid), Some(key), Some(at)) =
-                (r["sid"].as_str(), r["key"].as_str(), r["at"].as_f64())
-            {
-                let row = (at, string(&r["quote"]).to_owned());
-                done.insert((sid.to_owned(), key.to_owned()), row);
+type DoneThreads = HashMap<(String, String), (f64, String)>;
+
+#[derive(Default)]
+struct DoneLog {
+    first: Option<f64>,
+    /// The latest receipt by source session and thread key, as used by Lost & Found.
+    latest: DoneThreads,
+    receipts: Vec<(f64, (String, String))>,
+}
+
+fn done_log(paths: &Paths) -> std::rc::Rc<DoneLog> {
+    super::memo::parsed(&paths.keep.join("lost-found.jsonl"), "done", |path| {
+        let mut log = DoneLog::default();
+        super::tail::scan(path, |r| {
+            if let Some(at) = r["at"].as_f64() {
+                let key = string(&r["key"]);
+                if at > 0. && !key.is_empty() && !string(&r["answer"]).is_empty() {
+                    log.first = Some(log.first.map_or(at, |first| first.min(at)));
+                }
+                if r["answer"] == "done" {
+                    if let (Some(sid), Some(key)) = (r["sid"].as_str(), r["key"].as_str()) {
+                        let identity = (sid.to_owned(), key.to_owned());
+                        let quote = string(&r["quote"]);
+                        if at > 0. && !sid.is_empty() && !key.is_empty() && !quote.trim().is_empty()
+                        {
+                            log.receipts.push((at, identity.clone()));
+                        }
+                        log.latest.insert(identity, (at, quote.to_owned()));
+                    }
+                }
             }
+        });
+        log
+    })
+}
+
+/// Quote-checked "done" receipts, distinct by source session and thread in each window.
+/// The conversation can later reopen a thread, so this counts evidence recorded in the log.
+pub(super) fn done_activity(paths: &Paths, now: f64) -> Value {
+    let log = done_log(paths);
+    let mut counts = [HashSet::new(), HashSet::new()];
+    for (at, key) in &log.receipts {
+        if let Some(i) = super::csr_use::recent_window(*at, now) {
+            counts[i].insert(key);
         }
-    });
-    done
+    }
+    super::csr_use::adjacent_counts(counts.map(|threads| threads.len()), log.first, now)
 }
 fn handed_why(at: f64, how: &str, provider: crate::bridge::item::Provider) -> String {
     let who = super::vendor_copy::vendor_name(provider);
@@ -537,11 +568,12 @@ pub fn lost_found(
     }
     // Finished, by a quote `retire.rs` checked. A summary that lists the thread again is newer
     // than the retirement, and the thread is back.
-    let done = lost_done(paths);
+    let done = done_log(paths);
     let mut retired = false;
     for t in threads.iter_mut() {
         let origin = t.origin_sid.as_deref().unwrap_or(sid).to_owned();
         let found = done
+            .latest
             .get(&(origin, t.key.clone()))
             .filter(|(at, _)| *at > t.last_seen);
         if let Some((at, quote)) = found {

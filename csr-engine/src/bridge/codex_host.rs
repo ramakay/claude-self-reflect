@@ -1,17 +1,20 @@
 //! Codex hooks enroll root sessions. Several of them can share one app-server PID.
 use super::{read_rollout_meta, CodexHookInput};
 use crate::bridge::{
+    independent,
     item::{Origin, Provider},
     scope,
     store::{self, BridgeStore, Mode, SessionRecord},
 };
 use anyhow::Result;
 use rmcp::model::RequestMetaObject;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::{
+    fs,
     future::Future,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(super) fn mode(input: &CodexHookInput) -> Mode {
@@ -112,6 +115,7 @@ enum Caller {
 }
 
 tokio::task_local! { static MCP_CALLER: Caller; }
+tokio::task_local! { static REQUEST_THREAD: Option<String>; }
 
 /// Wrap the tool router future in the scope of this *request*, including requests
 /// without Codex metadata. A stdio server's startup environment can outlive a thread.
@@ -133,7 +137,17 @@ pub(crate) fn with_request_meta<F: Future>(
         None if meta.contains_key("sessionId") => Caller::ChildOrInvalid,
         None => Caller::Unknown,
     };
-    MCP_CALLER.scope(caller, call)
+    let thread = meta
+        .get("threadId")
+        .and_then(|id| id.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    MCP_CALLER.scope(caller, REQUEST_THREAD.scope(thread, call))
+}
+
+/// The thread this request names, root or child: a label for logs, never an identity to act on.
+pub(crate) fn request_thread_label() -> Option<String> {
+    REQUEST_THREAD.try_with(Clone::clone).ok().flatten()
 }
 
 /// Only request metadata may initiate enrollment on a shared Codex host.
@@ -178,6 +192,10 @@ fn codex_state_db(codex_home: &Path) -> Option<PathBuf> {
 /// Look up this exact thread in Codex's local state. The rollout header verifies
 /// that it is the root thread, including when the request has no `sessionId`.
 pub(in crate::bridge) fn thread_cwd(codex_home: &Path, thread: &str) -> Option<PathBuf> {
+    exact_root_thread_paths(codex_home, thread).map(|(cwd, _)| cwd)
+}
+
+fn exact_root_thread_paths(codex_home: &Path, thread: &str) -> Option<(PathBuf, PathBuf)> {
     if !super::super::agents::valid_id(thread) {
         return None;
     }
@@ -209,7 +227,7 @@ pub(in crate::bridge) fn thread_cwd(codex_home: &Path, thread: &str) -> Option<P
         return None;
     }
     let cwd = PathBuf::from(cwd);
-    (cwd.is_absolute() && cwd.is_dir()).then_some(cwd)
+    (cwd.is_absolute() && cwd.is_dir()).then_some((cwd, rollout_canon))
 }
 
 pub(in crate::bridge) fn caller_rows(
@@ -243,7 +261,6 @@ pub(in crate::bridge) fn caller_rows(
 }
 
 /// A hook is direct evidence of a resume even when Codex reused the daemon PID.
-/// A tail pass has no such evidence and uses the ordinary enrollment rule.
 pub(super) fn enroll_hook(
     db: &BridgeStore,
     room: &str,
@@ -252,7 +269,21 @@ pub(super) fn enroll_hook(
     now: f64,
     parent_root: Option<&str>,
 ) -> Result<bool> {
-    if store::ensure_enrolled_in(db, room, me, agent, now, parent_root)? {
+    independent::with_hook_setting(db, room, me, agent, |setting| {
+        enroll_hook_with_mode(db, room, me, agent, now, parent_root, setting)
+    })
+}
+
+fn enroll_hook_with_mode(
+    db: &BridgeStore,
+    room: &str,
+    me: &Origin,
+    agent: Option<(u32, i64)>,
+    now: f64,
+    parent_root: Option<&str>,
+    independent: Option<bool>,
+) -> Result<bool> {
+    if store::ensure_enrolled_with_mode(db, room, me, agent, now, parent_root, independent)? {
         return Ok(true);
     }
     let Some((pid, start)) =
@@ -260,20 +291,127 @@ pub(super) fn enroll_hook(
     else {
         return Ok(false);
     };
-    let resumed = db.with_conn(|conn| {
-        let count = conn.execute(
+    let (resumed, replayed) = db.with_conn(|conn| {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let prior = store::replay::before_return(&tx, &me.session, now)?;
+        let count = tx.execute(
             "UPDATE bridge_sessions SET left_at = NULL, reaped = 0,
                     last_seen = ?1, room = ?2, worktree = ?3, parent_root = ?7
              WHERE session = ?4 AND provider = 'codex' AND reaped = 1
-               AND agent_pid = ?5 AND agent_started_at = ?6",
+               AND agent_pid = ?5 AND agent_started_at = ?6
+               AND NOT EXISTS (SELECT 1 FROM bridge_session_opt_outs WHERE session = ?4)",
             rusqlite::params![now, room, me.worktree, me.session, pid, start, parent_root],
         )?;
-        Ok(count == 1)
+        let resumed = count == 1;
+        if let Some(value) = independent.filter(|_| resumed) {
+            store::set_independent_conn(&tx, &me.session, value)?;
+        }
+        let replayed = resumed
+            && store::replay::restore(
+                &tx,
+                prior.as_ref(),
+                &me.session,
+                me.provider.as_str(),
+                room,
+                now,
+            )?;
+        tx.commit()?;
+        Ok((resumed, replayed))
     })?;
+    db.signal_replay(&me.session, replayed);
     if resumed {
         if let Some(keep) = db.path().parent() {
             store::touch_enrolled_marker(keep, &me.session);
         }
+    }
+    Ok(resumed)
+}
+
+/// A new task in the exact root rollout can restore enrollment if the recorded
+/// host still has this thread's writer open. Other rollout records never revive it.
+pub(super) fn enroll_rollout_resume(
+    db: &BridgeStore,
+    room: &str,
+    origin: &Origin,
+    codex_home: &Path,
+    rollout: (&Path, &fs::Metadata),
+    started_at: f64,
+    writer_is_open: impl FnOnce(&SessionRecord, &Path, Instant) -> bool,
+) -> Result<bool> {
+    let Some(session) = db.session_by_id(&origin.session)?.filter(|session| {
+        session.provider == Provider::Codex
+            && session.room == room
+            && session.worktree == origin.worktree
+            && session.left_at.is_some_and(|left_at| started_at > left_at)
+            && started_at > session.last_seen
+    }) else {
+        return Ok(false);
+    };
+    let Some((pid, start)) = session.agent_pid.zip(session.agent_started_at) else {
+        return Ok(false);
+    };
+    if !scope::is_agent_process_alive(pid, Some(start))
+        || db.opted_out_before_enrollment(&origin.session)
+    {
+        return Ok(false);
+    }
+    let Some((cwd, exact_rollout)) = exact_root_thread_paths(codex_home, &origin.session) else {
+        return Ok(false);
+    };
+    let Some(keep) = db.path().parent() else {
+        return Ok(false);
+    };
+    let deadline = Instant::now() + Duration::from_millis(400);
+    let (rollout_path, read_metadata) = rollout;
+    let same_rollout = || {
+        rollout_path
+            .canonicalize()
+            .is_ok_and(|path| path == exact_rollout)
+            && fs::metadata(&exact_rollout).is_ok_and(|current| {
+                current.ino() == read_metadata.ino() && current.dev() == read_metadata.dev()
+            })
+    };
+    if !same_rollout()
+        || !scope::resolve_room_in(keep, &cwd, deadline)
+            .is_some_and(|(key, worktree)| key == room && worktree == origin.worktree)
+        || !writer_is_open(&session, codex_home, deadline)
+        || !same_rollout()
+    {
+        return Ok(false);
+    }
+    let (resumed, replayed) = db.with_conn(|conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prior = store::replay::before_return(&tx, &origin.session, started_at)?;
+        let resumed = tx.execute(
+            "UPDATE bridge_sessions SET left_at = NULL, reaped = 0, last_seen = ?1
+             WHERE session = ?2 AND provider = 'codex' AND room = ?3 AND worktree = ?4
+                AND parent_root IS NULL AND reaped = 1 AND left_at < ?1 AND last_seen < ?1
+                AND agent_pid = ?5 AND agent_started_at = ?6
+                AND NOT EXISTS (SELECT 1 FROM bridge_session_opt_outs WHERE session = ?2)",
+            rusqlite::params![
+                started_at,
+                origin.session,
+                room,
+                origin.worktree,
+                pid,
+                start
+            ],
+        )? != 0;
+        let replayed = resumed
+            && store::replay::restore(
+                &tx,
+                prior.as_ref(),
+                &origin.session,
+                origin.provider.as_str(),
+                room,
+                started_at,
+            )?;
+        tx.commit()?;
+        Ok((resumed, replayed))
+    })?;
+    db.signal_replay(&origin.session, replayed);
+    if resumed {
+        store::touch_enrolled_marker(keep, &origin.session);
     }
     Ok(resumed)
 }

@@ -18,6 +18,7 @@ use crate::companion::{
     app::pace::{can_afford, change_pace, pace_of, tokens_of, PaceRow},
     dream_verdict,
     dream_verdict_queue::{self as queue, Job},
+    neon::routing::{self, Remote},
     relay::dispatch::Ctx,
 };
 use serde_json::{json, Value};
@@ -42,21 +43,50 @@ pub async fn drain(cx: &Ctx, tenure: &Tenure, last_step: f64) {
     if paths.home.as_os_str().is_empty() || !queue::exists(&paths.keep) {
         return;
     }
-    let seat = outside.neon();
+    let configured = outside.neon();
+    let now = cx.clock.now() / 1000.;
+    let host_ready = can_afford(&pace_of(cx), last_step);
+    let plan = if configured.is_some() && outside.automatic_reader() {
+        let (paths, cwd, sid) = (paths.clone(), cx.cwd.clone(), cx.sid.clone());
+        let Ok(plan) = tokio::task::spawn_blocking(move || {
+            routing::plan(paths, std::path::Path::new(&cwd), &sid, now, host_ready)
+        })
+        .await
+        else {
+            return;
+        };
+        if plan.lane.is_none() {
+            return;
+        }
+        Some(plan)
+    } else {
+        None
+    };
+    let remote = plan.as_ref().and_then(|p| p.remote.as_ref());
+    let seat = if plan.is_some() {
+        remote.map(|r| &r.seat)
+    } else {
+        configured.as_ref()
+    };
     if seat.is_none() && !can_afford(&pace_of(cx), last_step) {
         return;
     }
-    let now = cx.clock.now() / 1000.;
     let Ok(jobs) = queue::claim(&paths.keep, now, queue::PER_TICK) else {
         return;
     };
     // Once the reader cannot be used, or the lease is lost, the rest wait for the next look.
     let mut waiting = false;
     for job in jobs {
-        let outcome = if waiting || !tenure.owns().await {
+        let outcome = if waiting
+            || !tenure.owns().await
+            || seat.is_none()
+                && plan
+                    .as_ref()
+                    .is_some_and(|p| !p.can_fork_host(cx.clock.now() / 1000.))
+        {
             Outcome::Later
         } else {
-            judge(cx, &paths, seat.as_ref(), &job).await
+            judge(cx, &paths, seat, remote, &job).await
         };
         let tried = match outcome {
             Outcome::Done => continue,
@@ -74,6 +104,7 @@ async fn judge(
     cx: &Ctx,
     paths: &crate::companion::paths::Paths,
     seat: Option<&crate::companion::neon::Seat>,
+    remote: Option<&Remote>,
     job: &Job,
 ) -> Outcome {
     let log = std::fs::read_to_string(paths.keep.join("dreams.jsonl")).unwrap_or_default();
@@ -86,10 +117,17 @@ async fn judge(
     };
     let prompt = dream_verdict::prompt_for(&dream.line, &job.reply);
     let answer: Result<Value, String> = match seat {
-        Some(seat) => seat
-            .ask(&prompt, cx.clock.now() / 1000.)
-            .await
-            .map_err(str::to_string),
+        Some(seat) => {
+            let at = cx.clock.now() / 1000.;
+            match remote {
+                Some(remote) => {
+                    seat.ask_for(&crate::companion::neon::clean(&prompt), at, Some(remote))
+                        .await
+                }
+                None => seat.ask(&prompt, at).await,
+            }
+            .map_err(str::to_string)
+        }
         None => cx
             .host
             .call("model.fork", vec![json!({ "prompt": prompt })])
@@ -98,7 +136,9 @@ async fn judge(
     };
     let reply = match answer {
         Ok(reply) => reply,
-        Err(why) if why.starts_with("neon-denied:") => return Outcome::Later,
+        Err(why) if why.starts_with("neon-denied:") || why.starts_with("reader-denied:") => {
+            return Outcome::Later
+        }
         Err(_) => return Outcome::Retry,
     };
     if seat.is_none() {
