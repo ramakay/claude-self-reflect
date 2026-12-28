@@ -14,7 +14,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A push that changes only docs starts none of the jobs below: this finds the green run it can
+  # rely on. Any doubt runs everything. See .github/scripts/docs-carry.sh.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      carry: ${{ steps.find.outputs.carry }}
+      carry_sha: ${{ steps.find.outputs.carry_sha }}
+      carry_run: ${{ steps.find.outputs.carry_run }}
+      readme: ${{ steps.find.outputs.readme }}
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: bash .github/scripts/docs-carry.sh first-run-candidate.yml "Candidate first-run (curl)" "Candidate first-run (npm)" "Candidate first-run (npm-upgrade)"
+
   build:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.carry != 'true' }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -55,7 +86,8 @@ jobs:
 
   install:
     name: Candidate first-run (${{ matrix.path }})
-    needs: build
+    needs: [changes, build]
+    if: ${{ !cancelled() && needs.changes.outputs.carry != 'true' && needs.build.result == 'success' }}
     runs-on: macos-15
     timeout-minutes: 25
     strategy:
@@ -165,3 +197,17 @@ jobs:
             exit 1
           fi
           python3 .github/scripts/first-run-bridge.py removed
+
+  # The mark of a deliberate skip, as in ci.yml.
+  carried:
+    name: carried (first-run)
+    needs: changes
+    if: ${{ needs.changes.outputs.carry == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Name the run this commit relies on
+        env:
+          CARRY_SHA: ${{ needs.changes.outputs.carry_sha }}
+          CARRY_RUN: ${{ needs.changes.outputs.carry_run }}
+        run: echo "Clean install carried over from $CARRY_SHA, run $CARRY_RUN"

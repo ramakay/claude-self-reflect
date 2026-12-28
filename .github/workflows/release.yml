@@ -105,7 +105,13 @@ jobs:
             *) prerelease=false; npm_tag=latest ;;
           esac
 
-          tree=$(git rev-parse 'HEAD^{tree}')
+          # The program tree: every file but the docs, so a docs commit keeps its rehearsal.
+          program_tree() {
+            git ls-tree -r "$1" |
+              grep -Ev $'\t(README\\.md|CHANGELOG\\.md|docs/.*|docs-site/.*|site/.*)$' |
+              git hash-object --stdin
+          }
+          tree=$(program_tree HEAD)
           find_rehearsal() {
             local cutoff now candidates run_id attempt sha candidate_tree completed
             cutoff=$(date -u -d '7 days ago' +%FT%TZ) || return 1
@@ -121,8 +127,8 @@ jobs:
               ') || return 1
             while IFS=$'\t' read -r run_id attempt sha; do
               [ -n "$run_id" ] || continue
-              candidate_tree=$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${sha}" \
-                --jq '.tree.sha') || return 1
+              git fetch --quiet --depth=1 --filter=blob:none origin "$sha" </dev/null || continue
+              candidate_tree=$(program_tree "$sha") || return 1
               [ "$tree" = "$candidate_tree" ] || continue
               # The summary is the terminal rehearsal job. Use its actual finish
               # time in this attempt, since a run's updated_at can change later.
@@ -180,6 +186,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
+      actions: read
 
   build:
     needs: [plan, test]

@@ -19,10 +19,41 @@ permissions:
   contents: read
 
 jobs:
+  # A push that changes only docs starts none of the jobs below: this finds the green run it can
+  # rely on. Any doubt runs everything. See .github/scripts/docs-carry.sh.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      carry: ${{ steps.find.outputs.carry }}
+      carry_sha: ${{ steps.find.outputs.carry_sha }}
+      carry_run: ${{ steps.find.outputs.carry_run }}
+      readme: ${{ steps.find.outputs.readme }}
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: bash .github/scripts/docs-carry.sh ci.yml "test (ubuntu-latest)" "test (ubuntu-24.04-arm)" plugin
+
   # fmt, clippy, the installer tests and the npm package check, on both architectures as in 10.1.4.
   # Runs beside build-test; the `test (<os>)` summary needs it, so a failure here fails that check.
   lint:
     name: lint (${{ matrix.arch }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.carry != 'true' }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -65,6 +96,8 @@ jobs:
 
   build-test:
     name: build-test (${{ matrix.arch }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.carry != 'true' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -121,7 +154,8 @@ jobs:
         with:
           name: nextest-archive-${{ matrix.arch }}
           path: ${{ runner.temp }}/csr-tests.tar.zst
-          retention-days: 1
+          # A later README-only push runs its one README test from this archive.
+          retention-days: 7
           compression-level: 0
 
       - name: Upload csr-engine binary
@@ -134,7 +168,8 @@ jobs:
 
   test-shard:
     name: test-shard (${{ matrix.arch }}, ${{ matrix.shard }}/${{ matrix.total }})
-    needs: build-test
+    needs: [changes, build-test]
+    if: ${{ !cancelled() && needs.changes.outputs.carry != 'true' && needs.build-test.result == 'success' }}
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -213,8 +248,8 @@ jobs:
 
   test:
     name: test (${{ matrix.os }})
-    needs: [lint, build-test, test-shard]
-    if: always() && !cancelled()
+    needs: [changes, lint, build-test, test-shard]
+    if: ${{ always() && !cancelled() && needs.changes.outputs.carry != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -233,7 +268,8 @@ jobs:
           fi
 
   plugin:
-    needs: build-test
+    needs: [changes, build-test]
+    if: ${{ !cancelled() && needs.changes.outputs.carry != 'true' && needs.build-test.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -273,3 +309,42 @@ jobs:
           claude plugin validate "$market/plugins/csr-companion"
           claude plugin validate "$market/.claude-plugin/marketplace.json"
           claude plugin list --json | grep -q '"csr-companion@claude-self-reflect"'
+
+  # The mark of a deliberate skip. The release preflight works out the carry-over again by itself
+  # and fails on a skipped job without this mark.
+  carried:
+    name: carried (CI)
+    needs: changes
+    if: ${{ needs.changes.outputs.carry == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Name the run this commit relies on
+        env:
+          CARRY_SHA: ${{ needs.changes.outputs.carry_sha }}
+          CARRY_RUN: ${{ needs.changes.outputs.carry_run }}
+        run: echo "CI carried over from $CARRY_SHA, run $CARRY_RUN"
+      # The docs_truth test reads README.md at run time, so a README change still runs that test.
+      - uses: actions/checkout@v7
+        if: needs.changes.outputs.readme == 'true'
+        timeout-minutes: 5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        if: needs.changes.outputs.readme == 'true'
+        with:
+          tool: nextest
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.changes.outputs.readme == 'true'
+        with:
+          name: nextest-archive-x86
+          path: ${{ runner.temp }}
+          run-id: ${{ needs.changes.outputs.carry_run }}
+          github-token: ${{ github.token }}
+      - name: README names every panel card
+        if: needs.changes.outputs.readme == 'true'
+        run: cargo nextest run --archive-file "$RUNNER_TEMP/csr-tests.tar.zst" --extract-to "$GITHUB_WORKSPACE/csr-engine" --extract-overwrite --workspace-remap csr-engine --config-file .config/nextest.toml --profile ci -E 'binary(docs_truth)'
