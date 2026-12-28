@@ -70,6 +70,7 @@ jobs:
       rehearsal_run: ${{ steps.plan.outputs.rehearsal_run }}
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
       - name: Decide what this run may do
         id: plan
         env:
@@ -211,6 +212,7 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -272,6 +274,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -301,6 +304,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
         with:
           ref: ${{ github.sha }}
       - uses: ./.github/actions/stage-release-assets
@@ -334,6 +338,7 @@ jobs:
     steps:
       # Use the staging action and tag verifier from the commit being released.
       - uses: actions/checkout@v7
+        timeout-minutes: 5
         with:
           ref: ${{ github.sha }}
 
@@ -386,6 +391,7 @@ jobs:
       # Checked out only for .github/scripts/release-tag.sh, pinned to the same
       # commit as stage-release so the verifier matches the code being released.
       - uses: actions/checkout@v7
+        timeout-minutes: 5
         with:
           ref: ${{ github.sha }}
 
@@ -428,6 +434,7 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
       - uses: actions/setup-node@v7
         with:
           node-version: 24

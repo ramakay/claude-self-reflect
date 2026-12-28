@@ -35,6 +35,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
 
       - uses: dtolnay/rust-toolchain@1.101.0
         with:
@@ -81,6 +82,7 @@ jobs:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
 
       - name: Install fast linker
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
@@ -173,6 +175,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
         with:
           # The companion pane goldens render the subject of commit 8e4e3f27 from git history.
           fetch-depth: 0
@@ -240,6 +243,7 @@ jobs:
           echo "HOME=$RUNNER_TEMP/plugin-home" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v7
+        timeout-minutes: 5
 
       - uses: actions/setup-node@v7
         with:

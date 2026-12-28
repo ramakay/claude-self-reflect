@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
@@ -67,6 +68,7 @@ jobs:
       CSR_NO_TM_EXCLUDE: "1"
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false

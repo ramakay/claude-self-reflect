@@ -25,6 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
         with:
           fetch-depth: 0
       - uses: gitleaks/gitleaks-action@v3
@@ -35,6 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
       # Prebuilt binary, pinned by commit SHA. Base built it with `cargo install cargo-audit`.
       - name: Install cargo-audit
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
