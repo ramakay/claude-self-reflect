@@ -19,6 +19,12 @@ SESSION = "11111111-2222-4333-8444-555555555555"
 PROMPT = "Record exactly two names:\n  crème brûlée\n  snow owl"
 ANSWER = "Recorded both names.\n\nNo changes to spacing."
 SUMMARY = "The fixture mentioned two names."
+LOCAL_HOOKS = {
+    "SessionStart": "session-start-memory",
+    "UserPromptSubmit": "prompt-submit-memory",
+    "PostToolUse": "post-tool-use-local",
+    "Stop": "stop-what-if",
+}
 MODEL = "models--Qdrant--all-MiniLM-L6-v2-onnx"
 
 
@@ -248,6 +254,14 @@ def run_fixture(root, runner_home, engine, native_codex):
             "CSR did not archive the synthetic rollout")
     rollout.unlink()
 
+    # Setup turns on Codex's local memory and what-if hooks. It may write no other hook.
+    hooks = json.loads((codex_home / "hooks.json").read_text(encoding="utf-8"))
+    commands = {event: [hook["command"] for entry in entries for hook in entry["hooks"]]
+                for event, entries in hooks["hooks"].items()}
+    require(hooks.keys() == {"hooks"} and commands == {
+        event: [f"{csr} companion bridge hook codex {name}"] for event, name in LOCAL_HOOKS.items()
+    }, "Setup did not write exactly the local Codex hooks")
+
     config_before = config.read_bytes()
     require(not re.search(rb"(?m)^\s*(?:\[hooks\.state|(?:trust_level|approval_mode|default_tools_approval_mode)\s*=)",
                           config_before), "Unexpected native trust or tool approval setting")
@@ -259,7 +273,7 @@ def run_fixture(root, runner_home, engine, native_codex):
     require(config.read_bytes() == config_before, "Native tooling modified fixture configuration")
     for unexpected in (home / ".claude.json", home / ".claude/settings.json",
                        home / ".gemini", home / ".codex", home / "Library/LaunchAgents",
-                       codex_home / ".hook-trust", codex_home / "hooks.json", codex_home / "auth.json"):
+                       codex_home / ".hook-trust", codex_home / "auth.json"):
         require(not unexpected.exists(), "Unexpected vendor settings, trust, credentials, or service state")
     if service_log.exists():
         require(set(service_log.read_text(encoding="ascii").splitlines()) <= {"security"},
