@@ -1,0 +1,50 @@
+name: First-run legs
+
+# Installs the Mac file and the npm package that the calling run built, three ways, on one clean Mac.
+# Called by release.yml (a rehearsal: the file a tag run later publishes) and first-run-candidate.yml.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  legs:
+    name: Candidate first-run
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      CSR_NO_AI_NARRATIVES: "1"
+      CSR_NO_DREAMING: "1"
+      CSR_NO_TM_EXCLUDE: "1"
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-binary-aarch64-apple-darwin
+          path: ${{ runner.temp }}/candidate
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/candidate
+      - name: Install Claude Code
+        run: |
+          echo "CANDIDATE=$RUNNER_TEMP/candidate" >> "$GITHUB_ENV"
+          npm install -g @anthropic-ai/claude-code
+      - name: Candidate first-run (curl)
+        id: curl
+        run: bash .github/scripts/first-run-leg.sh curl
+      # Each leg empties the home first, so one that fails does not hide the next.
+      - name: Candidate first-run (npm)
+        if: ${{ !cancelled() && steps.curl.outcome != 'skipped' }}
+        run: bash .github/scripts/first-run-leg.sh npm
+      - name: Candidate first-run (npm-upgrade)
+        if: ${{ !cancelled() && steps.curl.outcome != 'skipped' }}
+        run: bash .github/scripts/first-run-leg.sh npm-upgrade

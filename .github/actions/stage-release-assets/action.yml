@@ -4,14 +4,30 @@ inputs:
   version:
     description: Package version produced by the release plan
     required: true
+  rehearsal-run:
+    description: Take the platform archives from this green rehearsal instead of from this run
+    default: ''
+  token:
+    description: Token with actions read, needed with rehearsal-run
+    default: ''
 runs:
   using: composite
   steps:
     - uses: actions/download-artifact@v4
+      if: inputs.rehearsal-run == ''
       with:
         pattern: release-binary-*
         path: release-assets
         merge-multiple: true
+    - uses: actions/download-artifact@v4
+      if: inputs.rehearsal-run != ''
+      with:
+        pattern: release-binary-*
+        path: release-assets
+        merge-multiple: true
+        run-id: ${{ inputs.rehearsal-run }}
+        github-token: ${{ inputs.token }}
+    # This run always packs the npm package itself: it carries the README, which a docs commit may change.
     - uses: actions/download-artifact@v4
       with:
         name: npm-package
