@@ -510,7 +510,7 @@ mod tests {
             "limits": rates, "limits_at": NOW - 60.}),
         );
         assert!(account.iter().all(|(_, at)| *at == Some(NOW - 60.)));
-        assert!(account.len() >= 2, "{account:?}");
+        assert!(account.len() >= 2);
     }
 
     #[test]

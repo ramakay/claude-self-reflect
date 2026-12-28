@@ -136,7 +136,7 @@ jobs:
         run: |
           binary="$HOME/.local/bin/csr-engine"
           export HOME="$RUNNER_TEMP/bridge-on-home"
-          mkdir -p "$HOME/.codex" "$HOME/.gemini/config"
+          mkdir -p "$HOME/.codex" "$HOME/.gemini/config" "$HOME/.gemini/antigravity-cli"
           test ! -e "$HOME/.claude-self-reflect/csr-companion/bridge.toml"
           "$binary" companion bridge on </dev/null
           test -s "$HOME/.claude-self-reflect/csr-companion/bridge.toml"

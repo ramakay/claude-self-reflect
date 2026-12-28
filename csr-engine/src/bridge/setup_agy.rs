@@ -473,7 +473,7 @@ mod tests {
     #[test]
     fn local_memory_off_removes_only_its_block_or_restores_bridge() {
         let home = tempfile::tempdir().unwrap();
-        let binary = std::env::current_exe().unwrap();
+        let binary = std::env::current_exe().unwrap().canonicalize().unwrap();
         assert!(install_memory_into(home.path(), &binary).unwrap());
         assert!(remove_memory_from(home.path()).unwrap());
         let path = hooks_file(home.path());

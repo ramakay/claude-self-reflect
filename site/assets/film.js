@@ -70,7 +70,7 @@
         const i = rows.findIndex((row) => row.includes('-->'));
         if (i < 0) return [];
         const [start, end] = rows[i].split('-->').map((x) => seconds(x.trim().split(/\s/)[0]));
-        const text = rows.slice(i + 1).join(' ').replace(/<[^>]+>/g, '').trim();
+        const text = rows.slice(i + 1).join(' ').split('<').map((x, n) => (n ? x.slice(x.indexOf('>') + 1) : x)).join('').trim();
         return text && end > start ? [{ start, end, text }] : [];
       });
     } catch { return []; }
