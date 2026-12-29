@@ -5,7 +5,7 @@
   <img src="docs-site/public/images/readme/hero-light.webp" alt="Agents, Prepared not Prompted. A network cable is out of its socket. An invented question about refunds still gets its answer, with the network off.">
 </picture></a></p>
 
-Claude Code, Codex and agy find what you decided, and why, in their own past sessions.
+Claude Code, Codex and agy find what you decided, and why, in their own past sessions and in each other's.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ramakay/claude-self-reflect/main/scripts/install.sh | sh
@@ -13,13 +13,37 @@ curl -fsSL https://raw.githubusercontent.com/ramakay/claude-self-reflect/main/sc
 
 [![npm](https://img.shields.io/npm/v/claude-self-reflect?label=npm&color=fe6e3e&labelColor=262421)](https://www.npmjs.com/package/claude-self-reflect) [![Release](https://img.shields.io/github/v/release/ramakay/claude-self-reflect?label=release&color=fe6e3e&labelColor=262421)](https://github.com/ramakay/claude-self-reflect/releases/latest) [![MIT](https://img.shields.io/badge/License-MIT-fe6e3e?labelColor=262421)](LICENSE)
 
-**[Watch the film](https://ramakay.github.io/claude-self-reflect/)** · [Install](#install) · [Benchmark](#benchmark) · [Companion](#companion) · [New in 10.1.6](#new-in-1016) · [Docs](https://ramakay.github.io/claude-self-reflect/docs/)
+**[Watch the film](https://ramakay.github.io/claude-self-reflect/)** · [Three agents](#three-agents-one-memory) · [Local recall](#local-recall) · [Install](#install) · [Benchmark](#benchmark) · [Companion](#companion) · [New in 10.1.6](#new-in-1016) · [Docs](https://ramakay.github.io/claude-self-reflect/docs/)
+
+## Three agents, one memory
+
+<p><a href="https://ramakay.github.io/claude-self-reflect/#agents"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs-site/public/images/readme/agents-dark.webp">
+  <img src="docs-site/public/images/readme/agents-light.webp" alt="Claude Code, Codex and agy are each plugged into the same database, which carries the Rust logo. A rubber duck sits on top. Three agents, one memory: what one of them learned, the others can find. The memory stays on your machine.">
+</picture></a></p>
+
+A decision you made in Claude Code turns up when you ask Codex, and the other way round.
+
+| | Claude Code | Codex | agy |
+|---|:---:|:---:|:---:|
+| Finds past sessions | on | on | on |
+| Past work in your prompt | on | on | on |
+| Recap at the start | on | on | on |
+| Checks decisions with git | on | on | on |
+| Notes between agents | with the Bridge | with the Bridge | with the Bridge |
+| Help with a compaction | on | with the Bridge | not yet |
+
+## Local recall
+
+Import, index and search run on your machine, in one Rust binary with SQLite inside. No account, no Docker, no database server. The search models download once, 360 MB to 1.65 GB. After that, search works with the network off: [we tested it that way](https://ramakay.github.io/claude-self-reflect/docs/#/docs/privacy#how-we-tested-search-offline).
+
+**What is not local:** your agent's own model reads what the search hands it. A few helpers, such as briefings and what-if questions, also ask a model, and some are on by default. [Every remote call, and how to turn it off](https://ramakay.github.io/claude-self-reflect/docs/#/docs/privacy).
 
 ## The tour
 
 | On the site | In one line |
 |---|---|
-| [Pull the cable](https://ramakay.github.io/claude-self-reflect/#offline) | Import, index and search run on your machine, in one Rust binary. Models download once. |
+| [Pull the cable](https://ramakay.github.io/claude-self-reflect/#offline) | It still finds the answer. |
 | [The right answer first](https://ramakay.github.io/claude-self-reflect/#research) | On 442 of 676 public questions. |
 | [It keeps the conversation](https://ramakay.github.io/claude-self-reflect/#keep) | A stored copy still answers after Claude Code deletes its file. |
 | [Compact at a pause](https://ramakay.github.io/claude-self-reflect/#compaction) | In Claude Code and Codex, it waits for a pause and asks first by default. |
@@ -69,3 +93,5 @@ Search that finds the message, a picture panel, and recap, recall and edit track
 ---
 
 [Papers and open measurements](https://ramakay.github.io/claude-self-reflect/docs/#/docs/report-card#contribute-an-outside-measurement) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Issues](https://github.com/ramakay/claude-self-reflect/issues) · [README archive](docs/README-archive.md) · [MIT License](LICENSE)
+
+<sub>Self-Reflect is written in Rust. The Rust logo belongs to the [Rust Foundation](https://rustfoundation.org/policy/rust-trademark-policy/), CC BY, and implies no endorsement. Agent names and logos belong to their owners.</sub>
