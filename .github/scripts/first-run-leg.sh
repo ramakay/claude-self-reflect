@@ -2,12 +2,14 @@
 # first-run-leg.sh <curl|npm|npm-upgrade>
 # One clean install of the candidate, its checks, its uninstall, and an empty home for the next leg.
 # The legs share one Mac, because GitHub has few of them. Expects in $CANDIDATE the platform archive,
-# its checksums file and the npm package. It deletes agent settings: only a GitHub-hosted Mac may run it.
+# its checksums file and the npm package. It deletes agent settings: only a GitHub-hosted Mac or a throwaway
+# virtual Mac may run it.
 set -euo pipefail
 leg=$1
 UPGRADE_FROM=10.1.5   # two versions back
-[ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] ||
-  { echo "::error::this script deletes agent settings and runs only on a GitHub-hosted machine"; exit 1; }
+{ [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; } ||
+  { [ "${CSR_THROWAWAY_MAC:-}" = 1 ] && [ "$(id -un)" = admin ] && [ "$(sysctl -n kern.hv_vmm_present)" = 1 ]; } ||
+  { echo "::error::this script deletes agent settings and runs only on a GitHub-hosted or throwaway virtual Mac"; exit 1; }
 
 archive=csr-engine-aarch64-apple-darwin
 export CSR_TARBALL="$CANDIDATE/$archive.tar.gz" CSR_CHECKSUMS="$CANDIDATE/checksums-aarch64-apple-darwin.txt"

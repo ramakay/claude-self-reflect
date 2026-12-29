@@ -49,6 +49,10 @@ on:
         description: With dry_run, take the files of an earlier rehearsal, the way a tag run does. Proves that path without a release.
         type: boolean
         default: false
+      mac_sha256:
+        description: With dry_run, when GitHub has no Mac. The sha256 of the Mac archive on branch mac-file/<commit>, built and install-tested on the maintainer's Mac.
+        type: string
+        default: ''
 
 # Serialize releases so two runs for the same tag cannot interleave around the
 # tag claim. This is defence in depth only — the atomic ref POST in the
@@ -73,6 +77,8 @@ jobs:
       npm_tag: ${{ steps.plan.outputs.npm_tag }}
       rehearsal_run: ${{ steps.plan.outputs.rehearsal_run }}
       tests_run: ${{ steps.plan.outputs.tests_run }}
+      targets: ${{ steps.plan.outputs.targets }}
+      mac_sha256: ${{ steps.plan.outputs.mac_sha256 }}
     steps:
       - uses: actions/checkout@v7
         timeout-minutes: 5
@@ -84,6 +90,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           DRY_RUN: ${{ inputs.dry_run }}
           PROMOTE: ${{ inputs.promote }}
+          MAC_SHA256: ${{ inputs.mac_sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -173,6 +180,22 @@ jobs:
               exit 1
             fi
           fi
+          # macos-14 arm64 was retired 2026-11-02 (actions/runner-images#13518). ubuntu-24.04 is pinned,
+          # not ubuntu-latest: that label moves to 26.04 (actions/runner-images#14748) and would raise
+          # the glibc floor. Matches the arm leg.
+          targets='[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-24.04"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm"}]'
+          mac_sha=
+          if [ -n "${MAC_SHA256:-}" ]; then
+            if [ "$publish" = true ] || [ "${PROMOTE:-false}" = true ]; then
+              echo "::error::mac_sha256 belongs to a building rehearsal only."
+              exit 1
+            fi
+            [[ "$MAC_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::mac_sha256 is not a sha256."; exit 1; }
+            mac_sha=$MAC_SHA256
+            files_plan="build Linux; the Mac file ${mac_sha} comes from the maintainer's Mac"
+          else
+            targets=$(jq -c '[{"target":"aarch64-apple-darwin","os":"macos-15"}] + .' <<< "$targets")
+          fi
           if [ "$publish" = false ]; then
             test_plan="none here, the pull request's CI runs them"
           elif [ -n "$tests_run" ]; then
@@ -187,6 +210,8 @@ jobs:
             echo "npm_tag=${npm_tag}"
             echo "rehearsal_run=${rehearsal_run}"
             echo "tests_run=${tests_run}"
+            echo "targets=${targets}"
+            echo "mac_sha256=${mac_sha}"
           } >> "$GITHUB_OUTPUT"
           {
             echo "### Release plan"
@@ -220,22 +245,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # macos-14 arm64 was retired 2026-11-02 (actions/runner-images#13518).
-          - target: aarch64-apple-darwin
-            os: macos-15
-            artifact: csr-engine-aarch64-apple-darwin.tar.gz
-          # Pinned, not ubuntu-latest: that label moves to 26.04 in November 2026
-          # (actions/runner-images#14748) and would raise the glibc floor. Matches the arm leg.
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
-            artifact: csr-engine-x86_64-unknown-linux-gnu.tar.gz
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-            artifact: csr-engine-aarch64-unknown-linux-gnu.tar.gz
+        include: ${{ fromJSON(needs.plan.outputs.targets) }}
 
     env:
-      ARTIFACT: ${{ matrix.artifact }}
+      ARTIFACT: csr-engine-${{ matrix.target }}.tar.gz
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
@@ -290,8 +303,45 @@ jobs:
         with:
           name: release-binary-${{ matrix.target }}
           path: |
-            ${{ matrix.artifact }}
+            csr-engine-${{ matrix.target }}.tar.gz
             checksums-${{ matrix.target }}.txt
+
+  # Only when GitHub has no Mac: the archive that the maintainer's Mac built from this very commit and
+  # installed three ways on a throwaway macOS 15. The hash comes with the dispatch, not with the branch.
+  mac-file:
+    needs: plan
+    if: needs.plan.outputs.mac_sha256 != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ARCHIVE: csr-engine-aarch64-apple-darwin.tar.gz
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 5
+        with:
+          ref: refs/heads/mac-file/${{ github.sha }}
+          persist-credentials: false
+      - name: Check the file against the dispatched hash and this commit
+        env:
+          WANT: ${{ needs.plan.outputs.mac_sha256 }}
+        run: |
+          set -euo pipefail
+          [ "$(cat commit)" = "$GITHUB_SHA" ] || { echo "::error::built from $(cat commit), not from ${GITHUB_SHA}"; exit 1; }
+          echo "${WANT}  ${ARCHIVE}" > checksums-aarch64-apple-darwin.txt
+          shasum -a 256 -c checksums-aarch64-apple-darwin.txt
+          echo "== install test on the maintainer's Mac"
+          cat install.log
+          for leg in curl npm npm-upgrade; do
+            grep -Fxq "${leg}: passed" install.log || { echo "::error::no pass for ${leg}"; exit 1; }
+          done
+          grep -Fxq "archive ${WANT}" install.log || { echo "::error::the install test used another archive"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-binary-aarch64-apple-darwin
+          path: |
+            csr-engine-aarch64-apple-darwin.tar.gz
+            checksums-aarch64-apple-darwin.txt
+          if-no-files-found: error
 
   package-npm:
     needs: [plan, test]
@@ -325,7 +375,7 @@ jobs:
   install:
     needs: [plan, build, package-npm]
     if: >-
-      ${{ !cancelled() && needs.plan.outputs.publish == 'false' &&
+      ${{ !cancelled() && needs.plan.outputs.publish == 'false' && needs.plan.outputs.mac_sha256 == '' &&
           needs.build.result == 'success' && needs.package-npm.result == 'success' }}
     uses: ./.github/workflows/first-run-legs.yml
     permissions:
@@ -333,9 +383,10 @@ jobs:
 
   # Rehearsal only: gather what a release would upload and stop.
   rehearsal-summary:
-    needs: [plan, build, package-npm]
+    needs: [plan, build, mac-file, package-npm]
     if: >-
       ${{ !cancelled() && needs.plan.result == 'success' &&
+          (needs.mac-file.result == 'success' || needs.mac-file.result == 'skipped') &&
           (needs.build.result == 'success' ||
            (needs.build.result == 'skipped' && needs.plan.outputs.rehearsal_run != '')) &&
           needs.package-npm.result == 'success' &&
