@@ -11,9 +11,9 @@ Claude Code, Codex and agy find what you decided, and why, in their own past ses
 curl -fsSL https://raw.githubusercontent.com/ramakay/claude-self-reflect/main/scripts/install.sh | sh
 ```
 
-[![npm](https://img.shields.io/npm/v/claude-self-reflect?label=npm&color=fe6e3e&labelColor=262421)](https://www.npmjs.com/package/claude-self-reflect) [![Release](https://img.shields.io/github/v/release/ramakay/claude-self-reflect?label=release&color=fe6e3e&labelColor=262421)](https://github.com/ramakay/claude-self-reflect/releases/latest) [![MIT](https://img.shields.io/badge/License-MIT-fe6e3e?labelColor=262421)](LICENSE)
+[![npm version](https://img.shields.io/npm/v/claude-self-reflect?label=npm&color=fe6e3e&labelColor=262421)](https://www.npmjs.com/package/claude-self-reflect) [![npm downloads a month](https://img.shields.io/npm/dm/claude-self-reflect?label=downloads&color=fe6e3e&labelColor=262421)](https://www.npmjs.com/package/claude-self-reflect) [![Release](https://img.shields.io/github/v/release/ramakay/claude-self-reflect?label=release&color=fe6e3e&labelColor=262421)](https://github.com/ramakay/claude-self-reflect/releases/latest) [![Written in Rust](https://img.shields.io/badge/written_in-Rust-fe6e3e?logo=rust&logoColor=white&labelColor=262421)](https://github.com/ramakay/claude-self-reflect/tree/main/csr-engine) [![MCP server](https://img.shields.io/badge/MCP-server-fe6e3e?labelColor=262421)](https://modelcontextprotocol.io/) [![Local search](https://img.shields.io/badge/search-local-fe6e3e?labelColor=262421)](#local-recall) [![MIT](https://img.shields.io/badge/license-MIT-fe6e3e?labelColor=262421)](LICENSE) [![GitHub stars](https://img.shields.io/github/stars/ramakay/claude-self-reflect?style=flat&label=stars&color=fe6e3e&labelColor=262421)](https://github.com/ramakay/claude-self-reflect)
 
-**[Watch the film](https://ramakay.github.io/claude-self-reflect/)** · [Three agents](#three-agents-one-memory) · [Local recall](#local-recall) · [Install](#install) · [Benchmark](#benchmark) · [Companion](#companion) · [New in 10.1.6](#new-in-1016) · [Docs](https://ramakay.github.io/claude-self-reflect/docs/)
+**[Watch the film](https://ramakay.github.io/claude-self-reflect/)** · [Three agents](#three-agents-one-memory) · [See it work](#see-it-work) · [Local recall](#local-recall) · [Install](#install) · [Benchmark](#benchmark) · [Companion](#companion) · [New in 10.1.6](#new-in-1016) · [Docs](https://ramakay.github.io/claude-self-reflect/docs/)
 
 ## Three agents, one memory
 
@@ -38,6 +38,17 @@ A decision you made in Claude Code turns up when you ask Codex, and the other wa
 Import, index and search run on your machine, in one Rust binary with SQLite inside. No account, no Docker, no database server. The search models download once, 360 MB to 1.65 GB. After that, search works with the network off: [we tested it that way](https://ramakay.github.io/claude-self-reflect/docs/#/docs/privacy#how-we-tested-search-offline).
 
 **What is not local:** your agent's own model reads what the search hands it. A few helpers, such as briefings and what-if questions, also ask a model, and some are on by default. [Every remote call, and how to turn it off](https://ramakay.github.io/claude-self-reflect/docs/#/docs/privacy).
+
+## See it work
+
+<p><picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs-site/public/images/readme/loop-still-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs-site/public/images/readme/loop-still-light.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs-site/public/images/readme/loop-dark.webp">
+  <img src="docs-site/public/images/readme/loop-light.webp" alt="A 15-second loop with an invented example. In Claude Code someone asks why refund retries stop at five. Self-Reflect finds the reason in a past Codex session: the payment provider blocks the sixth. In the panel beside it, a click opens a dream, Ask sends its question to the agent, and the Bridge page shows three agents at work.">
+</picture></p>
+
+You ask in plain words. The answer can come from another agent's session. In the panel, a dream's question goes to your agent with one press.
 
 ## The tour
 
@@ -71,7 +82,16 @@ Use the command above, or `npm install -g claude-self-reflect` and `claude-self-
 2. Restart your agent. In Codex, approve the hooks in `/hooks`.
 3. Ask: "What did we decide last week, and why? Show me the original turn."
 
-Apple silicon Macs, Linux and WSL2. [Downloads and platforms](https://ramakay.github.io/claude-self-reflect/docs/#/docs/installation) · [Upgrade](https://ramakay.github.io/claude-self-reflect/docs/#/docs/upgrading) · [Commands](https://ramakay.github.io/claude-self-reflect/docs/#/docs/cli) · [Off switches](https://ramakay.github.io/claude-self-reflect/docs/#/docs/configuration#switch-off-an-automatic-feature) · [What leaves your machine](https://ramakay.github.io/claude-self-reflect/docs/#/docs/privacy) · [Uninstall](https://ramakay.github.io/claude-self-reflect/docs/#/docs/installation#preview-removal)
+| Platform | |
+|---|---|
+| macOS, Apple silicon | ready-made binary |
+| Linux x86_64 and WSL2 | ready-made binary |
+| Linux ARM64 | ready-made binary |
+| macOS, Intel | not supported |
+
+To remove it, look first with `csr-engine uninstall --dry-run`. Your history stays unless you ask to purge it.
+
+[Downloads and platforms](https://ramakay.github.io/claude-self-reflect/docs/#/docs/installation) · [Upgrade](https://ramakay.github.io/claude-self-reflect/docs/#/docs/upgrading) · [Commands](https://ramakay.github.io/claude-self-reflect/docs/#/docs/cli) · [Off switches](https://ramakay.github.io/claude-self-reflect/docs/#/docs/configuration#switch-off-an-automatic-feature) · [What leaves your machine](https://ramakay.github.io/claude-self-reflect/docs/#/docs/privacy) · [Uninstall](https://ramakay.github.io/claude-self-reflect/docs/#/docs/installation#preview-removal)
 
 ## Companion
 
@@ -90,8 +110,15 @@ Where the work stands, This session, Context, Agents, Dreams, Bridge overview, B
 
 Search that finds the message, a picture panel, and recap, recall and edit tracking for Codex and agy. [What's new](https://ramakay.github.io/claude-self-reflect/docs/#/docs/whats-new) · [Changelog](CHANGELOG.md)
 
+## Papers and help wanted
+
+- **Similarity Drowns Intent** (2026): [PDF](docs/plans/annaswamy-2026-similarity-drowns-intent.pdf). How to find why a change was made.
+- **Evaluating a System That Records Its Own Sessions** (2026): [PDF](docs/plans/annaswamy-2026-evaluating-self-recording-agents.pdf)
+
+The papers study one person's history. [Try it on yours](https://ramakay.github.io/claude-self-reflect/docs/#/docs/report-card#contribute-an-outside-measurement), or open an [issue](https://github.com/ramakay/claude-self-reflect/issues) or a [discussion](https://github.com/ramakay/claude-self-reflect/discussions).
+
 ---
 
-[Papers and open measurements](https://ramakay.github.io/claude-self-reflect/docs/#/docs/report-card#contribute-an-outside-measurement) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Issues](https://github.com/ramakay/claude-self-reflect/issues) · [README archive](docs/README-archive.md) · [MIT License](LICENSE)
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Issues](https://github.com/ramakay/claude-self-reflect/issues) · [README archive](docs/README-archive.md) · [MIT License](LICENSE)
 
 <sub>Self-Reflect is written in Rust. The Rust logo belongs to the [Rust Foundation](https://rustfoundation.org/policy/rust-trademark-policy/), CC BY, and implies no endorsement. Agent names and logos belong to their owners.</sub>
