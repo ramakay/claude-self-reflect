@@ -48,7 +48,7 @@ Import, index and search run on your machine, in one Rust binary with SQLite ins
   <img src="docs-site/public/images/readme/loop-light.webp" alt="A 15-second loop with an invented example. In Claude Code someone asks why refund retries stop at five. Self-Reflect finds the reason in a past Codex session: the payment provider blocks the sixth. In the panel beside it, a click opens a dream, Ask sends its question to the agent, and the Bridge page shows three agents at work.">
 </picture></p>
 
-You ask in plain words. The answer can come from another agent's session. In the panel, a dream's question goes to your agent with one press.
+You ask in plain words. The answer can come from another agent's session. In the panel, a dream's question goes to your agent after five seconds or with one press, and the answer comes back.
 
 ## The tour
 
@@ -57,10 +57,10 @@ You ask in plain words. The answer can come from another agent's session. In the
 | [Pull the cable](https://ramakay.github.io/claude-self-reflect/#offline) | It still finds the answer. |
 | [The right answer first](https://ramakay.github.io/claude-self-reflect/#research) | On 442 of 676 public questions. |
 | [It keeps the conversation](https://ramakay.github.io/claude-self-reflect/#keep) | A stored copy still answers after Claude Code deletes its file. |
-| [Compact at a pause](https://ramakay.github.io/claude-self-reflect/#compaction) | In Claude Code and Codex, it waits for a pause and asks first by default. |
+| [Auto compact](https://ramakay.github.io/claude-self-reflect/#compaction) | In Claude Code and Codex, it waits for a pause and asks first by default. |
 | [Every message, searched](https://ramakay.github.io/claude-self-reflect/#search) | Your words, the agent's, its thinking, tool calls and output. |
 | [Checked against your code](https://ramakay.github.io/claude-self-reflect/#check) | A result names the commit that changed the code since. |
-| [One team](https://ramakay.github.io/claude-self-reflect/#team) | Sessions in one repository share a room, the Bridge. |
+| [One team](https://ramakay.github.io/claude-self-reflect/#team) | Sessions in one repository share a room, the Bridge. A load balancer picks the model for each job from the ones you list. |
 | [What each agent gets](https://ramakay.github.io/claude-self-reflect/#agents) | A table for each. |
 | [What can cost you](https://ramakay.github.io/claude-self-reflect/#cost) | Search calls no paid model. A few helpers do. |
 | [What it needs](https://ramakay.github.io/claude-self-reflect/#footprint) | Memory and disk, measured. |
@@ -100,11 +100,30 @@ To remove it, look first with `csr-engine uninstall --dry-run`. Your history sta
   <img src="docs-site/public/images/readme/companion-light.webp" alt="The Companion's Home page with invented data: the Bridge, the week of each plan, a waiting what-if question and the Duck.">
 </picture></a></p>
 
-<details><summary>Every card</summary>
+A panel beside your agent, in [herdr](https://herdr.dev).
 
-Where the work stands, This session, Context, Agents, Dreams, Bridge overview, Bridge, Derived goals, Monologue, Changes, What confused the agent (or Same page?), Should be a skill / memory / tool, Lost and found, and CSR performance. [The pane guide](https://ramakay.github.io/claude-self-reflect/docs/#/docs/companion)
+<p align="center"><img src="docs-site/public/images/readme/duck.webp" width="520" alt="An illustration: the Duck, a white clay duck with an orange bill, carries a blank note from a cloud to a small machine with a slot."></p>
+
+| In the panel | What it does for you |
+|---|---|
+| **Threads** | Your session as a story. Quiet requests come back in Lost and found. |
+| **Dreams** | While your agent works, a model asks one "What if" question about it. |
+| **The Duck** | Takes the dream to Claude Code or Codex and brings back the answer. It counts how many were accepted. |
+| **Same page?** | Names what your agent missed. |
+| **Skills** | Finds what you keep asking for, with a draft to copy. |
+| **Derived goals** | Say what the work is for. Your agents get it. |
+| **Auto compact** | Waits for a pause, then asks. The old turns stay readable. |
+| **Usage** | Which plan runs out first, this week and in the next 5 hours. |
+| **API credit** | What is left and how long it lasts, once you set it up. |
+| **Bridge** | The team, its lead and the load balancer. |
+
+<details><summary>Every card, by name</summary>
+
+Where the work stands, This session, Context, Agents, Dreams, Bridge overview, Bridge, Derived goals, Monologue, Changes, What confused the agent (or Same page?), Should be a skill / memory / tool, Lost and found, and CSR performance.
 
 </details>
+
+[Every page](https://ramakay.github.io/claude-self-reflect/#companion) · [The pane guide](https://ramakay.github.io/claude-self-reflect/docs/#/docs/companion)
 
 ## New in 10.1.6
 

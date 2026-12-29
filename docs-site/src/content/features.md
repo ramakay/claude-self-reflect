@@ -78,7 +78,7 @@ Each feature in one line, with the page that explains it.
 - [Setup works with Codex alone](#/docs/installation).
 - [Codex and agy get recall without the Bridge](#/docs/installation).
 - [See the week's meters](#/docs/companion) for Claude, Codex and agy.
-- [A forecast says where your week will end](#/docs/companion#the-pages), and which agent has room for work now.
+- [A forecast says which plan runs out first](#/docs/companion#the-pages), this week and in the next 5 hours.
 - [Turn on nightly backups](#/docs/configuration). The daemon checks each one before it replaces the last.
 - [Uninstall shows its plan](#/docs/installation) before it removes anything.
 - [Status fits on one line, or in your menu bar](#/docs/cli).

@@ -41,7 +41,7 @@ Home shows what needs you first. A line on top says when the background service 
 | Card | What it tells you |
 |---|---|
 | **Bridge** | Who works in the room, and the question that waits for you |
-| **Usage** | Where the week ends for each plan, and which agent has room for work now |
+| **Usage** | Which plan runs out first, and which model gets the next calls once you list your models |
 | **Dreams** | The newest "what if" question, with four answers |
 | **Duck** | Whether the newest dream goes to your agent by itself, and what the agent said of the last ones |
 | **Derived goals** | The goals of this repository. Accept one with its circle. A new session with no goals shows **Last time here** in this place |
@@ -63,7 +63,7 @@ The session as a story, newest first. Each row starts with one word, such as ask
 
 One "what if" question at a time, with what it rests on. Answer it with **Helpful**, **Considered**, **Not relevant** or **Ask**. For a few seconds, **Undo** or `u` takes an answer back. [How the Companion thinks](#/docs/how-the-companion-thinks) says where the questions come from.
 
-![The Dreams page with invented data: the question What if a sixth retry reaches the provider, four answers, and the evidence under it](images/pane/panel-dreams.webp)
+![The Dreams page with invented data: the question What if a sixth retry reaches the provider, four answers, the reason under it, and the last 30 days in this project: Agent accepted 6 of 14 (43%)](images/pane/panel-dreams.webp)
 
 ### Usage
 
@@ -75,7 +75,7 @@ One "what if" question at a time, with what it rests on. Answer it with **Helpfu
 
 A reading older than an hour keeps its number and shows its age. It gets no forecast and no advice. A plan that was never read says **No reading yet**.
 
-![The Usage page with invented data: at this pace Codex runs out Monday 8:40 am and resets Thursday; one lane each for Claude, Codex, Gemini and Claude in Antigravity; and which agent to use now](images/pane/panel-usage.webp)
+![The Usage page with invented data: at this pace Claude's 5-hour limit runs out 12:19 pm and Codex Mon 8:40 am; the model for calls; a week lane each for Claude, Codex, Gemini and Antigravity; the next 5 hours; and the API credit, $32.30 left of $50](images/pane/panel-usage.webp)
 
 ### Bridge
 
@@ -86,6 +86,10 @@ A reading older than an hour keeps its number and shows its age. It gets no fore
 - **Copy invite** copies the steps for another agent to join. [Invite a teammate](#/docs/bridge#invite-a-teammate) has the rest.
 
 If the Bridge is off, the page says so and has the button to turn it on.
+
+### Skills
+
+Something you keep asking for may belong in a skill, a memory, a hook, a rule or a tool. Skills shows it with the turns it comes from, and writes a draft. You copy the draft and save it yourself. It is a model's reading and comes with the what-if questions.
 
 ### More
 

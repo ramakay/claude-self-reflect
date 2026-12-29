@@ -78,8 +78,8 @@
 .fold { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; font: inherit; letter-spacing: inherit; color: inherit; text-align: left; }
 .fold::after { content: "+"; font: 400 28px/1 var(--sans); color: var(--accent-text); }
 .fold[aria-expanded="true"]::after { content: "\2212"; }
-.group[data-closed] ul { display: none; }
-@media print { .group[data-closed] ul { display: block; } }
+.group[data-closed] :is(ul, .group-more) { display: none; }
+@media print { .group[data-closed] :is(ul, .group-more) { display: block; } }
 
 /* Without scripts these two buttons do nothing, so they are not shown. */
 @media (scripting: none) { .menu-btn, .theme-btn { display: none; } }
