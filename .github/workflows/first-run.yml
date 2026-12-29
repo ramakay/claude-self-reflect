@@ -80,6 +80,7 @@ jobs:
         path: [curl, npm, upgrade]
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
         with:
           sparse-checkout: .github/first-run
       - name: Environment

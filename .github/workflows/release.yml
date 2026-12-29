@@ -42,9 +42,17 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Rehearse only. Test, build and package every target, then stop before any release or publish.
+        description: Rehearse only. Build and package every target, install the Mac file, then stop before any release or publish. The pull request's CI runs the tests.
         type: boolean
         default: true
+      promote:
+        description: With dry_run, take the files of an earlier rehearsal, the way a tag run does. Proves that path without a release.
+        type: boolean
+        default: false
+      mac_sha256:
+        description: With dry_run, when GitHub has no Mac. The sha256 of the Mac archive on branch mac-file/<commit>, built and install-tested on the maintainer's Mac.
+        type: string
+        default: ''
 
 # Serialize releases so two runs for the same tag cannot interleave around the
 # tag claim. This is defence in depth only — the atomic ref POST in the
@@ -68,8 +76,12 @@ jobs:
       prerelease: ${{ steps.plan.outputs.prerelease }}
       npm_tag: ${{ steps.plan.outputs.npm_tag }}
       rehearsal_run: ${{ steps.plan.outputs.rehearsal_run }}
+      tests_run: ${{ steps.plan.outputs.tests_run }}
+      targets: ${{ steps.plan.outputs.targets }}
+      mac_sha256: ${{ steps.plan.outputs.mac_sha256 }}
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
       - name: Decide what this run may do
         id: plan
         env:
@@ -77,6 +89,8 @@ jobs:
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
           DRY_RUN: ${{ inputs.dry_run }}
+          PROMOTE: ${{ inputs.promote }}
+          MAC_SHA256: ${{ inputs.mac_sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -104,55 +118,90 @@ jobs:
             *) prerelease=false; npm_tag=latest ;;
           esac
 
-          tree=$(git rev-parse 'HEAD^{tree}')
+          # The program tree: every file but the docs, so a docs commit keeps its rehearsal.
+          program_tree() {
+            git ls-tree -r "$1" |
+              grep -Ev $'\t(README\\.md|CHANGELOG\\.md|docs/.*|docs-site/.*|site/.*)$' |
+              git hash-object --stdin
+          }
+          tree=$(program_tree HEAD)
+          # Prints "<rehearsal run> <CI run> <commit>" of the newest green rehearsal of this program
+          # tree that still holds all three platform files. The CI run is "-" when that commit has no
+          # green CI run. A rehearsal that itself took another run's files holds none, so it is passed over.
           find_rehearsal() {
-            local cutoff now candidates run_id attempt sha candidate_tree completed
+            local cutoff candidates run_id sha candidate_tree files ci
             cutoff=$(date -u -d '7 days ago' +%FT%TZ) || return 1
-            now=$(date -u +%FT%TZ) || return 1
             candidates=$(gh api --method GET --paginate \
               "repos/${GITHUB_REPOSITORY}/actions/workflows/release.yml/runs" \
               -f event=workflow_dispatch -f status=success -F per_page=100 |
               jq -r --arg repo "$GITHUB_REPOSITORY" --arg cutoff "$cutoff" '
                 .workflow_runs[]
                 | select(.event == "workflow_dispatch" and .conclusion == "success"
-                    and .head_repository.full_name == $repo and .updated_at >= $cutoff)
-                | [.id, .run_attempt, .head_sha] | @tsv
+                    and .head_repository.full_name == $repo and .created_at >= $cutoff)
+                | [.id, .head_sha] | @tsv
               ') || return 1
-            while IFS=$'\t' read -r run_id attempt sha; do
+            while IFS=$'\t' read -r run_id sha; do
               [ -n "$run_id" ] || continue
-              candidate_tree=$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${sha}" \
-                --jq '.tree.sha') || return 1
+              git fetch --quiet --depth=1 --filter=blob:none origin "$sha" </dev/null || continue
+              candidate_tree=$(program_tree "$sha") || return 1
               [ "$tree" = "$candidate_tree" ] || continue
-              # The summary is the terminal rehearsal job. Use its actual finish
-              # time in this attempt, since a run's updated_at can change later.
-              completed=$(gh api --paginate \
-                "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/attempts/${attempt}/jobs?per_page=100" |
-                jq -r --arg cutoff "$cutoff" --arg now "$now" '
-                  .jobs[]
-                  | select(.name == "rehearsal-summary" and .conclusion == "success"
-                      and .completed_at >= $cutoff and .completed_at <= $now)
-                  | .completed_at
-                ') || return 1
-              if [ -n "$completed" ]; then
-                printf '%s\n' "$run_id"
-                return 0
-              fi
+              files=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/artifacts?per_page=100" --jq '
+                [.artifacts[] | select(.expired == false) | .name
+                 | select(. == "release-binary-aarch64-apple-darwin"
+                       or . == "release-binary-x86_64-unknown-linux-gnu"
+                       or . == "release-binary-aarch64-unknown-linux-gnu")] | unique | length' </dev/null) || return 1
+              [ "$files" = 3 ] || continue
+              ci=$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs" \
+                -f head_sha="$sha" -f event=pull_request -f status=success \
+                --jq '[.workflow_runs[] | select(.conclusion == "success") | .id][0] // "-"' </dev/null) || return 1
+              printf '%s %s %s\n' "$run_id" "$ci" "$sha"
+              return 0
             done <<< "$candidates"
             return 0
           }
 
           rehearsal_run=
-          if [[ "$EVENT" == push && "$REF" == refs/tags/v* ]]; then
-            if ! rehearsal_run=$(find_rehearsal); then
-              echo "::warning::Rehearsal lookup failed. Running the full tests."
-              rehearsal_run=
+          tests_run=
+          from=
+          files_plan="build"
+          if [[ "$EVENT" == push && "$REF" == refs/tags/v* ]] || [ "${PROMOTE:-false}" = true ]; then
+            found=
+            if ! found=$(find_rehearsal); then
+              echo "::warning::Rehearsal lookup failed. Testing and building again."
+              found=
             fi
-            test_plan="run (no qualifying rehearsal found)"
-            if [ -n "$rehearsal_run" ]; then
-              test_plan="reuse rehearsal #${rehearsal_run}"
+            files_plan="build (no green rehearsal of this program tree)"
+            if [ -n "$found" ]; then
+              read -r rehearsal_run tests_run from <<< "$found"
+              [ "$tests_run" != - ] || tests_run=
+              files_plan="take the files of rehearsal #${rehearsal_run} (${from})"
+            elif [ "$publish" = false ]; then
+              echo "::error::promote needs a green rehearsal of this program tree, and there is none."
+              exit 1
             fi
+          fi
+          # macos-14 arm64 was retired 2026-11-02 (actions/runner-images#13518). ubuntu-24.04 is pinned,
+          # not ubuntu-latest: that label moves to 26.04 (actions/runner-images#14748) and would raise
+          # the glibc floor. Matches the arm leg.
+          targets='[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-24.04"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm"}]'
+          mac_sha=
+          if [ -n "${MAC_SHA256:-}" ]; then
+            if [ "$publish" = true ] || [ "${PROMOTE:-false}" = true ]; then
+              echo "::error::mac_sha256 belongs to a building rehearsal only."
+              exit 1
+            fi
+            [[ "$MAC_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::mac_sha256 is not a sha256."; exit 1; }
+            mac_sha=$MAC_SHA256
+            files_plan="build Linux; the Mac file ${mac_sha} comes from the maintainer's Mac"
           else
-            test_plan="run (reuse applies only to v* tag pushes)"
+            targets=$(jq -c '[{"target":"aarch64-apple-darwin","os":"macos-15"}] + .' <<< "$targets")
+          fi
+          if [ "$publish" = false ]; then
+            test_plan="none here, the pull request's CI runs them"
+          elif [ -n "$tests_run" ]; then
+            test_plan="passed in CI run #${tests_run} on ${from}"
+          else
+            test_plan="run"
           fi
           {
             echo "publish=${publish}"
@@ -160,6 +209,9 @@ jobs:
             echo "prerelease=${prerelease}"
             echo "npm_tag=${npm_tag}"
             echo "rehearsal_run=${rehearsal_run}"
+            echo "tests_run=${tests_run}"
+            echo "targets=${targets}"
+            echo "mac_sha256=${mac_sha}"
           } >> "$GITHUB_OUTPUT"
           {
             echo "### Release plan"
@@ -167,50 +219,41 @@ jobs:
             echo "- version: ${pkg} (prerelease: ${prerelease}, npm dist-tag: ${npm_tag})"
             echo "- publish: ${publish}"
             echo "- tree: ${tree}"
+            echo "- files: ${files_plan}"
             echo "- tests: ${test_plan}"
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The same job CI runs on every pull request (fetch-depth 0 for the goldens'
   # commit, the gate profile, the per-target timeouts and TZ, the installer tests
   # and npm pack, the plugin job), called rather than copied so the two cannot drift.
+  # Only a publishing run needs it, and only when no green CI run stands behind its program tree.
   test:
     needs: plan
-    if: needs.plan.outputs.rehearsal_run == ''
+    if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.tests_run == ''
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
+      actions: read
 
   build:
     needs: [plan, test]
     if: >-
-      ${{ !cancelled() && needs.plan.result == 'success' &&
-          (needs.test.result == 'success' ||
-           (needs.test.result == 'skipped' && needs.plan.outputs.rehearsal_run != '')) }}
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.rehearsal_run == '' &&
+          (needs.test.result == 'success' || needs.test.result == 'skipped') }}
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # macos-14 arm64 was retired 2026-11-02 (actions/runner-images#13518).
-          - target: aarch64-apple-darwin
-            os: macos-15
-            artifact: csr-engine-aarch64-apple-darwin.tar.gz
-          # Pinned, not ubuntu-latest: that label moves to 26.04 in November 2026
-          # (actions/runner-images#14748) and would raise the glibc floor. Matches the arm leg.
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
-            artifact: csr-engine-x86_64-unknown-linux-gnu.tar.gz
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-            artifact: csr-engine-aarch64-unknown-linux-gnu.tar.gz
+        include: ${{ fromJSON(needs.plan.outputs.targets) }}
 
     env:
-      ARTIFACT: ${{ matrix.artifact }}
+      ARTIFACT: csr-engine-${{ matrix.target }}.tar.gz
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -260,18 +303,55 @@ jobs:
         with:
           name: release-binary-${{ matrix.target }}
           path: |
-            ${{ matrix.artifact }}
+            csr-engine-${{ matrix.target }}.tar.gz
             checksums-${{ matrix.target }}.txt
+
+  # Only when GitHub has no Mac: the archive that the maintainer's Mac built from this very commit and
+  # installed three ways on a throwaway macOS 15. The hash comes with the dispatch, not with the branch.
+  mac-file:
+    needs: plan
+    if: needs.plan.outputs.mac_sha256 != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ARCHIVE: csr-engine-aarch64-apple-darwin.tar.gz
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 5
+        with:
+          ref: refs/heads/mac-file/${{ github.sha }}
+          persist-credentials: false
+      - name: Check the file against the dispatched hash and this commit
+        env:
+          WANT: ${{ needs.plan.outputs.mac_sha256 }}
+        run: |
+          set -euo pipefail
+          [ "$(cat commit)" = "$GITHUB_SHA" ] || { echo "::error::built from $(cat commit), not from ${GITHUB_SHA}"; exit 1; }
+          echo "${WANT}  ${ARCHIVE}" > checksums-aarch64-apple-darwin.txt
+          shasum -a 256 -c checksums-aarch64-apple-darwin.txt
+          echo "== install test on the maintainer's Mac"
+          cat install.log
+          for leg in curl npm npm-upgrade; do
+            grep -Fxq "${leg}: passed" install.log || { echo "::error::no pass for ${leg}"; exit 1; }
+          done
+          grep -Fxq "archive ${WANT}" install.log || { echo "::error::the install test used another archive"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-binary-aarch64-apple-darwin
+          path: |
+            csr-engine-aarch64-apple-darwin.tar.gz
+            checksums-aarch64-apple-darwin.txt
+          if-no-files-found: error
 
   package-npm:
     needs: [plan, test]
     if: >-
       ${{ !cancelled() && needs.plan.result == 'success' &&
-          (needs.test.result == 'success' ||
-           (needs.test.result == 'skipped' && needs.plan.outputs.rehearsal_run != '')) }}
+          (needs.test.result == 'success' || needs.test.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -291,21 +371,40 @@ jobs:
           name: npm-package
           path: claude-self-reflect-*.tgz
 
-  # Rehearsal only: gather what a release would upload and stop.
-  rehearsal-summary:
+  # Rehearsal only: install the very Mac file a tag run would publish, on one clean Mac.
+  install:
     needs: [plan, build, package-npm]
     if: >-
+      ${{ !cancelled() && needs.plan.outputs.publish == 'false' && needs.plan.outputs.mac_sha256 == '' &&
+          needs.build.result == 'success' && needs.package-npm.result == 'success' }}
+    uses: ./.github/workflows/first-run-legs.yml
+    permissions:
+      contents: read
+
+  # Rehearsal only: gather what a release would upload and stop.
+  rehearsal-summary:
+    needs: [plan, build, mac-file, package-npm]
+    if: >-
       ${{ !cancelled() && needs.plan.result == 'success' &&
-          needs.build.result == 'success' && needs.package-npm.result == 'success' &&
+          (needs.mac-file.result == 'success' || needs.mac-file.result == 'skipped') &&
+          (needs.build.result == 'success' ||
+           (needs.build.result == 'skipped' && needs.plan.outputs.rehearsal_run != '')) &&
+          needs.package-npm.result == 'success' &&
           needs.plan.outputs.publish == 'false' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
         with:
           ref: ${{ github.sha }}
       - uses: ./.github/actions/stage-release-assets
         with:
           version: ${{ needs.plan.outputs.version }}
+          rehearsal-run: ${{ needs.plan.outputs.rehearsal_run }}
+          token: ${{ github.token }}
       - name: List the release assets this run would publish
         working-directory: release-assets
         run: |
@@ -323,23 +422,29 @@ jobs:
     needs: [plan, build, package-npm]
     if: >-
       ${{ !cancelled() && needs.plan.result == 'success' &&
-          needs.build.result == 'success' && needs.package-npm.result == 'success' &&
+          (needs.build.result == 'success' ||
+           (needs.build.result == 'skipped' && needs.plan.outputs.rehearsal_run != '')) &&
+          needs.package-npm.result == 'success' &&
           needs.plan.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       release_id: ${{ steps.release.outputs.id }}
     steps:
       # Use the staging action and tag verifier from the commit being released.
       - uses: actions/checkout@v7
+        timeout-minutes: 5
         with:
           ref: ${{ github.sha }}
 
       - uses: ./.github/actions/stage-release-assets
         with:
           version: ${{ needs.plan.outputs.version }}
+          rehearsal-run: ${{ needs.plan.outputs.rehearsal_run }}
+          token: ${{ github.token }}
 
       - name: Resolve release tag
         id: tag
@@ -386,6 +491,7 @@ jobs:
       # Checked out only for .github/scripts/release-tag.sh, pinned to the same
       # commit as stage-release so the verifier matches the code being released.
       - uses: actions/checkout@v7
+        timeout-minutes: 5
         with:
           ref: ${{ github.sha }}
 
@@ -428,6 +534,7 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
       - uses: actions/setup-node@v7
         with:
           node-version: 24

@@ -281,13 +281,19 @@ def run_fixture(root, runner_home, engine, native_codex):
     print("Native Codex verified candidate registration and returned both archived original turns exactly.")
 
 
+def throwaway_mac():
+    """The same rule as in first-run-leg.sh."""
+    virtual = subprocess.run(["sysctl", "-n", "kern.hv_vmm_present"], capture_output=True, text=True).stdout.strip()
+    return os.environ.get("CSR_THROWAWAY_MAC") == "1" and virtual == "1"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("engine", type=Path)
     parser.add_argument("native_codex", type=Path)
     args = parser.parse_args()
-    require(sys.platform == "darwin" and os.environ.get("GITHUB_ACTIONS") == "true",
-            "This native fixture runs on the ephemeral macOS GitHub Actions runner")
+    require(sys.platform == "darwin" and (os.environ.get("GITHUB_ACTIONS") == "true" or throwaway_mac()),
+            "This native fixture runs on a GitHub Actions Mac or a throwaway virtual Mac")
     require(args.engine.is_absolute() and args.native_codex.is_absolute(), "Use absolute executable paths")
     runner_home = Path.home().resolve(strict=True)
     runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
