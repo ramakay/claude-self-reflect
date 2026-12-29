@@ -82,6 +82,8 @@ Use the command above, or `npm install -g claude-self-reflect` and `claude-self-
 2. Restart your agent. In Codex, approve the hooks in `/hooks`.
 3. Ask: "What did we decide last week, and why? Show me the original turn."
 
+On Linux and WSL2, setup does not start the background service. Search works without it. To bring in new Codex and agy sessions and to check decisions with git, leave `csr-engine daemon` running.
+
 | Platform | |
 |---|---|
 | macOS, Apple silicon | ready-made binary |
