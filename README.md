@@ -117,6 +117,12 @@ A panel beside your agent, in [herdr](https://herdr.dev).
 | **API credit** | What is left and how long it lasts, once you set it up. |
 | **Bridge** | The team, its lead and the load balancer. |
 
+<details><summary>Every card, by name</summary>
+
+Where the work stands, This session, Context, Agents, Dreams, Bridge overview, Bridge, Derived goals, Monologue, Changes, What confused the agent (or Same page?), Should be a skill / memory / tool, Lost and found, and CSR performance.
+
+</details>
+
 [Every page](https://ramakay.github.io/claude-self-reflect/#companion) · [The pane guide](https://ramakay.github.io/claude-self-reflect/docs/#/docs/companion)
 
 ## New in 10.1.6
