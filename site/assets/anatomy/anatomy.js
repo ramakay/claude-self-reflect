@@ -40,7 +40,10 @@ const chapters = [...root.querySelectorAll('.an-ch')].map((el) => {
   cap.className = 'an-note';
   cap.textContent = note.textContent;
   fig.append(panel, cap);
-  return { el, fig, imgs, part: el.dataset.part, name: el.dataset.picture, share: tall / h, load: null };
+  // A picture taller than the frame (Usage) gets more height on the desk, see [data-tall] in the style sheet.
+  const long = tall / w > ratio(root.dataset.size).h / ratio(root.dataset.size).w * 1.02;
+  if (long) fig.dataset.tall = '';
+  return { el, fig, imgs, long, part: el.dataset.part, name: el.dataset.picture, share: long ? 1 : tall / h, load: null };
 });
 
 function load(c) {
@@ -132,6 +135,7 @@ function turnPage(c) {
   }
   const up = chapters.filter((x) => x.fig.dataset.up !== undefined), height = (x) => +x.fig.style.zIndex;
   desk.parentNode.style.setProperty('--an-share', c.share);
+  $('.an-side').toggleAttribute('data-tall', c.long);
   desk.dataset.light = light;
   clearTimeout(tidy);
   tidy = setTimeout(() => { for (const x of chapters) if (x !== now) delete x.fig.dataset.up; }, 460);

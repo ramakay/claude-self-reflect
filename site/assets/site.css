@@ -47,7 +47,7 @@
 }
 /* /tokens */
 
-:root { --frame: 1440px; --gutter: clamp(20px, 5vw, 80px); --gap: clamp(76px, 9vw, 148px); }
+:root { --frame: 1440px; --gutter: clamp(20px, 5vw, 80px); --gap: clamp(64px, 9vw, 148px); }
 
 *, *::before, *::after { box-sizing: border-box; }
 html { scroll-padding-top: 96px; -webkit-text-size-adjust: 100%; }
@@ -337,21 +337,6 @@ h3 { font: 400 clamp(25px, 2.3vw, 34px)/1.15 var(--display); letter-spacing: -.0
 .fine dd { margin-top: 4px; color: var(--muted); }
 
 /* ---------------------------------------------------------------- keep */
-.keep-grid { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 28px clamp(28px, 4vw, 64px); margin-top: clamp(30px, 3.6vw, 54px); align-items: stretch; }
-.tapes { padding: clamp(20px, 2.8vw, 42px); display: grid; gap: 34px; align-content: center; }
-.tape-row p { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 18px; margin-bottom: 12px; font-size: 17px; }
-.tape-row p b { font-weight: 650; }
-.tape-row p span { color: var(--muted); }
-.tape { height: clamp(74px, 11vw, 158px); border-radius: 14px; background: var(--well); box-shadow: var(--press-sm); padding: 12px; }
-.tape svg { width: 100%; height: 100%; overflow: visible; }
-.tape .t { stroke: var(--ink); stroke-width: 2.1; }
-.tape .t-hit { stroke: var(--accent); stroke-width: 4.2; }
-.readback { padding: clamp(20px, 2.4vw, 36px); display: grid; align-content: center; gap: 14px; }
-.readback code { display: block; font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
-.readback p { font-size: 18px; }
-.readback p b { display: block; font-size: 15px; color: var(--muted); font-weight: 600; }
-.readback .hit { font: 400 clamp(21px, 1.8vw, 27px)/1.3 var(--display); }
-.readback .hit b { font-family: var(--sans); }
 
 /* ---------------------------------------------------------------- compaction
    One session twice, on one grid, so the same turn stands in the same place. Alone: hollow turns, a cut task.
@@ -393,6 +378,10 @@ h3 { font: 400 clamp(25px, 2.3vw, 34px)/1.15 var(--display); letter-spacing: -.0
 .cp-gets li { display: flex; align-items: flex-start; gap: 14px; line-height: 1.4; }
 .cp-gets .logo { flex: none; width: 28px; height: 28px; }
 .cp-side .sc-replay { margin-top: 24px; }
+#compaction .an-kicker { margin-bottom: 14px; }
+.cp-modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px clamp(20px, 3vw, 48px); margin-top: 28px; }
+.cp-modes dt { font-weight: 660; }
+.cp-modes dd { margin: 2px 0 0; color: var(--muted); line-height: 1.45; }
 .cp-foot { margin-top: 26px; max-width: 76ch; }
 @media (prefers-reduced-motion: no-preference) {
   .cp-side[data-run] .cp-gone { animation: cp-hollow .5s ease-in 1s backwards; }
@@ -481,18 +470,34 @@ h3 { font: 400 clamp(25px, 2.3vw, 34px)/1.15 var(--display); letter-spacing: -.0
 /* ---------------------------------------------------------------- companion */
 .companion { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 5fr); gap: 34px clamp(34px, 6vw, 100px); align-items: center; }
 .companion figure { justify-self: center; width: min(100%, 440px); padding: clamp(12px, 1.4vw, 20px); }
-.companion img { width: 100%; height: auto; border-radius: 16px; }
+.companion img { width: 100%; height: auto; aspect-ratio: 960 / 1944; object-fit: cover; object-position: top; border-radius: 16px; }  /* without the empty foot of the page */
 :root[data-theme="dark"] .shot-light, :root:not([data-theme="dark"]) .shot-dark { display: none; }
 .companion figcaption { margin-top: 12px; font-size: 15px; color: var(--muted); }
+.art { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(12px, 2.4vw, 36px); margin-top: clamp(36px, 4vw, 60px); }
+/* A 4:3 picture in a frame of another shape. --w --x --y say which part of it the frame shows. */
+.art-stage { position: relative; overflow: hidden; aspect-ratio: 5 / 3; border-radius: 26px; box-shadow: var(--raise-sm); }
+.art-view { position: absolute; width: var(--w, 100%); left: var(--x, 0%); top: var(--y, -12%); aspect-ratio: 4 / 3; }
+.art-view > * { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.art-view svg { visibility: hidden; }
+[data-live] .art-view svg { visibility: visible; }
+[data-live] .art-view img { visibility: hidden; }
+.dk-lamp { opacity: 0; }
+.art figcaption { margin-top: 14px; font: 400 clamp(20px, 1.9vw, 28px)/1.2 var(--display); letter-spacing: -.02em; text-wrap: balance; }
+/* In the dark the clay goes down to a mid grey, so that it does not shine. The orange keeps its strength. */
+:root[data-theme="dark"] .art-stage { filter: brightness(.66) contrast(1.08) saturate(1.35); }
+.pages { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px clamp(20px, 2.4vw, 40px); margin: 30px 0 28px; }
+.pages dt { font-weight: 660; font-size: 17px; line-height: 1.35; }
+.pages dd { margin: 2px 0 0; font-size: 16px; line-height: 1.42; color: var(--muted); }
 
 /* ---------------------------------------------------------------- everything */
 .more-head { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 20px clamp(28px, 5vw, 80px); align-items: end; }
 .more { columns: 3; column-gap: clamp(18px, 2.2vw, 32px); margin: clamp(30px, 3.6vw, 54px) 0 0; }
 .group { break-inside: avoid; margin-bottom: clamp(18px, 2.2vw, 32px); padding: clamp(20px, 2vw, 30px) clamp(10px, 1.1vw, 16px); -webkit-column-break-inside: avoid; }
 .group h3 { padding-inline: 12px; margin-bottom: 10px; }
-.group a { display: block; padding: 10px 12px; border-radius: 12px; font-size: 17px; line-height: 1.38; text-decoration: none; }
+.group li { padding: 8px 12px; font-size: 17px; line-height: 1.38; color: var(--muted); }
+.group li b { font-weight: 640; color: var(--ink); }
+.group-more { margin-top: 6px; padding: 8px 12px; font-size: 15px; }
 .group kbd { font: 600 .84em/1 var(--mono); padding: .2em .5em; border-radius: 6px; background: var(--well); box-shadow: var(--press-sm); }
-.group a:hover { background: var(--well); box-shadow: var(--press-sm); }
 @media (max-width: 1100px) { .more { columns: 2; } }
 @media (max-width: 700px) { .more { columns: 1; } }
 
@@ -590,7 +595,7 @@ h3 { font: 400 clamp(25px, 2.3vw, 34px)/1.15 var(--display); letter-spacing: -.0
 
 /* ---------------------------------------------------------------- narrow */
 @media (max-width: 1000px) {
-  .offline-head, .cable, .binary, .edge, .bench, .keep-grid, .search-grid, .companion, .more-head, .cost-head, .needs, .need-value { grid-template-columns: minmax(0, 1fr); }
+  .offline-head, .cable, .binary, .edge, .bench, .search-grid, .companion, .more-head, .cost-head, .needs, .need-value { grid-template-columns: minmax(0, 1fr); }
   .offline-head { gap: 20px; }
   /* The thread follows its questions, so a press shows its answer. */
   .search-grid > div:first-child { display: contents; }
@@ -631,6 +636,15 @@ h3 { font: 400 clamp(25px, 2.3vw, 34px)/1.15 var(--display); letter-spacing: -.0
   .cp-card b { flex: 1 0 calc(100% - 60px); margin: 0; }
   .cp-card u { flex: 1; text-align: center; }
   .cp-gets { grid-template-columns: minmax(0, 1fr); margin-top: 22px; }
+  .cp-modes, .pages { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .pages { margin: 24px 0; }
+  .pages :is(dt, dd), .cp-modes :is(dt, dd) { display: inline; line-height: 1.42; }
+  .pages dt, .cp-modes dt { margin-right: 4px; }
+  .art-stage { aspect-ratio: 1; border-radius: 20px; }
+  [data-art="dreams"] { --w: 186%; --x: -81%; --y: -23%; }
+  [data-art="duck"] { --w: 133.4%; --x: -22%; --y: 0%; }
+  .art figcaption { font-size: 19px; }
+  .companion figure { display: none; }  /* the first stop shows the same page */
   .seg { display: flex; }
   .seg button { flex: 1; padding-inline: 10px; }
   .ag-tab { flex-direction: column; gap: 8px; min-height: 104px; padding: 14px 6px; font-size: 16px; }

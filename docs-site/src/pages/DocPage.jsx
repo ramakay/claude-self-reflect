@@ -55,11 +55,12 @@ function Picture({ src, alt }) {
   const pane = src?.startsWith('images/pane/')
   const name = /^images\/diagrams\/([\w-]+)\.svg$/.exec(src || '')?.[1]
   const panel = /^images\/pane\/(panel-[\w-]+)\.webp$/.exec(src || '')?.[1]
+  const tall = panel === 'panel-usage' ? 1952 : 1440
   if (panel) {
     return (
       <span className="figure figure-pane figure-panel">
         {['light', 'dark'].map(theme => (
-          <img key={theme} className={`only-${theme}`} src={imageUrl(`images/pane/${panel}-${theme}.webp`)} width="960" height="1440" alt={alt} loading="lazy" />
+          <img key={theme} className={`only-${theme}`} src={imageUrl(`images/pane/${panel}-${theme}.webp`)} width="960" height={tall} alt={alt} loading="lazy" />
         ))}
       </span>
     )

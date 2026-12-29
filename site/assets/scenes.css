@@ -170,12 +170,8 @@
   .sc-xc-wire u { left: -5px; top: calc(100% - 14px); }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .sc-xc[data-run] .sc-xc-wire u { animation: sc-xc-x .7s cubic-bezier(.45,0,.2,1) .5s both; }
-  .sc-xc[data-run] .sc-xc-gets pre span { animation: sc-xc-line .35s ease-out calc(1.2s + var(--i) * .16s) both; }
-  @container (max-width: 1000px) { .sc-xc[data-run] .sc-xc-wire u { animation-name: sc-xc-y; } }
+  .sc-xc[data-run] .sc-xc-gets pre span { animation: sc-xc-line .35s ease-out calc(.4s + var(--i) * .16s) both; }
 }
-@keyframes sc-xc-x { from { left: 0; } to { left: calc(100% - 14px); } }
-@keyframes sc-xc-y { from { top: 0; } to { top: calc(100% - 14px); } }
 @keyframes sc-xc-line { from { opacity: 0; translate: -8px 0; } to { opacity: 1; translate: 0 0; } }
 
 /* Cost scene: the count-down to zero, and the one spending rule the 10.1.6 docs state. */
@@ -201,3 +197,54 @@
 
 /* placed on the page */
 .sc-br-title b { white-space: nowrap; }
+
+/* Load balancer scene, 9 s, once: a job comes in, one plan has no room, the other gets it, the lead reads the pick. Still: all of it is there. */
+.lb { margin-top: clamp(48px, 5vw, 84px); }
+.lb > p { max-width: 76ch; margin-top: 14px; }
+.lb > .sc { margin-top: 26px; }
+.sc-lb { container-type: inline-size; }
+.sc-lb-grid { display: grid; grid-template-columns: minmax(0, 3fr) 56px minmax(0, 5fr) 56px minmax(0, 3.4fr); align-items: center; }
+.sc-lb-job, .sc-lb-lead { padding: 20px 22px; }
+.sc-lb-job span { display: block; font-size: 15px; color: var(--muted); }
+.sc-lb-job b { display: block; margin-top: 4px; font-size: 19px; line-height: 1.3; }
+.sc-lb-plans { display: grid; gap: 18px; }
+.sc-lb-plan { padding: 16px 20px; }
+.sc-lb-plan p:first-child, .sc-lb-lead p:first-child { display: flex; align-items: center; gap: 10px; font-size: 18px; }
+.sc-lb-plan p span { margin-left: auto; font-size: 16px; color: var(--muted); }
+.sc-lb-grid .logo { width: 24px; height: 24px; }
+.sc-lb-bar { position: relative; height: 16px; margin: 12px 0 8px; border-radius: 8px; overflow: hidden; background: var(--well); box-shadow: var(--press-sm); }
+.sc-lb-bar :is(i, u) { position: absolute; inset: 0 calc(100% - var(--b)) 0 var(--a); background: var(--muted); }
+.sc-lb-yes .sc-lb-bar i { background: var(--accent); }
+.sc-lb-bar u { background: repeating-linear-gradient(135deg, var(--muted) 0 1.5px, transparent 1.5px 6px); }
+.sc-lb-plan .sc-lb-why { font-size: 16px; font-weight: 620; }
+.sc-lb-yes .sc-lb-why { color: var(--accent-text); }
+.sc-lb-no { box-shadow: none; outline: 1.5px dashed color-mix(in srgb, var(--muted) 55%, transparent); outline-offset: -1.5px; }
+.sc-lb-yes { box-shadow: var(--raise), 0 0 0 2.5px var(--accent); }
+.sc-lb-w { position: relative; display: block; height: 4px; margin-inline: 8px; border-radius: 4px; background: var(--well); box-shadow: var(--press-sm); }
+.sc-lb-w u { position: absolute; left: 100%; top: 50%; width: 16px; height: 16px; border-radius: 50%; translate: -50% -50%; background: var(--accent); opacity: 0; }
+.sc-lb-lead em { margin-left: auto; padding: 2px 10px; border-radius: 999px; font: 660 14px/1.5 var(--sans); }
+.sc-lb-reads { margin-top: 12px; padding: 10px 14px; font: 500 15px/1.45 var(--mono); }
+@container (max-width: 760px) {
+  .sc-lb-grid { grid-template-columns: minmax(0, 1fr); }
+  .sc-lb-w { width: 4px; height: 26px; margin: 5px auto; }
+  .sc-lb-job, .sc-lb-lead, .sc-lb-plan { padding: 14px 18px; }
+  .sc-lb-w u { left: 50%; top: 100%; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sc-lb[data-run] .sc-lb-job { animation: sc-lb-in .6s ease .3s both; }
+  .sc-lb[data-run] .sc-lb-bar { animation: sc-lb-fill 1.1s cubic-bezier(.4,0,.2,1) 1.2s both; }
+  .sc-lb[data-run] .sc-lb-no { animation: sc-lb-up .5s ease 3s both; }
+  .sc-lb[data-run] .sc-lb-no .sc-lb-why { animation: sc-lb-in .5s ease 2.8s both; }
+  .sc-lb[data-run] .sc-lb-yes { animation: sc-lb-plain .5s ease 4.4s both; }
+  .sc-lb[data-run] .sc-lb-yes .sc-lb-why { animation: sc-lb-in .5s ease 4.2s both; }
+  .sc-lb[data-run] .sc-lb-d1 { animation: sc-lb-x 1.1s cubic-bezier(.45,0,.2,1) 5.2s both; }
+  .sc-lb[data-run] .sc-lb-d2 { animation: sc-lb-x 1.1s cubic-bezier(.45,0,.2,1) 6.5s both; }
+  .sc-lb[data-run] .sc-lb-reads { animation: sc-lb-in .5s ease 7.6s both; }
+}
+@container (max-width: 760px) { .sc-lb[data-run] .sc-lb-w u { animation-name: sc-lb-y; } }
+@keyframes sc-lb-in { from { opacity: 0; translate: 0 8px; } to { opacity: 1; translate: 0 0; } }
+@keyframes sc-lb-fill { from { clip-path: inset(0 100% 0 0 round 8px); } to { clip-path: inset(0 0 0 0 round 8px); } }
+@keyframes sc-lb-up { from { box-shadow: var(--raise); outline-color: transparent; } }
+@keyframes sc-lb-plain { from { box-shadow: var(--raise), 0 0 0 0 var(--accent); } }
+@keyframes sc-lb-x { 0% { left: 0; opacity: 0; } 15%, 85% { opacity: 1; } 100% { left: 100%; opacity: 0; } }
+@keyframes sc-lb-y { 0% { top: 0; opacity: 0; } 15%, 85% { opacity: 1; } 100% { top: 100%; opacity: 0; } }

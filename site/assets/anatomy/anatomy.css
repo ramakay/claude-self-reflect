@@ -13,7 +13,7 @@
   --an-fade: 1.8s;                      /* light to dark, and back: the eye sees about 0.8 s of it */
   --an-soft: cubic-bezier(.4, .05, .6, .95);  /* soft ends, quicker middle: a line of text is faint for about 0.2 s */
   --an-out: cubic-bezier(.22, .8, .24, 1);
-  --an-day: #f0efeb; --an-night: #262421;  /* the pictures' own two grounds */
+  --an-day: #dee5e0; --an-night: #252d2a;  /* the pictures' own two grounds */
   position: relative; display: grid; grid-template-columns: minmax(0, 1fr);
 }
 .an > * { grid-area: 1 / 1; min-width: 0; }
@@ -36,6 +36,35 @@
 .an-text p:not(.an-kicker) { margin-top: 18px; max-width: 42ch; text-wrap: pretty; }
 .an-text .an-small { font-size: 15px; line-height: 1.5; color: var(--muted); }
 .an-text code { font-size: .92em; overflow-wrap: anywhere; }
+
+/* ------------------------------------------------------------ the Duck: 10 s, once. scenes.js sets data-run; without it the finished still shows. */
+.an-duck { display: grid; grid-template-columns: minmax(0, 1fr) 92px; gap: 4px 16px; align-items: center; margin-top: 20px; max-width: 420px; }
+.an-text .an-duck p { margin: 0; max-width: none; font-size: 15px; line-height: 1.4; }
+.an-text .an-duck .an-duck-q { color: var(--muted); }
+.an-text .an-duck :is(.an-duck-a, .an-duck-n) { margin-top: 6px; }
+.an-text .an-duck .an-duck-n { color: var(--accent-text); font-weight: 640; }
+.an-duck-bird { display: grid; justify-items: center; gap: 4px; }
+.an-duck svg { width: 88px; height: 88px; overflow: visible; }
+.an-duck path { fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.an-duck :is(.an-duck-calm, .an-duck-think) { opacity: 0; }
+.an-duck-five { display: flex; gap: 6px; }
+.an-duck-five i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); opacity: .25; }
+@media (prefers-reduced-motion: no-preference) {
+  .an-duck[data-run] .an-duck-calm { animation: an-duck-calm 10s step-end both; }
+  .an-duck[data-run] .an-duck-think { animation: an-duck-think 10s step-end both; }
+  .an-duck[data-run] .an-duck-happy { animation: an-duck-happy 10s step-end both; }
+  .an-duck[data-run] svg { animation: an-duck-walk 10s ease-in-out both; }
+  .an-duck[data-run] .an-duck-five i { animation: an-duck-out .3s ease calc(1s + var(--i) * 1s) both; }
+  .an-duck-five i:nth-child(1) { --i: 5; } .an-duck-five i:nth-child(2) { --i: 4; } .an-duck-five i:nth-child(3) { --i: 3; } .an-duck-five i:nth-child(4) { --i: 2; } .an-duck-five i:nth-child(5) { --i: 1; }
+  .an-duck[data-run] .an-duck-a { animation: an-duck-in .5s ease 7.4s both; }
+  .an-duck[data-run] .an-duck-n { animation: an-duck-in .5s ease 8.6s both; }
+}
+@keyframes an-duck-calm { 0% { opacity: 1; } 10%, 100% { opacity: 0; } }
+@keyframes an-duck-think { 0% { opacity: 0; } 10% { opacity: 1; } 74%, 100% { opacity: 0; } }
+@keyframes an-duck-happy { 0% { opacity: 0; } 74%, 100% { opacity: 1; } }
+@keyframes an-duck-walk { 0%, 60% { transform: none; } 66% { transform: translate(-10px, 3px); } 72% { transform: translate(-10px, 0); } 76% { transform: translate(0, -5px) scale(1.04); } 82%, 100% { transform: none; } }
+@keyframes an-duck-out { from { opacity: 1; } to { opacity: .25; } }
+@keyframes an-duck-in { from { opacity: 0; translate: 0 6px; } to { opacity: 1; translate: 0 0; } }
 
 /* ------------------------------------------------------------ the picture: one panel in two lights */
 .an-panel { position: relative; aspect-ratio: var(--an-ratio); border-radius: clamp(18px, 1.8vw, 26px); overflow: hidden; background: var(--ground); }
@@ -109,13 +138,19 @@
   /* The slot keeps its height, so the control stays where it is. The desk in it is as tall as its page, and the caption follows the desk. */
   .an-slot { position: relative; aspect-ratio: var(--an-ratio); margin-bottom: 40px; }
   .an-slot .an-note { position: absolute; inset: calc(100% * var(--an-share, 1) + 20px) 0 auto; transition: top .42s var(--an-out); }
-  .an-desk { position: absolute; inset: 0 0 auto; isolation: isolate; overflow: hidden; height: calc(100% * var(--an-share, 1)); border-radius: clamp(18px, 1.8vw, 26px); background: var(--an-day); box-shadow: var(--raise); transition: height .42s var(--an-out), background-color var(--an-fade) ease; }
+  .an-desk { position: absolute; inset: 0 0 auto; isolation: isolate; overflow: hidden; height: calc(100% * var(--an-share, 1)); border-radius: clamp(18px, 1.8vw, 26px); background: var(--an-day); box-shadow: var(--raise); transition: height .42s var(--an-out), top .42s var(--an-out), background-color var(--an-fade) ease; }
   .an-desk[data-light="dark"] { background: var(--an-night); }
-  .an-side .an-pick { grid-area: auto; place-self: start; opacity: 1; visibility: inherit; transition: none; }
+  .an-side .an-pick { grid-area: auto; place-self: start; opacity: 1; visibility: inherit; }
   .an-stage::before { background: linear-gradient(90deg,
     var(--ground) calc(var(--an-side) + var(--an-text) + 10px), transparent calc(var(--an-side) + var(--an-text) + 104px),
     transparent calc(100% - var(--an-side) - var(--an-desk) - 70px), var(--ground) calc(100% - var(--an-side) - var(--an-desk) + 26px)); }
-  .an-ch { min-height: max(560px, 86svh); }
+  /* Usage is a longer page. The desk takes the free space over and under it; the ground at both sides is the panel's own. */
+  .an-side[data-tall] .an-desk { top: -30px; height: calc(100% + 64px); }
+  .an-side[data-tall] .an-note { top: calc(100% + 42px); }
+  .an-side .an-pick { transition: translate .42s var(--an-out); }
+  .an-side[data-tall] .an-pick { translate: 0 14px; }
+  .an-desk .an-fig[data-tall] { inset: 0 auto auto 50%; translate: -50%; height: calc(100% * 1); aspect-ratio: var(--an-ratio); }
+  .an-ch { min-height: max(560px, 80svh); }
   .an-ch .an-fig { display: none; }
 
   /* On the desk the panel turns a page: the next one comes up over the last one, in the same light. */
@@ -137,9 +172,10 @@
   .an-stage::after { inset: auto 0 -22px; height: 22px; opacity: 1; background: linear-gradient(var(--ground), transparent); }
 
   .an-list { padding: calc(var(--an-nav) + var(--an-tall) + var(--an-bar) + 18px) var(--an-gut) 0; }
-  .an-ch { display: grid; gap: 28px; padding-block: 26px 54px; scroll-margin-top: calc(var(--an-nav) + var(--an-tall) + var(--an-bar)); }
+  .an-ch { display: grid; gap: 22px; padding-block: 22px 40px; scroll-margin-top: calc(var(--an-nav) + var(--an-tall) + var(--an-bar)); }
   .an-text h2 { font-size: clamp(31px, 8.4vw, 42px); }
   .an-text p:not(.an-kicker) { margin-top: 14px; }
+  .an-ch ~ .an-ch .an-note { display: none; }  /* the first picture says it for all */
   .an-fig { justify-self: center; width: min(100%, (100svh - var(--an-nav) - var(--an-tall) - var(--an-bar) + 28px) * var(--an-w)); min-width: min(100%, 290px); }
   .an-fig .an-panel { box-shadow: var(--raise); }
   .an-fig .an-note { margin-top: 16px; }

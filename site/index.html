@@ -41,10 +41,10 @@
   <a class="brand" href="#top" aria-label="Self-Reflect, back to the top"><i aria-hidden="true"></i>Self-Reflect</a>
   <div class="bar-side">
     <nav class="links" id="links" aria-label="Page">
+      <a href="#companion">The panel</a>
       <a href="#offline">Offline</a>
       <a href="#research">Benchmark</a>
-      <a href="#everything">Features</a>
-      <a href="#agents">Agents</a>
+      <a href="#everything">Everything</a>
       <a href="docs/">Docs</a>
       <a href="https://github.com/ramakay/claude-self-reflect">GitHub</a>
     </nav>
@@ -112,83 +112,98 @@
 
     <article class="an-ch" id="day-open" data-part="open" data-picture="home"
       data-machine="The machine at rest, while you work"
-      data-alt="The Companion’s Home page with example data: the Bridge with Claude Code as lead, Codex and agy; the week of four plans, where Codex runs out on Monday; a waiting what-if question with four answers; and the Duck with its Auto switch."><div class="an-text">
-      <p class="an-kicker">While you type</p>
-      <h2>From here on, past work arrives with your prompt.</h2>
-      <p>When something fits, your agent gets a few short lines and a pointer to the turns behind them. <span class="mark">When the match is weak, nothing is added.</span></p>
-      <p class="an-small">On by default in Claude Code, Codex and agy.</p>
+      data-alt="The Companion’s Home page with example data: the Bridge with Claude Code as lead, Codex and agy; the usage of four plans, where Claude’s 5-hour limit runs out at 12:19 pm and Codex on Monday; a waiting what-if question with four answers; and the Duck with its Auto switch."><div class="an-text"><span class="old" id="day-recap"></span>
+      <p class="an-kicker">Before you ask</p>
+      <h2>Past work arrives with your prompt.</h2>
+      <p>A new session opens with what is done, what is open and what comes next. Then each prompt can bring a few short lines from past work. <span class="mark">When the match is weak, nothing is added.</span></p>
+      <p class="an-small">On by default in all three agents. The picture is the Companion, the panel beside your agent.</p>
     </div></article>
 
-    <article class="an-ch" id="day-recap" data-part="recap" data-picture="recap" data-ends="600"
-      data-machine="The printer sets the recap from stored evidence"
-      data-alt="The Companion’s page “Where the work stands” with example data: what is done, now, next and blocked."><div class="an-text">
-      <p class="an-kicker">When you come back</p>
-      <h2>The next session opens with where you stopped.</h2>
-      <p>What is done, what is open and what comes next. It is put together from stored evidence, and no model writes it.</p>
-      <p class="an-small">On by default in Claude Code, Codex and agy.</p>
+    <article class="an-ch" id="day-recall" data-part="recall" data-picture="recall" data-ends="1176"
+      data-machine="The gripper brings back the thread you left"
+      data-alt="The Companion’s Threads page with example data. On top a note to Codex: Set the limit back to five. Under it five steps, each with a sign, its time and one word: landed, worried and wondered."><div class="an-text">
+      <p class="an-kicker">Threads</p>
+      <h2>Your session, told as a story.</h2>
+      <p>Each step has one plain word: asked, tinkered, landed, worried, wondered. The notes between your agents stand in the same story. <span class="mark">A request that went quiet comes back in Lost and found.</span></p>
+      <p class="an-small">In the panel, beside all three agents.</p>
     </div></article>
 
-    <article class="an-ch" id="day-recall" data-part="recall" data-picture="recall"
-      data-machine="The gripper takes the original turns to the drives"
-      data-alt="The Companion’s Threads page with example data: what was planned, what landed, what is a worry and what was wondered, each with a sign and its time."><div class="an-text">
-      <p class="an-kicker">After a compaction</p>
-      <h2>Your agent reads the exact turns again.</h2>
-      <p>It asks for them by number, for example turns 88 to 90. If the session file is gone, a stored copy stands in, without known kinds of secrets.</p>
-      <p class="an-small">Claude Code and Codex. agy with the Bridge.</p>
+    <article class="an-ch" id="day-compact" data-part="compact" data-picture="compact" data-ends="716"
+      data-machine="The console waits for a pause, then asks"
+      data-alt="The Companion’s Home page with example data. On top a card asks: Compact now? 184k in context, 92% full. Nothing is running. Two buttons: Compact now and Not now."><div class="an-text">
+      <p class="an-kicker">Auto compact</p>
+      <h2>It compacts at a pause, not in the middle of a turn.</h2>
+      <p>When the context fills up, a card says how full it is and whether something still runs. You press Compact now or Not now.</p>
+      <p><span class="mark">Afterwards your agent reads the exact turns again.</span> It asks for them by number, for example turns 88 to 90.</p>
+      <p class="an-small">Claude Code, and Codex in the terminal with the Bridge hooks. It asks by default. Auto and Off are on the Context page.</p>
     </div></article>
 
-    <article class="an-ch" id="day-pane" data-part="pane" data-picture="pane"
+    <article class="an-ch" id="day-pane" data-part="pane" data-picture="same-page-skills"
       data-machine="The console shows a model’s reading"
-      data-alt="The Companion’s page “Same page?” with example data: the observation, its evidence, what happened and the next step."><div class="an-text">
-      <p class="an-kicker">Same page?</p>
-      <h2>See what your agent may have missed.</h2>
-      <p>The Companion shows a model’s reading of your requests. Check the turn it points to, then send the follow-up.</p>
-      <p class="an-small">Claude Code by default. It uses your agent’s model. <code>CSR_NO_DREAMING=1</code> turns it off.</p>
+      data-alt="Two pages of the Companion with example data, one over the other. Same page?: Took the limit of eight as the decision, with the evidence from turn 2 and what happened. Skills: Check every retry limit against the decision, asked in turn 1 and again in turn 2, with the next step: Draft a skill."><div class="an-text">
+      <p class="an-kicker">Same page? and Skills</p>
+      <h2>See what your agent missed, and what you keep repeating.</h2>
+      <p>Same page? names the requests your agent missed, with the turn to check. Skills finds what you ask for again and again, and drafts a skill, a rule or a hook. <span class="mark">You copy the draft, nothing is installed.</span></p>
+      <p class="an-small">Both are a model’s reading, on your agent’s plan. <code>CSR_NO_DREAMING=1</code> turns them off.</p>
     </div></article>
 
-    <article class="an-ch" id="day-lessons" data-part="lessons" data-picture="lessons"
+    <article class="an-ch" id="day-lessons" data-part="lessons" data-picture="lessons" data-ends="780"
       data-machine="The printer drafts, and you decide"
-      data-alt="The Companion’s Derived goals page with example data: three goals to accept."><div class="an-text">
-      <p class="an-kicker">When you set a goal</p>
-      <h2>Goals you accept reach your agents.</h2>
-      <p>Make a goal from a note, from a what-if question or in your own words. Accept it, correct it or reject it.</p>
-      <p class="an-small">With the Bridge on. The lead gets the goals by itself, the others get the ones you share.</p>
+      data-alt="The Companion’s Derived goals page with example data: three goals to accept, each with a circle and the words Not checked yet, and buttons to declare a goal or make one from a source."><div class="an-text">
+      <p class="an-kicker">Derived goals</p>
+      <h2>Say what the work is for. Your agents get it.</h2>
+      <p>Make a goal from a note, from a dream or in your own words. Accept it, correct it or reject it. Each goal says Passed, Failed or Not checked yet.</p>
+      <p class="an-small">With the Bridge on. The lead and the window you used last get up to four, the others the ones you share.</p>
     </div></article>
 
-    <article class="an-ch" id="day-usage" data-part="usage" data-picture="usage"
-      data-machine="The console draws the week of each plan"
-      data-alt="The Companion’s Usage page with example data. The first sentence: At this pace Codex runs out Monday 8:40 am, resets Thursday 4:40 pm. Below it one lane each for Claude, Codex, Gemini and Claude in Antigravity, and which agent to use now."><div class="an-text">
-      <p class="an-kicker">Before a week runs out</p>
-      <h2>See which plan runs out first, and when.</h2>
-      <p>Each plan has one lane. The triangle is the moment it runs out, the hatched part is the wait until its reset. <span class="mark">Below them it says which agent has room for a big job now.</span></p>
-      <p class="an-small">Claude, Codex and Gemini. A reading older than an hour keeps its number and gets no forecast.</p>
-    </div></article>
-
-    <article class="an-ch" id="day-bridge" data-part="bridge" data-picture="bridge"
-      data-machine="The console draws the room, lead first"
-      data-alt="The Companion’s Bridge page with example data: Claude Code leads and is marked You are here, Codex and agy hang under it, each with a subagent. Below, the load balancer with what each plan has left, and the room’s activity."><div class="an-text">
-      <p class="an-kicker">When the lead runs low</p>
-      <h2>The lead hands over when its quota runs low.</h2>
-      <p>Here Claude Code leads, and any of the three can. When its week runs low, the lead moves to another agent in the room.</p>
-      <p class="an-small">Claude Code, Codex and agy, with the Bridge on.</p>
-    </div></article>
-
-    <article class="an-ch" id="day-dream" data-part="dream" data-picture="dream"
-      data-machine="The imager marks what git changed"
-      data-alt="The Companion’s Dreams page with example data. The question: What if a sixth retry reaches the provider?"><div class="an-text">
-      <p class="an-kicker">While you are away</p>
-      <h2>The check you saw runs again every six hours.</h2>
-      <p>It compares old decisions with git, without a model. Your session’s model also asks what-if questions like this one, for you to answer or drop.</p>
-      <p class="an-small">On by default in Claude Code, Codex and agy.</p>
+    <article class="an-ch" id="day-dream" data-part="dream" data-picture="dream" data-ends="1264"
+      data-machine="The imager looks along the wall for a question"
+      data-alt="The Companion’s Dreams page with example data. The question: What if a sixth retry reaches the provider? Under it its confidence, its source, four answers, and the reason. At the bottom the last 30 days in this project: a bar, Agent accepted 6 of 14 (43%), and a count of every answer."><div class="an-text">
+      <p class="an-kicker">Dreams</p>
+      <h2>While it works, something asks “What if?”</h2>
+      <p>A model reads your session and asks one question about it. You see how sure it is and what it rests on. Rate it, or press Ask.</p>
+      <p class="an-small">On by default in all three, on your agent’s plan. Without the panel, Claude Code shows it above your prompt. <code>CSR_NO_DREAMING=1</code> turns it off.</p>
     </div></article>
 
     <article class="an-ch" id="day-duck" data-part="duck" data-picture="duck"
-      data-machine="The console waits five seconds, then sends the question"
-      data-alt="The Companion’s Duck page with example data: a switch for how a dream reaches your agent, and the dreams of this session with their answers."><div class="an-text">
-      <p class="an-kicker">Five seconds later</p>
-      <h2>The Duck hands the question to your agent.</h2>
-      <p>Your agent checks it, changes nothing and answers with a verdict and one sentence why. <span class="mark">Cancel stops it, and nothing is typed over your words.</span></p>
-      <p class="an-small">On by default, with the Bridge on. The Auto switch turns it off.</p>
+      data-machine="The console counts five seconds, then sends the question"
+      data-alt="The Companion’s Duck page with example data: a switch for how a dream reaches your agent, By itself or When I press Ask, and the dreams of this session, which wait for your review."><div class="an-text">
+      <p class="an-kicker">The Duck</p>
+      <h2>It takes the question to your agent, and brings back the answer.</h2>
+      <p>After five seconds your agent gets the dream. It checks it, changes nothing and answers with a verdict and one sentence why. <span class="mark">Cancel stops it, and nothing is typed over your words.</span></p>
+      <div class="an-duck" data-sc>
+        <div class="an-duck-says">
+          <p class="an-duck-q">“What if a sixth retry reaches the provider?”</p>
+          <p class="an-duck-a"><b>Your agent: accepted.</b> The worker forgets the limit after a restart.</p>
+          <p class="an-duck-n">Agent accepted 6 of 14 (43%)</p>
+        </div>
+        <div class="an-duck-bird" role="img" aria-label="The Duck, a drawing. It counts down five seconds, then it is happy: the dream was accepted.">
+          <!-- The panel's own duck: one body, an eye for each mood. -->
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 8.7A4 4 0 1 0 6.4 11.7C4.8 13 4 14.4 4 15.9C4 18.6 7 20 11.6 20C17 20 20.5 17.5 20.5 12.6C18.7 14.4 15.7 14.6 13.8 13.3C12.6 12.4 12.6 10.5 13 8.7ZM5.1 7.6L2.2 8.8L5.2 10M10.4 16.4C12 17.6 14.6 17.4 16 15.8"/><path class="an-duck-calm" d="M8.6 8.2V8.3"/><path class="an-duck-think" d="M8.6 7.6V7.7M15.6 5.8V5.9M18.2 4V4.1M21 5.8V5.9"/><path class="an-duck-happy" d="M7.7 8.6Q8.7 7.3 9.7 8.6"/></svg>
+          <span class="an-duck-five" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+        </div>
+      </div>
+      <p>It counts 30 days. The answers may change what it asks about, and you can undo that.</p>
+      <p class="an-small">On by default in Claude Code and Codex, with the Bridge on. The Auto switch turns it off.</p>
+    </div></article>
+
+    <article class="an-ch" id="day-usage" data-part="usage" data-picture="usage" data-size="960x1952" data-ends="1756"
+      data-machine="The console draws the week of each plan"
+      data-alt="The Companion’s Usage page with example data. It says: At this pace Claude’s 5-hour limit runs out 12:19 pm, Codex Mon 8:40 am. Then the model for calls, and a week lane each for Claude, Codex, Gemini and Antigravity. Below, the next 5 hours: Claude 56% used, Gemini 14%, Antigravity without a reading. At the bottom the API credit: $32.30 left of $50, about 13 days."><div class="an-text">
+      <p class="an-kicker">Usage</p>
+      <h2>See which plan runs out first, and when.</h2>
+      <p>One sentence says what runs out first. Under it each plan has a lane for the week. The hatched part is the time without quota, the round arrow is the reset. <span class="mark">The next 5 hours have lanes of their own.</span></p>
+      <p>For workers on API credit it also says what is left and how many days it lasts.</p>
+      <p class="an-small">Codex has no 5-hour lane. A reading older than an hour keeps its number and gets no forecast. API credit shows after <code>csr-engine companion api setup</code>.</p>
+    </div></article>
+
+    <article class="an-ch" id="day-bridge" data-part="bridge" data-picture="bridge" data-ends="1290"
+      data-machine="The console draws the room, lead first"
+      data-alt="The Companion’s Bridge page with example data: Claude Code leads and is marked You are here, Codex and agy hang under it, each with a subagent. Below, the load balancer with what each plan has left and who gets which work."><div class="an-text">
+      <p class="an-kicker">The lead</p>
+      <h2>One agent leads. It hands over before its week runs out.</h2>
+      <p>Here Claude Code leads, and any of the three can. The seat is checked every minute. When its week runs low, the lead moves to another agent in the room that can take it.</p>
+      <p class="an-small">With the Bridge on and the background service running.</p>
     </div></article>
 
   </div>
@@ -201,7 +216,7 @@
     <div class="an-side">
       <div class="an-slot">
         <div class="an-desk"></div>
-        <p class="an-note">The Companion’s new panel, with example data.</p>
+        <p class="an-note">Panel pictures have example data.</p>
       </div>
     </div>
     <fieldset class="an-pick" aria-describedby="an-pick-does">
@@ -214,6 +229,69 @@
       <span class="an-hush" id="an-pick-does">For the panel pictures only. Light or Dark stops the change between the two.</span>
       <span class="an-hush an-said" role="status"></span>
     </fieldset>
+  </div>
+</section>
+
+<!-- ================================================= companion. One row for each page of the panel, with the name on the screen. A page that has a stop above gets only its counts here. -->
+<section class="sec" id="companion" aria-labelledby="co-h"><span class="old" id="herdr"></span><span class="old" id="screenshots"></span><span class="old" id="pane-pages"></span><span class="old" id="no-herdr"></span>
+  <div class="companion">
+    <div>
+      <h2 id="co-h">The Companion sits beside your agent.</h2>
+      <p class="lead"><span class="mark">It never covers the session.</span> These are its pages, with the names you see on the screen.</p>
+      <dl class="pages">
+        <div><dt>Home</dt><dd>What needs you stands first, with the step that clears it.</dd></div>
+        <div><dt>Where the work stands</dt><dd>Done, now, next and blocked. A claim without proof says so.</dd></div>
+        <div><dt>Changes</dt><dd>Commits that changed files from your past work, with what stood there before.</dd></div>
+        <div><dt>Threads</dt><dd>Newest first, each step with its time.</dd></div>
+        <div><dt>Lost and found</dt><dd>Quiet requests from this session and from earlier ones.</dd></div>
+        <div><dt>Dreams</dt><dd>How many wait, how sure each one is, and what became of the last ones.</dd></div>
+        <div><dt>Duck</dt><dd>How many were accepted and led to a change.</dd></div>
+        <div><dt>Same page?</dt><dd>How many requests were missed or unclear.</dd></div>
+        <div><dt>Skills</dt><dd>How many drafts wait for you.</dd></div>
+        <div><dt>Derived goals</dt><dd>How many wait for your yes, and which ones passed.</dd></div>
+        <div><dt>Usage</dt><dd>The week, the next 5 hours, each reset, and API credit.</dd></div>
+        <div><dt>Context</dt><dd>How full the session is, and what fills it.</dd></div>
+        <div><dt>Summary</dt><dd>What the last compaction kept.</dd></div>
+        <div><dt>Agents</dt><dd>Who works now, in every session.</dd></div>
+        <div><dt>Bridge</dt><dd>Who is in the room, what waits for you, and what each plan has left.</dd></div>
+        <div><dt>What Self-Reflect told the agent</dt><dd>The exact lines your session was handed.</dd></div>
+        <div><dt>What Self-Reflect used</dt><dd>Searches, dreams and their cost.</dd></div>
+      </dl>
+      <p class="quiet">The panel opens in <a href="https://herdr.dev">herdr</a>. It needs a terminal that shows pictures, and a GPU, or you get the classic cards. In a plain terminal, type <code>/csr</code> in Claude Code. <a href="docs/#/docs/companion-views">Set up the panel</a></p>
+    </div>
+    <figure class="panel">
+      <img class="shot-light" src="assets/anatomy/pictures/home-tall-light.webp" width="960" height="2176" loading="lazy" alt="The whole Home page of the Companion with example data: the Bridge with Claude Code as lead, Codex and agy; the usage of each plan; a what-if question with four answers; the Duck; three Derived goals; how full the session is; and Same page? and Skills with one item each.">
+      <img class="shot-dark" src="assets/anatomy/pictures/home-tall-dark.webp" width="960" height="2176" loading="lazy" alt="The same page in the dark look.">
+      <figcaption>The Home page, with example data.</figcaption>
+    </figure>
+  </div>
+  <!-- Two illustrations, not screens of the panel. assets/art/art.js moves each once; the img is the still for everyone else. -->
+  <div class="art">
+    <figure><div class="art-stage" data-art="dreams"><div class="art-view">
+      <img src="assets/art/dreams-still.webp" width="1152" height="864" loading="lazy" alt="An illustration: a white clay cloud with a blank note hanging from it, over a small tray of pegs.">
+      <svg viewBox="0 0 1152 864" aria-hidden="true"><defs>
+        <clipPath id="dr-k"><path d="M560 366 640 374 690 379 705 384 720 395 740 407 800 415V700H560Z"/></clipPath>
+        <clipPath id="dr-h"><path d="M740 560H790V617H783A17.5 9.5 0 0 1 748 617H740Z"/></clipPath></defs>
+        <image data-href="assets/art/dreams-plate.webp" width="1152" height="864"/>
+        <g clip-path="url(#dr-k)"><image class="dr-card" data-href="assets/art/dreams-card.webp" x="640" y="360" width="112" height="220"/></g>
+        <image class="dr-rest" data-href="assets/art/dreams-still.webp" width="1152" height="864"/>
+        <image class="dr-hole" data-href="assets/art/dreams-hole.webp" x="736" y="574" width="80" height="66"/>
+        <g clip-path="url(#dr-h)"><image class="dr-peg" data-href="assets/art/dreams-peg.webp" x="736" y="574" width="80" height="66"/></g></svg>
+    </div></div><figcaption>A dream asks “What if?”</figcaption></figure>
+    <figure><div class="art-stage" data-art="duck"><div class="art-view">
+      <img src="assets/art/duck-still.webp" width="1152" height="864" loading="lazy" alt="An illustration: a white clay duck with an orange bill carries a blank note from a cloud to a small console with a slot.">
+      <svg viewBox="0 0 1152 864" aria-hidden="true"><defs>
+        <radialGradient id="dk-l" cx=".4" cy=".3"><stop offset="0" stop-color="#ffb08e"/><stop offset=".6" stop-color="#fe6e3e"/><stop offset="1" stop-color="#d9521f"/></radialGradient>
+        <radialGradient id="dk-g"><stop offset="0" stop-color="#fe6e3e" stop-opacity=".45"/><stop offset="1" stop-color="#fe6e3e" stop-opacity="0"/></radialGradient>
+        <linearGradient id="dk-c" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#f3f1ec"/></linearGradient>
+        <clipPath id="dk-k"><path d="M0 0H1152V626L980 586 836 551 0 340Z"/></clipPath></defs>
+        <image data-href="assets/art/duck-plate.webp" width="1152" height="864"/>
+        <image class="dk-shadow" data-href="assets/art/duck-shadow.webp" x="-178" y="455" width="1000" height="320"/>
+        <g clip-path="url(#dk-k)"><polygon class="dk-card" fill="url(#dk-c)" stroke="#d9d6cd" stroke-width="1.5"/></g>
+        <g class="dk-lamp"><ellipse cx="810" cy="588" rx="62" ry="46" fill="url(#dk-g)"/><ellipse cx="810" cy="585" rx="22" ry="15" fill="url(#dk-l)"/></g>
+        <g class="dk-bird"><polygon class="dk-held" points="612,418 727,345 827,396 718,474" fill="url(#dk-c)" stroke="#d9d6cd" stroke-width="1.5"/>
+        <image data-href="assets/art/duck-bird.webp" x="242" y="184" width="555" height="555"/></g></svg>
+    </div></div><figcaption>The Duck takes it to your agent.</figcaption></figure>
   </div>
 </section>
 
@@ -397,17 +475,6 @@
 <section class="sec" id="keep" aria-labelledby="ke-h"><span class="old" id="transcript-mirror"></span><span class="old" id="mirror-demo"></span>
   <h2 id="ke-h">It keeps the original conversation.</h2>
   <p class="lead">Claude Code deletes its session files after a while. <span class="mark">Self-Reflect still has the turns, and your agent can read them.</span></p>
-  <div class="keep-grid">
-    <div class="panel tapes">
-      <div class="tape-row"><p><b>What Self-Reflect can read back</b><span>all 214 turns</span></p><div class="tape"><svg viewBox="0 0 640 50" preserveAspectRatio="none" aria-hidden="true"><path class="t" d="M1.5 4.5v41M4.5 3.5v43M7.5 6v38M10.5 3v44M13.5 3.5v43M16.4 7.5v35M19.4 6v38M22.4 8v34M25.4 9v32M28.4 9v32M31.4 8v34M34.4 10.5v29M37.4 7.5v35M40.4 8v34M43.4 12v26M46.4 10.5v29M49.3 12.5v25M52.3 13.5v23M55.3 13.5v23M58.3 3v44M61.3 5.5v39M64.3 2.5v45M67.3 3v44M70.3 7v36M73.3 5.5v39M76.3 7.5v35M79.3 8.5v33M82.2 8.5v33M85.2 7.5v35M88.2 10v30M91.2 7v36M94.2 7.5v35M97.2 11.5v27M100.2 10v30M103.2 12v26M106.2 13v24M109.2 13v24M112.1 12v26M115.1 5v40M118.1 2v46M121.1 2.5v45M124.1 6.5v37M127.1 5v40M130.1 7v36M133.1 8v34M136.1 8v34M139.1 7v36M142.1 9.5v31M145.0 6.5v37M148.0 7v36M151.0 11v28M154.0 9.5v31M157.0 11.5v27M160.0 12.5v25M163.0 12.5v25M166.0 11.5v27M169.0 14v22M172.0 1.5v47M175.0 2v46M177.9 6v38M180.9 4.5v41M183.9 6.5v37M186.9 7.5v35M189.9 7.5v35M192.9 6.5v37M195.9 9v32M198.9 6v38M201.9 6.5v37M204.9 10.5v29M207.9 9v32M210.8 11v28M213.8 12v26M216.8 12v26M219.8 11v28M222.8 13.5v23M225.8 10.5v29M228.8 1.5v47M231.8 5.5v39M234.8 4v42M237.8 6v38M240.7 7v36M243.7 7v36M246.7 6v38M249.7 8.5v33M252.7 5.5v39M255.7 6v38M258.7 10v30M261.7 8.5v33M264.7 10.5v29M267.7 11.5v27M270.7 11.5v27M273.6 10.5v29M276.6 13v24M279.6 10v30M282.6 10.5v29M285.6 5v40M288.6 3.5v43M291.6 5.5v39M294.6 6.5v37M297.6 6.5v37M300.6 5.5v39M303.6 8v34M306.5 5v40M309.5 5.5v39M312.5 9.5v31M315.5 8v34M318.5 10v30M321.5 11v28M324.5 11v28M327.5 10v30M330.5 12.5v25M333.5 9.5v31M336.4 10v30M339.4 14v22M342.4 3v44M345.4 5v40M348.4 6v38M351.4 6v38M354.4 5v40M357.4 7.5v35M360.4 4.5v41M363.4 5v40M366.4 9v32M369.3 7.5v35M372.3 9.5v31M375.3 10.5v29M378.3 10.5v29M381.3 9.5v31M384.3 12v26M387.3 9v32M390.3 9.5v31M393.3 13.5v23M396.3 12v26M399.3 4.5v41M402.2 5.5v39M405.2 5.5v39M408.2 4.5v41M411.2 7v36M414.2 4v42M417.2 4.5v41M420.2 8.5v33M423.2 7v36M426.2 9v32M429.2 10v30M432.1 10v30M435.1 9v32M438.1 11.5v27M441.1 8.5v33M444.1 9v32M447.1 13v24M450.1 11.5v27M453.1 13.5v23M456.1 5v40M459.1 5v40M462.1 4v42M465.0 6.5v37M468.0 3.5v43M471.0 4v42M474.0 8v34M477.0 6.5v37M480.0 8.5v33M483.0 9.5v31M486.0 9.5v31M489.0 8.5v33M492.0 11v28M495.0 8v34M497.9 8.5v33M500.9 12.5v25M503.9 11v28M506.9 13v24M509.9 14v22M512.9 4.5v41M515.9 3.5v43M518.9 6v38M521.9 3v44M524.9 3.5v43M527.9 7.5v35M530.8 6v38M533.8 8v34M536.8 9v32M539.8 9v32M542.8 8v34M545.8 10.5v29M548.8 7.5v35M551.8 8v34M554.8 12v26M557.8 10.5v29M560.7 12.5v25M563.7 13.5v23M566.7 13.5v23M569.7 3v44M572.7 5.5v39M575.7 2.5v45M578.7 3v44M581.7 7v36M584.7 5.5v39M587.7 7.5v35M590.7 8.5v33M593.6 8.5v33M596.6 7.5v35M599.6 10v30M602.6 7v36M605.6 7.5v35M608.6 11.5v27M611.6 10v30M614.6 12v26M617.6 13v24M620.6 13v24M623.6 12v26M626.5 5v40M629.5 2v46M632.5 2.5v45M635.5 6.5v37M638.5 5v40" fill="none" vector-effect="non-scaling-stroke"/><path class="t-hit" d="M261.7 8.5v33M264.7 10.5v29M267.7 11.5v27" fill="none" vector-effect="non-scaling-stroke"/></svg></div></div>
-    </div>
-    <div class="well readback">
-      <code>csr_transcript(session="…", view="slice", turns="88..90")</code>
-      <p><b>Turn 88, you</b>“Refunds keep retrying until the provider locks us out. What should the limit be?”</p>
-      <p class="hit"><b>Turn 89, the agent</b>“I capped refund retries at five. The provider blocks the sixth.”</p>
-      <p><b>Turn 90, you</b>“ok, keep it at five”</p>
-    </div>
-  </div>
   <div class="sc sc-mi" data-sc>
     <div class="sc-mi-grid">
       <div class="sc-plate sc-mi-side">
@@ -448,15 +515,16 @@
       </div>
     </div>
     <button class="sc-replay" type="button">Replay</button>
-    <p class="sc-note">An invented example. Self-Reflect copies each Claude Code session while you work; <code>csr-engine mirror sync</code> copies any older ones it has not reached. Known kinds of secrets are taken out, images become short markers, and the copy is compressed. It stays after Claude Code deletes its own file. <code>csr-engine mirror status</code> shows your copies.</p>
+    <p class="sc-note">An invented example. Self-Reflect copies each Claude Code session while you work. Known kinds of secrets are taken out, images become short markers, and the copy is compressed. <code>csr-engine mirror status</code> shows your copies.</p>
   </div>
-  <p class="quiet" style="margin-top:28px;max-width:76ch">The daemon keeps Codex and agy sessions too, trimmed to text, tool calls and results. <a href="docs/#/docs/recovery">Read back a session.</a> <span class="small">The turns shown here are an invented example.</span></p>
+  <p class="quiet" style="margin-top:28px;max-width:76ch">The daemon keeps Codex and agy sessions too, trimmed to text, tool calls and results. <a href="docs/#/docs/recovery">Read back a session.</a></p>
 </section>
 
 <!-- ================================================= compaction -->
 <section class="sec" id="compaction" aria-labelledby="cm-h">
+  <p class="an-kicker">Auto compact</p>
   <h2 id="cm-h">Keep the turns. Compact at a pause.</h2>
-  <p class="lead">When its context is nearly full, an agent swaps your turns for a summary, even in the middle of a task. <span class="mark">In Ask mode, Self-Reflect waits for a pause and asks you first.</span> The countdown below shows Claude Code Auto.</p>
+  <p class="lead">When its context is nearly full, an agent swaps your turns for a summary, even in the middle of a task. <span class="mark">Self-Reflect waits for a pause and asks you first.</span></p>
   <div class="sc cp">
     <div class="panel cp-side cp-alone" data-sc>
       <h3>The agent alone</h3>
@@ -472,7 +540,12 @@
       <button class="sc-replay" type="button">Replay</button>
     </div>
   </div>
-  <p class="quiet cp-foot"><b>In one person’s history, Claude Code cut into a turn 103 of 124 times. Self-Reflect: 0 of 178.</b> Ask is the default. The countdown is Claude Code Auto; Codex Auto uses its own post-turn setting. <a href="docs/#/docs/compaction">Compare Claude Code and Codex, with the limits.</a></p>
+  <dl class="cp-modes">
+    <div><dt>Ask</dt><dd>The default. Nothing happens until you press.</dd></div>
+    <div><dt>Auto</dt><dd>Claude Code: the 20 seconds shown above, while you are at the keyboard. Codex: its own setting.</dd></div>
+    <div><dt>Off</dt><dd>Your agent decides alone.</dd></div>
+  </dl>
+  <p class="quiet cp-foot">It waits while work runs or a question to you is open. In Claude Code a very full context ends the wait. <b>In one person’s history, Claude Code cut into a turn 103 of 124 times. Self-Reflect: 0 of 178.</b> <a href="docs/#/docs/compaction">Compare Claude Code and Codex, with the limits.</a></p>
 </section>
 
 <!-- ================================================= search -->
@@ -519,13 +592,13 @@
 <del>-   max_retries = 8</del>
 <ins>+   max_retries = 5</ins></pre><p>When a later commit restores the same code, the mark is lifted.</p><p class="verdict"><i class="led" data-on></i>Matches the code again</p></li>
   </ol>
-  <p class="quiet" style="margin-top:28px;max-width:76ch">No model makes this check. It reads committed Rust, Python, TypeScript, JavaScript and Go, and says nothing when it cannot be sure. It checks recorded edits by default in Claude Code, Codex and agy. <a href="docs/#/docs/architecture#check-a-recorded-edit-against-git">See how an edit is checked.</a></p>
+  <p class="quiet" style="margin-top:28px;max-width:76ch">No model makes this check. The background service repeats it every six hours. It reads committed Rust, Python, TypeScript, JavaScript and Go, and says nothing when it cannot be sure. <a href="docs/#/docs/architecture#check-a-recorded-edit-against-git">See how an edit is checked.</a></p>
 </section>
 
 <!-- ================================================= team -->
 <section class="sec" id="team" aria-labelledby="te-h"><span class="old" id="bridge"></span><span class="old" id="room-views"></span>
   <h2 id="te-h">Claude Code, Codex and agy work as one team.</h2>
-  <p class="lead">With the Bridge on, every session in a repository shares one room. One of them leads, and the map shows who does what. <span class="mark">You stop carrying messages between your agents.</span> Unnamed runs choose an eligible lane by role and weekly allowance. The lead seat is checked every minute. Typing does not move it. Room threads group notes and file edits.</p>
+  <p class="lead">With the Bridge on, every session in a repository, worktrees included, shares one room. One of them leads, and the map shows who does what. <span class="mark">You stop carrying messages between your agents.</span></p>
   <div class="sc sc-br" data-sc>
     <div class="sc-br-grid">
       <div class="sc-plate sc-br-room" role="img" aria-label="Refund retries: one room with three agents. Claude Code, the window you are in, leads. It leaves a note for Codex to set the limit back to five. Codex does it and asks agy to run the tests. agy reports that the tests pass. The change is committed and the mark lifts.">
@@ -553,97 +626,88 @@
       </ol>
     </div>
     <button class="sc-replay" type="button">Replay</button>
-    <p class="sc-note">An invented example. A note waits in a local database and reaches the other agent at its next prompt, or sooner during a running turn. That agent’s model reads it. Known kinds of secrets are replaced first. After the commit, a background check compares the code with git, with no model, and lifts the mark.</p>
+    <p class="sc-note">An invented example. A note waits on your machine and reaches the other agent at its next prompt, or sooner. That agent’s model reads it. Known kinds of secrets are replaced first.</p>
   </div>
   <p class="quiet" style="margin-top:28px;max-width:76ch">Setup asks whether to keep the Bridge on, and the default is yes. <a href="docs/#/docs/bridge">See how a room works.</a></p>
-</section>
-
-<!-- ================================================= companion -->
-<section class="sec" id="companion" aria-labelledby="co-h"><span class="old" id="herdr"></span><span class="old" id="screenshots"></span><span class="old" id="pane-pages"></span><span class="old" id="no-herdr"></span>
-  <div class="companion">
-    <div>
-      <h2 id="co-h">The Companion sits beside your agent.</h2>
-      <p class="lead"><span class="mark">It never covers the session.</span> It shows where the work stands, what was left open, how full the context is and where your week will end.</p>
-      <p class="quiet" style="margin-top:18px;max-width:56ch">It opens as a pane in <a href="https://herdr.dev">herdr</a> next to Claude Code, Codex or agy, with tabs for Home, Changes, Threads, Dreams, Usage and Bridge. The panel needs a terminal that shows pictures, and a GPU. Without them you get the classic cards. In a plain terminal, type <code>/csr</code> in Claude Code.</p>
-      <p style="margin-top:18px"><a href="docs/#/docs/companion-views">Choose your view</a></p>
+  <div class="lb" id="load-balancer">
+    <h3>The load balancer picks the model for each job.</h3>
+    <p>From the models you list, it picks one for design work and one for routine work. A plan has room when a quarter of its week is left and it lasts until its reset. Of those, the one that resets first gets the work.</p>
+    <div class="sc sc-lb" data-sc>
+      <div class="sc-lb-grid" role="img" aria-label="A job for a worker: test the retry limit. Two plans could take it. Codex has 25 percent of its week left and runs out on Monday, so it steps back. Gemini has 73 percent left and lasts until its reset, so it gets the job. Claude Code leads and reads in its prompt: Worker: Gemini.">
+        <div class="sc-plate sc-lb-job"><span>A job for a worker</span><b>Test the retry limit</b></div>
+        <i class="sc-lb-w" aria-hidden="true"><u class="sc-lb-d1"></u></i>
+        <div class="sc-lb-plans" data-sc-watch>
+          <div class="sc-plate sc-lb-plan sc-lb-no"><p><svg class="logo" aria-hidden="true"><use href="#lg-codex"/></svg><b>Codex</b><span>25% left</span></p><div class="sc-lb-bar"><i style="--a:0%;--b:18%"></i><u style="--a:18%;--b:66%"></u><i style="--a:66%;--b:100%"></i></div><p class="sc-lb-why">Runs out Monday</p></div>
+          <div class="sc-plate sc-lb-plan sc-lb-yes"><p><svg class="logo" aria-hidden="true"><use href="#lg-agy"/></svg><b>Gemini</b><span>73% left</span></p><div class="sc-lb-bar"><i style="--a:0%;--b:100%"></i></div><p class="sc-lb-why">Lasts until its reset</p></div>
+        </div>
+        <i class="sc-lb-w" aria-hidden="true"><u class="sc-lb-d2"></u></i>
+        <div class="sc-plate sc-lb-lead"><p><svg class="logo" aria-hidden="true"><use href="#lg-claude"/></svg><b>Claude Code</b><em class="sc-br-lead">Lead</em></p><p class="sc-well sc-lb-reads">Worker: Gemini</p></div>
+      </div>
+      <button class="sc-replay" type="button">Replay</button>
+      <p class="sc-note">An invented example, 7 days long, hatched without quota. It picks nothing until you list your models. A model can ask you first, and a worker can run on API credit with a cap. <a href="docs/#/docs/bridge#configure-a-managed-worker">List your models</a></p>
     </div>
-    <figure class="panel">
-      <img class="shot-light" src="assets/anatomy/pictures/home-tall-light.webp" width="960" height="1920" loading="lazy" alt="The whole Home page of the Companion with invented data: the Bridge with Claude Code as lead, Codex and agy; the week of each plan; a what-if question with four answers; the Duck; three goals; and how full the session is.">
-      <img class="shot-dark" src="assets/anatomy/pictures/home-tall-dark.webp" width="960" height="1920" loading="lazy" alt="The same page in the dark look.">
-      <figcaption>The Home page, with invented data.</figcaption>
-    </figure>
   </div>
 </section>
 
 <!-- ================================================= everything else -->
 <section class="sec" id="everything" aria-labelledby="ev-h"><span class="old" id="features"></span><span class="old" id="more"></span><span class="old" id="whats-new"></span>
   <div class="more-head">
-    <h2 id="ev-h">And fifty smaller things.</h2>
-    <p class="lead">Each line links to the page that explains it.</p>
+    <h2 id="ev-h">Everything else, in one line each.</h2>
   </div>
   <div class="more">
-    <section class="panel group" aria-labelledby="g0"><h3 id="g0">Search</h3><ul>
-      <li><a href="docs/#/docs/search"><span class="mark">Paste an error. The passage that holds it leads the page.</span></a></li>
-      <li><a href="docs/#/docs/search">A question stays in your project unless you ask for all.</a></li>
-      <li><a href="docs/#/docs/mcp-tools">Send three rewordings and five exact names with one question.</a></li>
-      <li><a href="docs/#/docs/mcp-tools">Find the sessions that edited a file.</a></li>
-      <li><a href="docs/#/docs/mcp-tools">Search inside a time window.</a></li>
-      <li><a href="docs/#/docs/mcp-tools">Ask why a piece of code exists.</a></li>
-      <li><a href="docs/#/docs/mcp-tools">Ask “have we done this before?” in one call.</a></li>
-      <li><a href="docs/#/docs/mcp-tools">See a timeline, or your recent work.</a></li>
-    </ul></section>
+    <section class="panel group" aria-labelledby="g0"><h3 id="g0">Ask</h3><ul>
+      <li><b>Done before?</b> Your agent asks it in one call.</li>
+      <li><b>Why is this here?</b> Ask why a piece of code exists.</li>
+      <li><b>Who touched it?</b> Find the sessions that edited a file.</li>
+      <li><b>What calls it?</b> Ask what calls a function, and what it calls.</li>
+      <li><b>Paste an error.</b> The passage that holds it leads the page.</li>
+      <li><b>Last Tuesday.</b> Search inside a time window.</li>
+      <li><b>Lately.</b> See your recent work, or a timeline.</li>
+      <li><b>Remember this.</b> It saves a note.</li>
+    </ul><p class="group-more"><a href="docs/#/docs/mcp-tools">The tools in the docs</a></p></section>
     <section class="panel group" aria-labelledby="g1"><h3 id="g1">Keep</h3><ul>
-      <li><a href="docs/#/docs/mcp-tools">Read a session as requests, files, errors, tools and more: nine views.</a></li>
-      <li><a href="docs/#/docs/privacy">Known kinds of secrets are removed before anything is stored.</a></li>
-      <li><a href="docs/#/docs/privacy">Text you mark <code>&lt;private&gt;</code> stays out.</a></li>
-      <li><a href="docs/#/docs/configuration">Pictures become a short marker, so copies stay small.</a></li>
-      <li><a href="docs/#/docs/architecture">A subagent’s work is filed under its parent session.</a></li>
-      <li><a href="docs/#/docs/architecture">Your saved plans are searchable.</a></li>
-      <li><a href="docs/#/docs/architecture">So are prompts you typed while the agent was busy.</a></li>
-      <li><a href="docs/#/docs/architecture">Loaded skill text and old search pages stay out of the index.</a></li>
-    </ul></section>
+      <li><b>Nine views of a session:</b> requests, files, errors, tools and more.</li>
+      <li><b>Private text.</b> What you mark <code>&lt;private&gt;</code> stays out.</li>
+      <li><b>Plans.</b> The ones you saved in Claude Code are searchable.</li>
+      <li><b>Busy prompts.</b> So is what you typed while the agent worked.</li>
+      <li><b>Subagents.</b> Their work is filed under the parent session.</li>
+      <li><b>Clean index.</b> Loaded skill text and old search pages stay out.</li>
+    </ul><p class="group-more"><a href="docs/#/docs/privacy">Privacy in the docs</a></p></section>
     <section class="panel group" aria-labelledby="g2"><h3 id="g2">Check</h3><ul>
-      <li><a href="docs/#/docs/btw-these-too">Names the commit that removed a function.</a></li>
-      <li><a href="docs/#/docs/configuration">Runs again every six hours and at Claude Code compaction.</a></li>
-      <li><a href="docs/#/docs/architecture">Maps the definitions in your repos, in five languages.</a></li>
-      <li><a href="docs/#/docs/mcp-tools">Ask what calls a function, and what it calls.</a></li>
-      <li><a href="docs/#/docs/mcp-tools">Settle an open item by hand.</a></li>
-      <li><a href="docs/#/docs/configuration">Suggests which open items your finished tasks closed.</a></li>
-      <li><a href="docs/#/docs/btw-these-too">Labels results that are Self-Reflect’s own text.</a></li>
-      <li><a href="docs/#/docs/privacy">A local journal shows code before and after.</a></li>
-    </ul></section>
+      <li><b>Named commit.</b> A result says which commit changed or removed the code.</li>
+      <li><b>Map of your code.</b> The definitions in your repositories, in five languages.</li>
+      <li><b>Finished tasks</b> suggest which open items they closed.</li>
+      <li><b>Settle it.</b> Close an open item by hand.</li>
+      <li><b>Own words.</b> Results that are Self-Reflect’s own text carry a label.</li>
+      <li><b>Lessons.</b> Corrections you repeated become draft rules. It writes nothing.</li>
+      <li><b>Journal.</b> A web page on your machine shows dreams, marks and your corrections.</li>
+      <li><b>Self test.</b> Every six hours it checks that it still finds known messages.</li>
+    </ul><p class="group-more"><a href="docs/#/docs/architecture">How it works in the docs</a></p></section>
     <section class="panel group" aria-labelledby="g3"><h3 id="g3">Every session</h3><ul>
-      <li><a href="docs/#/docs/configuration">Weak matches are left out, so your prompt stays clean.</a></li>
-      <li><a href="docs/#/docs/compaction">After compaction, Claude Code can get a pointer to the replaced turns. Codex can get a short note.</a></li>
-      <li><a href="docs/#/docs/compaction">Ask can offer to compact in Claude Code and the Codex terminal. Codex Auto uses its native setting.</a></li>
-      <li><a href="docs/#/docs/companion">Your agent checks each “what if” and says what it found.</a></li>
-      <li><a href="docs/#/docs/mcp-tools">“Remember this” saves a note.</a></li>
-      <li><a href="docs/#/docs/how-the-companion-thinks">Asks “what if” on each agent’s own plan.</a></li>
-      <li><a href="docs/#/docs/companion">One key adds your shorthand to <code>CLAUDE.md</code>.</a></li>
-      <li><a href="docs/#/docs/cli"><code>csr-engine lessons</code> drafts rules from corrections you repeated.</a></li>
-      <li><a href="docs/#/docs/companion">Threads that went quiet come back in Lost and found.</a></li>
-      <li><a href="docs/#/docs/companion">Commits that touched files from your past work show in Changes.</a></li>
-    </ul></section>
+      <li><b>Your project first.</b> A question stays in your project unless you ask for all.</li>
+      <li><b>Same session.</b> After <code>claude -c</code>, the recap names the session you continued.</li>
+      <li><b>You should know.</b> In Claude Code, a note can say what changed in a file since your past work.</li>
+      <li><b>Your shorthand.</b> In Claude Code, one key adds a word you keep explaining to <code>CLAUDE.md</code>.</li>
+      <li><b>Subagents keep their task</b> when they compact in Claude Code.</li>
+    </ul><p class="group-more"><a href="docs/#/docs/hooks">The hooks in the docs</a></p></section>
     <section class="panel group" aria-labelledby="g4"><h3 id="g4">Team</h3><ul>
-      <li><a href="docs/#/docs/bridge">One room per repository, worktrees included.</a></li>
-      <li><a href="docs/#/docs/bridge">The lead is chosen mainly by quota and ability.</a></li>
-      <li><a href="docs/#/docs/bridge">When its quota runs low, the lead hands over.</a></li>
-      <li><a href="docs/#/docs/bridge">Send a note to one agent.</a></li>
-      <li><a href="docs/#/docs/bridge">Copy an invitation for another agent from the Bridge page.</a></li>
-      <li><a href="docs/#/docs/bridge">A side window can join and never take the lead.</a></li>
-      <li><a href="docs/#/docs/bridge">Worker runs stop at the limit you set.</a></li>
-      <li><a href="docs/#/docs/companion">Give the repository shared goals.</a></li>
-    </ul></section>
+      <li><b>The lead</b> is chosen mainly by quota and ability.</li>
+      <li><b>Wake it.</b> A note can wake an idle agent when you ask for it.</li>
+      <li><b>Invite.</b> Copy the steps for another agent to join.</li>
+      <li><b>Side window.</b> It joins and never takes the lead.</li>
+      <li><b>Workers stop</b> when they loop or pass their budget.</li>
+    </ul><p class="group-more"><a href="docs/#/docs/bridge">The Bridge in the docs</a></p></section>
     <section class="panel group" aria-labelledby="g5"><h3 id="g5">Run it</h3><ul>
-      <li><a href="docs/#/docs/installation">One command sets it up.</a></li>
-      <li><a href="docs/#/docs/installation">Setup works with Codex alone.</a></li>
-      <li><a href="docs/#/docs/installation">Codex and agy get memory without the Bridge.</a></li>
-      <li><a href="docs/#/docs/companion">See the week’s meters for Claude, Codex and agy.</a></li>
-      <li><a href="docs/#/docs/companion">A forecast says where your week will end, and which agent has room now.</a></li>
-      <li><a href="docs/#/docs/configuration">Turn on nightly backups. Each is checked before it replaces the last.</a></li>
-      <li><a href="docs/#/docs/installation">Uninstall shows its plan before it removes anything.</a></li>
-      <li><a href="docs/#/docs/cli">Status fits on one line, or in your menu bar.</a></li>
-    </ul></section>
+      <li><b>One command</b> sets up all three agents.</li>
+      <li><b>Codex alone</b> works too.</li>
+      <li><b>No Bridge needed.</b> Codex and agy get memory without it.</li>
+      <li><b>Nightly backup.</b> Turn it on. Each copy is checked before it replaces the last.</li>
+      <li><b>Push guard.</b> Add a file, and it blocks Claude Code’s pushes to the branches you name.</li>
+      <li><b>Status</b> fits on one line, or in your menu bar.</li>
+      <li><b>Old program.</b> Results say when a session still runs the old build.</li>
+      <li><b>Uninstall</b> shows its plan first.</li>
+      <li><b>Off switches.</b> The automatic features have one. The docs list them.</li>
+    </ul><p class="group-more"><a href="docs/#/docs/installation">Installation in the docs</a></p></section>
   </div>
 </section>
 
@@ -668,6 +732,7 @@
           <tr><th scope="row">Checks decisions with git</th><td data-s="on">On</td></tr>
           <tr><th scope="row">Help with a compaction</th><td data-s="on">On</td></tr>
           <tr><th scope="row">What-if questions</th><td data-s="on">On</td></tr>
+          <tr><th scope="row">Dreams go to your agent</th><td data-s="br">With the Bridge</td></tr>
           <tr><th scope="row">Notes between agents</th><td data-s="br">With the Bridge</td></tr>
           <tr><th scope="row">Panel beside your agent</th><td data-s="on">On</td></tr>
         </tbody>
@@ -699,6 +764,7 @@
           <tr><th scope="row">Compact offers</th><td data-s="br">With the Bridge hooks</td></tr>
           <tr><th scope="row">Note after a compaction</th><td data-s="on">On</td></tr>
           <tr><th scope="row">What-if questions</th><td data-s="on">On</td></tr>
+          <tr><th scope="row">Dreams go to your agent</th><td data-s="br">With the Bridge</td></tr>
           <tr><th scope="row">Notes between agents</th><td data-s="br">With the Bridge</td></tr>
           <tr><th scope="row">Panel beside your agent</th><td data-s="on">On, in herdr</td></tr>
         </tbody>
@@ -727,6 +793,7 @@
           <tr><th scope="row">Checks decisions with git</th><td data-s="on">On</td></tr>
           <tr><th scope="row">Help with a compaction</th><td data-s="no">Not yet</td></tr>
           <tr><th scope="row">What-if questions</th><td data-s="on">On</td></tr>
+          <tr><th scope="row">Dreams go to your agent</th><td data-s="no">Not yet</td></tr>
           <tr><th scope="row">Notes between agents</th><td data-s="br">With the Bridge</td></tr>
           <tr><th scope="row">Panel beside your agent</th><td data-s="on">On, in herdr</td></tr>
         </tbody>
@@ -839,7 +906,7 @@
 <footer class="foot">
   <nav aria-label="Footer">
     <div><h2>This page</h2><ul>
-      <li><a href="#offline">Offline, one binary</a></li><li><a href="#research">Benchmark</a></li><li><a href="#keep">Keep the conversation</a></li><li><a href="#compaction">Compact at a pause</a></li><li><a href="#search">Search</a></li><li><a href="#check">Check the code</a></li><li><a href="#team">Work as a team</a></li><li><a href="#everything">All features</a></li>
+      <li><a href="#companion">The panel</a></li><li><a href="#offline">Offline, one binary</a></li><li><a href="#research">Benchmark</a></li><li><a href="#keep">Keep the conversation</a></li><li><a href="#compaction">Auto compact</a></li><li><a href="#search">Search</a></li><li><a href="#check">Check the code</a></li><li><a href="#team">Work as a team</a></li><li><a href="#everything">Everything else</a></li>
     </ul></div>
     <div><h2>Docs</h2><ul>
       <li><a href="docs/#/docs/quickstart">Quick start</a></li><li><a href="docs/#/docs/architecture">Architecture</a></li><li><a href="docs/#/docs/mcp-tools">Tools</a></li><li><a href="docs/#/docs/configuration">Settings</a></li><li><a href="docs/#/docs/privacy">Privacy</a></li><li><a href="docs/#/docs/troubleshooting">Troubleshooting</a></li><li><a href="docs/#/docs/whats-new">What’s new</a></li>
@@ -855,6 +922,7 @@
 <script src="assets/scenes.js"></script>
 <script src="assets/site.js"></script>
 <script src="assets/st.js" defer></script>
+<script src="assets/art/art.js" defer></script>
 <script type="module" src="assets/anatomy/anatomy.js"></script>
 </body>
 </html>

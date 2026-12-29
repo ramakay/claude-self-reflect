@@ -18,6 +18,7 @@ const VIEWS = {
   bridge: { at: F.screen, box: [250, 210], lit: 'screen', moves: 'console' },
   usage: { at: F.screen, box: [270, 225], lit: 'screen', moves: 'console' },
   duck: { at: F.screen, box: [270, 225], lit: 'screen', moves: 'console' },
+  compact: { at: F.screen, box: [270, 225], lit: 'screen', moves: 'console' },
 };
 // What stands on the machine's own small screen.
 const CONSOLE = {
@@ -25,6 +26,7 @@ const CONSOLE = {
   bridge: ['Claude Code leads', 'Codex', 'agy', 'Notes'],
   usage: ['Claude', 'Codex', 'Gemini', 'This week'],
   duck: ['New question', 'Sent', 'Checked', 'Verdict'],
+  compact: ['Context full', 'A pause', 'Compact now?', 'Not now'],
 };
 const FULL = 10; // seconds: every move has ended by then
 
