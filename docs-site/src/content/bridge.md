@@ -71,6 +71,8 @@ Run `csr-engine companion bridge team` for the recipient's session id. Then ask 
 
 Your prompt hook shows a short summary with an id. Call `csr_bridge_pull` with that id for the whole note. Then call `csr_bridge_ack` with the id in `ids`.
 
+A pull with no id, cursor or filter shows your notes first. These are notes with your session ID in `to` that you have not acknowledged. They come newest first and take at most half of the page. The rest of the list follows. `csr-engine companion bridge pull` does the same.
+
 A note arrives like this:
 
 - **At your next prompt:** at most 2 notes, in at most 512 bytes.

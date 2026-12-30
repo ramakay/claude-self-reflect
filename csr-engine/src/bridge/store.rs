@@ -1100,6 +1100,10 @@ impl BridgeStore {
             if options.opens_history() && options.since_seq.is_none() {
                 history::rank(conn, room, Some(recipient), &mut filtered, now)?;
             }
+            if let Some(moved) = options.addressed_first {
+                let half = options.limit.clamp(1, 50) / 2;
+                moved.set(history::addressed_first(conn, recipient, &mut filtered, half)?);
+            }
             filtered.truncate(options.limit.clamp(1, 50));
             delivery::render_lead_blockers_for_recipient(conn, recipient, &mut filtered)?;
 

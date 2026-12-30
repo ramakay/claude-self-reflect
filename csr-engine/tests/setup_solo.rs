@@ -350,17 +350,11 @@ async fn plain_setup_verifies_hosts_and_reads_original_codex_turn_after_compacti
         &["Codex: already registered"],
     );
     assert_eq!(fs::read_to_string(&config).unwrap(), installed_config);
+    // This setup answered no to Dreams: only the person's own Stop hook is left.
+    let foreign_stop =
+        serde_json::from_str::<Value>(foreign_hooks).unwrap()["hooks"]["Stop"][0].clone();
     let decoded: Value = serde_json::from_str(&fs::read_to_string(&hooks).unwrap()).unwrap();
-    let stop = decoded["hooks"]["Stop"].as_array().unwrap();
-    assert_eq!(stop.len(), 2);
-    assert_eq!(
-        stop[0],
-        serde_json::from_str::<Value>(foreign_hooks).unwrap()["hooks"]["Stop"][0]
-    );
-    assert!(stop[1]["hooks"][0]["command"]
-        .as_str()
-        .unwrap()
-        .ends_with("stop-what-if"));
+    assert_eq!(decoded["hooks"]["Stop"], json!([foreign_stop]));
     assert_eq!(
         decoded["hooks"]["PostToolUse"][0]["matcher"],
         "^apply_patch$"
@@ -410,6 +404,17 @@ async fn plain_setup_verifies_hosts_and_reads_original_codex_turn_after_compacti
     assert!(fs::read_to_string(&hooks)
         .unwrap()
         .contains("prompt-submit-memory"));
+
+    let turned_on = fixture.setup("", "", &["setup", "--what-if", "codex", "on"]);
+    assert!(turned_on.status.success(), "{turned_on:?}");
+    let decoded: Value = serde_json::from_str(&fs::read_to_string(&hooks).unwrap()).unwrap();
+    let stop = decoded["hooks"]["Stop"].as_array().unwrap();
+    assert_eq!(stop.len(), 2, "{decoded}");
+    assert_eq!(stop[0], foreign_stop);
+    assert!(stop[1]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .ends_with("stop-what-if"));
 
     let captured = fixture
         .command(bin)

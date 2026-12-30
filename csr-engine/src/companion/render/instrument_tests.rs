@@ -459,6 +459,17 @@ fn classic_dream_delivery_words_follow_the_log() {
     dream_delivery_meta(&c.dream, &mut bits);
     assert_eq!(bits, ["Answered"]);
 }
+
+#[test]
+fn classic_dream_card_shows_only_its_own_look_tokens() {
+    let mut c = drill_composition(0, 1, false);
+    c.dream.top["usage"] = json!({"input_tokens":2000,"cache_creation_input_tokens":1800,
+        "output_tokens":300,"cache_read_input_tokens":38000});
+    c.dream.look["usage"] = json!({"input_tokens":9999});
+    assert!(meta(&c).contains("This look: 4.1k new, 38k from cache"));
+    c.dream.top["usage"] = Value::Null;
+    assert!(!meta(&c).contains("This look:"));
+}
 fn drill_keys() -> [(&'static str, Open); 3] {
     [
         (

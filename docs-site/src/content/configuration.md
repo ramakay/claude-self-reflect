@@ -27,11 +27,12 @@ On macOS, `setup` copies the `CSR_*` variables of its own process (except instal
 | Ratification only | `CSR_NO_RATIFICATION=1` |
 | Batch API narrator (runs only with `ANTHROPIC_API_KEY`) | `csr-engine daemon --no-ai` |
 | Dreams: the daemon's checks against git | `CSR_NO_DREAMING=1` (on macOS, run setup again with it), or decline Dreams at setup |
-| Live what-if checks | `CSR_NO_DREAMING=1` for all agents, or Dreams in `/config` for Claude Code |
+| Live what-if checks | Decline Dreams at setup, set `CSR_NO_DREAMING=1` for all agents, or use Dreams in `/config` for Claude Code |
 | The extra dream pass at Claude Code compaction | `CSR_NO_DREAM_ON_COMPACT=1` |
 | Dream lines added to prompts | `CSR_NO_DREAM_INJECT=1` |
 | The Companion's queue of replies to judge | `CSR_NO_DREAM_VERDICT=1` |
-| Dream notes on search results and status | `CSR_DREAM_CONSUMPTION=off` |
+| Dream notes on search results, `csr_why` and status | `CSR_DREAM_CONSUMPTION=off` |
+| Past work that arrives with a prompt, in any agent | `CSR_NO_PROMPT_RECALL=1` |
 | Anti-patterns and code-graph slices on prompts | `CSR_NO_ANTI_PATTERNS=1`, `CSR_NO_GRAPH_SLICES=1` |
 | Prompt recall, recaps and local edit tracking in Codex and agy | `CSR_NO_HOST_MEMORY=1` |
 | Intent capture, task resolution proposals | `CSR_NO_INTENT_CAPTURE=1`, `CSR_NO_TASK_RESOLUTION=1` |
@@ -59,11 +60,10 @@ On macOS, `setup` copies the `CSR_*` variables of its own process (except instal
 
 `CSR_NO_SECRET_SCRUB` also turns off a feature, the secret scrub. Do not set it: copies made with it can keep credentials.
 
-Declining Dreams at setup stops only the daemon’s night passes. The agents keep their own what-if settings. `CSR_NO_DREAMING=1` stops live checks too.
+Declining Dreams at setup stops night passes and live what-if checks in Claude Code, Codex and agy. Claude Code applies the choice to Dreams in `/config` when the plugin starts. If the host refuses the change, Claude Code's live looks stay off. You can later change Dreams in `/config` after the choice is applied. For Codex and agy, use `csr-engine setup --what-if codex on` or `csr-engine setup --what-if agy on` to turn their live looks back on. An upgrade keeps the daemon's previous decline and respects later choices for each agent. To turn night passes back on, run `csr-engine setup` in a terminal and answer yes to Dreams. It also restores switches turned off by setup and respects per-agent switches you turned off yourself. If a vendor setting or hook fails to update, setup continues and prints the command to retry the change.
 
 These automatic features have no switch of their own:
 
-- Prompt recall in Claude Code. Remove the hook or uninstall.
 - In Claude Code, episode capture at Stop, edit tracking after a tool call and the snapshot before compaction.
 - Import of Claude transcripts and file watching by the daemon.
 - Daemon extraction, consolidation, plan import, session registry, nightly re-ranker training, database upkeep and the hourly Bridge backup (the last 24 are kept).
@@ -163,7 +163,7 @@ Anthropic API workers resolve credentials separately from Claude Code. `companio
 | `CSR_NIGHT_ACTOR_CMD` | Select the external night actor command for dream work. |
 | `CSR_DREAM_INTERVAL_SECS`, `CSR_DREAM_IDLE_MINS` | Set the normal cadence in seconds (default 21,600) and the idle threshold in minutes (default 30). |
 | `CSR_DREAM_FLOOR_HOUR`, `CSR_DREAM_FLOOR_GRACE_HOURS` | Set the local hour (0 to 23, default 3) and the grace period in hours (1 to 23, default 6) for a missed pass. |
-| `CSR_DREAM_CONSUMPTION` | `annotate` (default) adds dream-verdict notes with commit receipts to search results and shows verdict counts in status. `full` (also `1` or `true`) additionally lowers the rank of affected results and adds the “Learnt-then-retired while away” recap. `off` (also `0` or `false`) disables all four effects. Unrecognized values use `annotate`. |
+| `CSR_DREAM_CONSUMPTION` | `annotate` (default) adds dream-verdict notes with commit receipts to search results and `csr_why`, and shows verdict counts in status. `full` (also `1` or `true`) additionally lowers the rank of affected search results and adds the “Learnt-then-retired while away” recap. `off` (also `0` or `false`) disables all four effects. Unrecognized values use `annotate`. |
 | `CSR_DREAM_WRITER` | Set to `claude` to select the Claude writer for Companion Dreams. |
 | `CSR_JOURNAL_PORT`, `CSR_JOURNAL_NO_SCAN` | Set the journal's loopback port (default 7373), or use `1` to skip report-time scanning. |
 

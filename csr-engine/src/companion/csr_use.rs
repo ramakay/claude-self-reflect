@@ -132,7 +132,7 @@ fn usage_recorded(usage: &Value) -> bool {
     .any(|key| usage[*key].as_f64().is_some_and(|n| n >= 0.))
 }
 
-fn recorded_tokens(usage: &Value) -> Option<Tokens> {
+pub(super) fn recorded_tokens(usage: &Value) -> Option<Tokens> {
     tokens(Shape::Claude, usage).filter(|_| usage_recorded(usage))
 }
 

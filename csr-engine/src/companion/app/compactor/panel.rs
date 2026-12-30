@@ -74,6 +74,8 @@ pub(super) fn begin(
             s.armed = None;
         }
         s.compacting = true;
+        // This compaction is what was owed; a turn that overtakes it makes it owed again.
+        s.owed = false;
         s.stage = Stage::Preparing;
         s.making = Some(at.clone());
         Some(operation.unwrap_or_else(|| flow::next_op(s, stamp)))
@@ -141,6 +143,7 @@ enum Won {
 
 async fn cancel(cx: &Ctx, out: &Out) -> Result<&'static str> {
     let won = cx.kept(|s: &mut Compactor| {
+        s.owed = false;
         if let Some(at) = s.armed.take() {
             s.cancelled_at = Some(at.ctx);
             return Won::Armed(at, std::mem::take(&mut s.timers));

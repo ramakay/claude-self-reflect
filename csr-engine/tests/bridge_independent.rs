@@ -290,8 +290,12 @@ impl Room {
     }
 
     fn independent_prompt(&self, set_env: bool) {
-        // Native hooks can skip one prompt when the bounded enrollment lock is busy.
-        let brief_delivered = (0..3).any(|_| self.prompt(set_env).contains("Next: independent."));
+        // A native hook skips a prompt when the enrollment lock is busy, or when a loaded machine
+        // does not answer inside its time limit: the next prompt does it. Three prompts as before,
+        // and up to ten while nothing was saved yet.
+        let brief_delivered = (0..10)
+            .take_while(|turn| *turn < 3 || !self.independent(&self.relay.session))
+            .any(|_| self.prompt(set_env).contains("Next: independent."));
         assert!(
             self.independent(&self.relay.session),
             "independent mode was not persisted"

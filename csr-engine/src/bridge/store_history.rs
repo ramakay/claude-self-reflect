@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
@@ -16,12 +17,44 @@ pub(crate) struct PullOptions<'a> {
     pub thread: Option<&'a str>,
     /// MCP settles replay only for entries that fit its final response.
     pub defer_replays: bool,
+    /// Set for a default pull: the caller's addressed notes move to the front,
+    /// and the cell receives how many did.
+    pub addressed_first: Option<&'a Cell<usize>>,
 }
 
 impl PullOptions<'_> {
     pub(super) fn opens_history(&self) -> bool {
         self.since.is_some() || self.before.is_some() || self.thread.is_some()
     }
+}
+
+/// The page is cut at its limit, so move up to `max` notes that are addressed to
+/// the caller and not acknowledged to the front, newest first. All other notes keep
+/// their order, which the sequence cursor counts on. Returns how many moved.
+pub(super) fn addressed_first(
+    conn: &Connection,
+    recipient: &str,
+    items: &mut [BridgeItem],
+    max: usize,
+) -> Result<usize> {
+    let mut stmt =
+        conn.prepare("SELECT item_id FROM bridge_inbox WHERE recipient = ?1 AND state = 'acked'")?;
+    let acked = stmt
+        .query_map([recipient], |row| row.get(0))?
+        .collect::<rusqlite::Result<HashSet<String>>>()?;
+    let mut mine: Vec<i64> = items
+        .iter()
+        .filter(|item| item.to.as_deref() == Some(recipient) && !acked.contains(&item.id))
+        .map(|item| item.seq)
+        .collect();
+    mine.sort_unstable_by(|a, b| b.cmp(a));
+    mine.truncate(max);
+    // A stable sort: the notes that do not move share one key.
+    items.sort_by_key(|item| match mine.contains(&item.seq) {
+        true => (0, -item.seq),
+        false => (1, 0),
+    });
+    Ok(mine.len())
 }
 
 fn utc(seconds: f64) -> DateTime<Utc> {

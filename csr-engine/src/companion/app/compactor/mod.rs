@@ -4,7 +4,8 @@
 //! the removed `compact.ts` (the rules, in `rules`).
 //!
 //! The entries, on the keys `app::table()` names: `stop`, `watched`, `seen`, `turn_start`,
-//! `turn_complete`, `edit`, `marker`, `config` and `start`. The TypeScript registers the first
+//! `turn_complete`, `step` (the notice in a running turn, in `notice`), `edit`, `marker`,
+//! `config` and `start`. The TypeScript registers the first
 //! three only when `autoCompact` is not `off`, and reloads when the setting changes; the engine
 //! lives on, so each of them asks the setting when it runs (`config.list`, once, then what a
 //! `/config` write says).
@@ -16,6 +17,7 @@
 //! table: `on_press` is what the band's code calls for `compact-now` and `compact-cancel`.
 
 mod flow;
+mod notice;
 pub mod outside;
 pub mod panel;
 pub mod rules;
@@ -91,6 +93,14 @@ pub struct Compactor {
     /// When the running turn started.
     pub(crate) turn_at: f64,
     pub(crate) turn_running: bool,
+    /// One more at each turn that starts: an operation knows whether a turn overtook it.
+    pub(crate) turns: u64,
+    /// A forced compaction a turn overtook: it runs at the next turn end that allows it.
+    pub(crate) owed: bool,
+    /// The turn that was told a compaction comes at its end.
+    pub(crate) noticed: Option<String>,
+    /// The turn whose payback was read for that notice.
+    pub(crate) looked: Option<String>,
     /// AskUserQuestion calls still open.
     pub(crate) asking: i64,
     pub(crate) edits: u64,
@@ -479,6 +489,7 @@ pub fn register_with(t: &mut Table, out: Out) {
                     return Ok(Reply::none());
                 }
                 cx.kept(|s: &mut Compactor| s.turn_running = false);
+                let _ = notice::drop_notice(&cx, &out).await;
                 let answered = e["reason"] == "answer";
                 let compacting = cx.kept(|s: &mut Compactor| s.compacting);
                 if answered && !compacting && is_person(&cx).await {
@@ -489,6 +500,18 @@ pub fn register_with(t: &mut Table, out: Out) {
                     s.commit = None;
                     s.gate = false;
                 });
+                Ok(Reply::none())
+            }
+        }),
+    );
+    let o = out.clone();
+    t.after(
+        "step",
+        "compactor",
+        handler(move |cx, told| {
+            let out = o.clone();
+            async move {
+                let _ = notice::stepped(&cx, &out, &told).await;
                 Ok(Reply::none())
             }
         }),
@@ -507,6 +530,8 @@ pub fn register_with(t: &mut Table, out: Out) {
                     return Ok(Reply::none());
                 }
                 let attended = cx.kept(|s: &mut Compactor| {
+                    // A draft typed while no turn runs: the person is there, nothing is owed.
+                    s.owed &= s.turn_running;
                     s.armed
                         .as_ref()
                         .is_some_and(|armed| armed.mode == Mode::Attended)
@@ -601,37 +626,13 @@ pub fn register(t: &mut Table) {
     register_with(t, Arc::new(Here::new()));
 }
 
-/// The band while CSR counts down or offers; none when it does neither. `quiet`: no hotkeys of
-/// its own (another band that asks is under it).
-pub async fn compact_band_quiet(cx: &Ctx, quiet: bool) -> Option<Value> {
-    let shown = cx
-        .store
-        .get(&cx.sid, "compact")
-        .ok()
-        .flatten()
-        .filter(|view| !view.is_null())?;
-    let ctx = shown["ctx"].as_f64().unwrap_or(0.);
-    let why = shown["why"].as_str().unwrap_or("");
-    let text = if shown["kind"] == "countdown" {
-        let left = shown["endsAt"].as_f64().unwrap_or(0.) - cx.clock.now();
-        countdown_text(left, ctx, why)
-    } else {
-        let payback: Option<Payback> = serde_json::from_value(shown["payback"].clone()).ok();
-        offer_text(ctx, payback.as_ref(), why)
-    };
-    let node = |kind: &str, props: Value, children: Vec<Value>| json!({ "type": kind, "props": props, "children": children });
-    let button = |key: &str, hotkey: &str, label: &str, role: Option<&str>| {
-        let mut props = json!({ "key": key, "hotkey": hotkey, "plain": true, "label": label });
-        if let Some(role) = role {
-            props["role"] = json!(role);
-        }
-        node(
-            "Box",
-            json!({ "marginRight": 3 }),
-            vec![node("Button", props, vec![])],
-        )
-    };
-    let lead = node(
+fn node(kind: &str, props: Value, children: Vec<Value>) -> Value {
+    json!({ "type": kind, "props": props, "children": children })
+}
+
+/// CSR's line on the band.
+fn band_line(text: &str) -> Value {
+    node(
         "Box",
         json!({ "flexDirection": "row", "alignItems": "flex-start" }),
         vec![
@@ -646,7 +647,50 @@ pub async fn compact_band_quiet(cx: &Ctx, quiet: bool) -> Option<Value> {
             ),
             node("Text", json!({ "wrap": "wrap" }), vec![json!(text)]),
         ],
-    );
+    )
+}
+
+fn band_box(children: Vec<Value>) -> Value {
+    node(
+        "Box",
+        json!({ "flexDirection": "column", "marginTop": 1 }),
+        children,
+    )
+}
+
+/// The band while CSR counts down, offers, or has told a running turn what comes at its end; none
+/// when it does none of these. `quiet`: no hotkeys of its own (another band that asks is under
+/// it).
+pub async fn compact_band_quiet(cx: &Ctx, quiet: bool) -> Option<Value> {
+    let shown = cx
+        .store
+        .get(&cx.sid, "compact")
+        .ok()
+        .flatten()
+        .filter(|view| !view.is_null());
+    let Some(shown) = shown else {
+        return notice::shown(cx).map(|text| band_box(vec![band_line(&text)]));
+    };
+    let ctx = shown["ctx"].as_f64().unwrap_or(0.);
+    let why = shown["why"].as_str().unwrap_or("");
+    let text = if shown["kind"] == "countdown" {
+        let left = shown["endsAt"].as_f64().unwrap_or(0.) - cx.clock.now();
+        countdown_text(left, ctx, why)
+    } else {
+        let payback: Option<Payback> = serde_json::from_value(shown["payback"].clone()).ok();
+        offer_text(ctx, payback.as_ref(), why)
+    };
+    let button = |key: &str, hotkey: &str, label: &str, role: Option<&str>| {
+        let mut props = json!({ "key": key, "hotkey": hotkey, "plain": true, "label": label });
+        if let Some(role) = role {
+            props["role"] = json!(role);
+        }
+        node(
+            "Box",
+            json!({ "marginRight": 3 }),
+            vec![node("Button", props, vec![])],
+        )
+    };
     let below = if quiet {
         node(
             "Box",
@@ -672,11 +716,7 @@ pub async fn compact_band_quiet(cx: &Ctx, quiet: bool) -> Option<Value> {
             ],
         )
     };
-    Some(node(
-        "Box",
-        json!({ "flexDirection": "column", "marginTop": 1 }),
-        vec![lead, below],
-    ))
+    Some(band_box(vec![band_line(&text), below]))
 }
 
 /// The band while CSR counts down or offers (compactBand).

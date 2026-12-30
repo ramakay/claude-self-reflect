@@ -12,11 +12,8 @@
 //! - the pane reads `dreams_on` from `~/.claude/settings.json`, which is on unless the plugin's
 //!   `dreams` option was set to false: on.
 //!
-//! A decline is recorded for the dreamer only. The plugin option's default is "on" and the card is
-//! the one place that writes it, so the row is left out: the card still shows for a decline and is
-//! the off/on switch for the pane. A silent default (no tty, no `CSR_DREAMS_CONSENT`) is not an
-//! answer from a person either, so it records consent for the dreamer, as it always did, and
-//! leaves the card to ask.
+//! A decline also switches off the vendor readers and leaves a pending answer for the Claude
+//! plugin to apply to its own config. A silent default leaves the card to ask.
 
 use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -26,6 +23,7 @@ use serde_json::json;
 
 use crate::bridge::instructions::{self, Targets};
 use crate::bridge::{duck_setting, handoff_config, item::Provider, scope, setup_vendors};
+use crate::companion::paths::Paths;
 use crate::companion::store::{self, Store, MACHINE};
 use crate::daemon::dream_cadence;
 use crate::dream::policy::{self, EffortTier, NightEstimate};
@@ -111,10 +109,9 @@ pub(crate) fn plan(preset: Preset, interactive: bool) -> Plan {
     }
 }
 
-/// Does this decision close the card's question? Only an answer a person gave, and only a yes:
-/// see the module doc for why a decline and a silent default leave the card in place.
-pub(crate) fn closes_the_card(granted: bool, basis: Basis) -> bool {
-    granted && matches!(basis, Basis::Installer | Basis::Asked)
+/// Does this decision close the card's question? A silent default is not an answer.
+pub(crate) fn closes_the_card(_granted: bool, basis: Basis) -> bool {
+    basis != Basis::Default
 }
 
 /// Is this run allowed to ask an interactive question? `CSR_AUTO_SETUP=1`
@@ -131,17 +128,35 @@ pub(crate) fn interactive() -> bool {
     std::io::stdin().is_terminal()
 }
 
-/// Write the card's answer row for "on", unless a row is already there (a re-run must not
-/// overwrite a choice made in the card). Returns whether it wrote one.
-pub(crate) fn record_dreams_answer(store: &Store, granted: bool, now_ms: u64) -> Result<bool> {
-    if store.get(MACHINE, CARD_ANSWER_KEY)?.is_some() {
+/// Preserve manual choices on yes, and remember whether setup has a config change to apply.
+pub(crate) fn record_dreams_answer(
+    store: &Store,
+    granted: bool,
+    basis: Basis,
+    now_ms: u64,
+) -> Result<bool> {
+    let mut answer = json!({"value":granted,"at":now_ms,"from":"setup"});
+    if !granted {
+        answer["applied"] = json!(false);
+    }
+    if basis == Basis::Default {
         return Ok(false);
     }
-    store.set(
-        MACHINE,
-        CARD_ANSWER_KEY,
-        &json!({ "value": granted, "at": now_ms, "from": "setup" }),
-    )?;
+    if basis == Basis::Kept {
+        return store.insert_if_missing(MACHINE, CARD_ANSWER_KEY, &answer);
+    }
+    let previous = store.get(MACHINE, CARD_ANSWER_KEY)?;
+    if let Some(previous) = previous {
+        let setup_no = previous["from"] == "setup" && previous["value"] == false;
+        if granted && !setup_no {
+            return Ok(false);
+        }
+        if previous["from"] == "setup" && previous["restore"] == true {
+            answer["restore"] = json!(true);
+            answer["applied"] = json!(false);
+        }
+    }
+    store.set(MACHINE, CARD_ANSWER_KEY, &answer)?;
     Ok(true)
 }
 
@@ -161,24 +176,32 @@ fn now_ms() -> u64 {
 /// than silently assuming consent.
 pub(super) fn dreaming_consent_step(storage: &Storage) -> Result<bool> {
     let preset = parse_preset(std::env::var("CSR_DREAMS_CONSENT").ok().as_deref());
+    let paths = Paths::from_env();
     let card_store = Store::at(store::default_path());
+    let plan = keep_decline(
+        plan(preset, interactive()),
+        dream_cadence::consent_declined(storage),
+    );
     consent_step(
         storage,
         &card_store,
-        keep_decline(
-            plan(preset, interactive()),
-            dream_cadence::consent_declined(storage),
-        ),
+        &paths,
+        plan,
         &mut ask_yes_default_yes,
+        &mut |provider, on| super::hosts::set_dreams_reader_hook(&paths, provider, on),
+        &mut |line| eprintln!("  {line}"),
     )
 }
 
-/// The effects of [`dreaming_consent_step`], with the store and the question passed in.
+/// The effects of [`dreaming_consent_step`], with the stores, paths and host calls passed in.
 fn consent_step(
     storage: &Storage,
     card_store: &Store,
+    paths: &Paths,
     plan: Plan,
     ask: &mut dyn FnMut(&str) -> bool,
+    update_reader: &mut dyn FnMut(Provider, bool) -> Result<()>,
+    warn: &mut dyn FnMut(&str),
 ) -> Result<bool> {
     let tier = policy::effort_tier();
     let estimate = night_estimate(storage, tier);
@@ -186,7 +209,7 @@ fn consent_step(
     eprintln!("[7/8] Dreaming (overnight review of your open work)");
     eprintln!("  While Claude Code is idle, CSR re-checks open todos and blockers");
     eprintln!("  against the code as it stands now, and writes what it can prove.");
-    eprintln!("  What-if questions use your agent's own plan. For Codex and agy they are on unless you set `csr-engine setup --what-if codex off` or `csr-engine setup --what-if agy off`.");
+    eprintln!("  What-if questions use your agent's own plan. Declining Dreams stops live looks in Claude Code, Codex and agy as well as night passes.");
     eprintln!("  Cost: {}", estimate.label(tier));
     eprintln!(
         "  Effort tier '{}' ({} reasoning, up to {} episodes per pass) — change with CSR_DREAM_EFFORT=less|balanced|max.",
@@ -204,13 +227,13 @@ fn consent_step(
             "  Dreaming: on (you agreed at the installer prompt). CSR_NO_DREAMING=1 turns it off; an installed daemon sees it only after setup runs again with it set."
         ),
         (false, Basis::Installer) => eprintln!(
-            "  Dreaming: off (you declined at the installer prompt); the daemon will not run night passes."
+            "  Dreaming: off (you declined at the installer prompt). Night passes and live looks are off."
         ),
         (_, Basis::Default) => {
             eprintln!("  Non-interactive run — keeping the default (enabled).")
         }
         (_, Basis::Kept) => eprintln!(
-            "  Dreaming: stays off (you declined it before). Run `csr-engine setup` in a terminal to turn it on."
+            "  Dreaming: night passes stay off (you declined them before). Run `csr-engine setup` in a terminal to turn them on."
         ),
         _ => {}
     }
@@ -220,15 +243,28 @@ fn consent_step(
         if granted {
             eprintln!("  Dreaming enabled. Turn it off with CSR_NO_DREAMING=1; an installed daemon sees it only after setup runs again with it set.");
         } else {
-            eprintln!("  Dreaming declined; the daemon will not run night passes.");
+            eprintln!("  Dreaming declined. Night passes and live looks are off.");
         }
     }
-    if closes_the_card(granted, basis) {
+    let wrote_answer = if closes_the_card(granted, basis) {
         // The card's step is answered, so it does not ask again. Never fails setup.
-        if let Err(error) = record_dreams_answer(card_store, granted, now_ms()) {
-            eprintln!(
-                "  Warning: could not record the answer for the in-session Dreams card: {error}"
-            );
+        match record_dreams_answer(card_store, granted, basis, now_ms()) {
+            Ok(wrote) => wrote,
+            Err(error) => {
+                warn(&format!(
+                    "Warning: could not save the answer for the in-session Dreams card: {error}"
+                ));
+                false
+            }
+        }
+    } else {
+        false
+    };
+    // A kept decline migrates the old daemon-only choice once. After that the agent switches
+    // belong to the person, even if the daemon still keeps the original decline.
+    if matches!(basis, Basis::Asked | Basis::Installer) || (basis == Basis::Kept && wrote_answer) {
+        if let Err(error) = super::hosts::apply_dreams_consent(paths, granted, update_reader) {
+            warn(&format!("Warning: {error:#}. Setup will continue."));
         }
     }
     Ok(granted)
@@ -739,8 +775,28 @@ mod tests {
 
     fn tempstore() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::at(dir.path().join("csr-companion").join("companion.db"));
+        let paths = crate::companion::paths::Paths::new(dir.path().to_path_buf());
+        let store = Store::at(paths.keep.join("companion.db"));
         (dir, store)
+    }
+
+    fn fixture_step(
+        storage: &Storage,
+        store: &Store,
+        dir: &tempfile::TempDir,
+        plan: Plan,
+        ask: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<bool> {
+        let paths = crate::companion::paths::Paths::new(dir.path().to_path_buf());
+        consent_step(
+            storage,
+            store,
+            &paths,
+            plan,
+            ask,
+            &mut |_, _| Ok(()),
+            &mut |_| {},
+        )
     }
 
     // ── what CSR_DREAMS_CONSENT means (pure) ──
@@ -801,24 +857,32 @@ mod tests {
     fn an_upgrade_through_the_installer_keeps_dreams_off_after_a_decline() {
         let storage = Storage::open_memory().unwrap();
         dream_cadence::record_consent(&storage, false).unwrap();
-        let (_dir, store) = tempstore();
+        let (dir, store) = tempstore();
         let p = keep_decline(
             plan(Preset::Yes, false),
             dream_cadence::consent_declined(&storage),
         );
-        let granted = consent_step(&storage, &store, p, &mut |_| panic!("asked")).unwrap();
+        let granted = fixture_step(&storage, &store, &dir, p, &mut |_| panic!("asked")).unwrap();
         assert!(!granted);
         assert!(dream_cadence::consent_declined(&storage));
-        assert_eq!(store.get(MACHINE, CARD_ANSWER_KEY).unwrap(), None);
+        assert_eq!(
+            store.get(MACHINE, CARD_ANSWER_KEY).unwrap().unwrap()["value"],
+            false
+        );
+        let paths = crate::companion::paths::Paths::new(dir.path().to_path_buf());
+        for provider in [Provider::Codex, Provider::Agy] {
+            assert!(!crate::companion::neon::native::enabled(&paths, provider));
+        }
     }
 
     #[test]
-    fn only_a_yes_from_a_person_closes_the_card() {
+    fn an_answer_from_a_person_or_a_kept_decline_closes_the_card() {
         assert!(closes_the_card(true, Basis::Installer));
         assert!(closes_the_card(true, Basis::Asked));
         assert!(!closes_the_card(true, Basis::Default));
-        assert!(!closes_the_card(false, Basis::Installer));
-        assert!(!closes_the_card(false, Basis::Asked));
+        assert!(closes_the_card(false, Basis::Installer));
+        assert!(closes_the_card(false, Basis::Asked));
+        assert!(closes_the_card(false, Basis::Kept));
         assert!(!closes_the_card(false, Basis::Default));
     }
 
@@ -827,7 +891,7 @@ mod tests {
     #[test]
     fn the_answer_row_has_the_shape_the_card_writes() {
         let (_dir, store) = tempstore();
-        assert!(record_dreams_answer(&store, true, 1_700_000_000_123).unwrap());
+        assert!(record_dreams_answer(&store, true, Basis::Asked, 1_700_000_000_123).unwrap());
         let row = store.get(MACHINE, "setup:answer:dreams").unwrap().unwrap();
         assert_eq!(
             row,
@@ -845,7 +909,7 @@ mod tests {
                 &json!({ "value": false, "at": 5 }),
             )
             .unwrap();
-        assert!(!record_dreams_answer(&store, true, 9).unwrap());
+        assert!(!record_dreams_answer(&store, true, Basis::Asked, 9).unwrap());
         assert_eq!(
             store.get(MACHINE, CARD_ANSWER_KEY).unwrap().unwrap()["value"],
             false,
@@ -859,7 +923,7 @@ mod tests {
         let storage = Storage::open_memory().unwrap();
         let (dir, store) = tempstore();
         let mut asked = 0usize;
-        consent_step(&storage, &store, plan, &mut |_| {
+        fixture_step(&storage, &store, &dir, plan, &mut |_| {
             asked += 1;
             answer
         })
@@ -886,11 +950,14 @@ mod tests {
     }
 
     #[test]
-    fn installer_no_records_a_decline_without_asking_and_leaves_the_card() {
+    fn installer_no_records_a_decline_without_asking_and_closes_the_card() {
         let (storage, store, _dir, asked) = run_step(plan(Preset::No, true), true);
         assert_eq!(asked, 0);
         assert!(dream_cadence::consent_declined(&storage));
-        assert_eq!(store.get(MACHINE, CARD_ANSWER_KEY).unwrap(), None);
+        assert_eq!(
+            store.get(MACHINE, CARD_ANSWER_KEY).unwrap().unwrap()["value"],
+            false
+        );
     }
 
     #[test]
@@ -902,11 +969,155 @@ mod tests {
     }
 
     #[test]
-    fn an_interactive_no_declines_and_leaves_the_card() {
+    fn an_interactive_no_declines_and_closes_the_card() {
         let (storage, store, _dir, asked) = run_step(plan(Preset::Unset, true), false);
         assert_eq!(asked, 1);
         assert!(dream_cadence::consent_declined(&storage));
-        assert_eq!(store.get(MACHINE, CARD_ANSWER_KEY).unwrap(), None);
+        assert_eq!(
+            store.get(MACHINE, CARD_ANSWER_KEY).unwrap().unwrap()["value"],
+            false
+        );
+    }
+
+    #[test]
+    fn an_interactive_yes_reverses_setup_no() {
+        let (storage, store, dir, _) = run_step(Plan::Ask, false);
+        assert!(fixture_step(&storage, &store, &dir, Plan::Ask, &mut |_| true).unwrap());
+        assert_eq!(
+            store.get(MACHINE, CARD_ANSWER_KEY).unwrap().unwrap()["value"],
+            true
+        );
+        assert!(!dream_cadence::consent_declined(&storage));
+        let paths = Paths::new(dir.path().to_path_buf());
+        for provider in [Provider::Codex, Provider::Agy] {
+            assert!(crate::companion::neon::native::enabled(&paths, provider));
+        }
+    }
+
+    #[test]
+    fn kept_no_does_not_reapply_but_a_new_explicit_no_does() {
+        let (storage, store, dir, _) = run_step(Plan::Ask, false);
+        let mut row = store.get(MACHINE, CARD_ANSWER_KEY).unwrap().unwrap();
+        row["applied"] = json!(true);
+        row["restore"] = json!(false); // the person changed /config after setup
+        store.set(MACHINE, CARD_ANSWER_KEY, &row).unwrap();
+        fixture_step(
+            &storage,
+            &store,
+            &dir,
+            Plan::Decided(false, Basis::Kept),
+            &mut |_| panic!("asked"),
+        )
+        .unwrap();
+        assert_eq!(store.get(MACHINE, CARD_ANSWER_KEY).unwrap(), Some(row));
+        fixture_step(&storage, &store, &dir, Plan::Ask, &mut |_| false).unwrap();
+        assert_eq!(
+            store.get(MACHINE, CARD_ANSWER_KEY).unwrap().unwrap()["applied"],
+            false
+        );
+    }
+
+    #[test]
+    fn legacy_no_then_card_yes_survives_upgrade_in_all_agents() {
+        use crate::companion::{dreams, neon::native, paths::Paths};
+        let storage = Storage::open_memory().unwrap();
+        let (dir, store) = tempstore();
+        let paths = Paths::new(dir.path().to_path_buf());
+        // In 10.1.6, no at setup left the live switches on and the card open.
+        dream_cadence::record_consent(&storage, false).unwrap();
+        let card_yes = json!({"value":true,"at":9});
+        store.set(MACHINE, CARD_ANSWER_KEY, &card_yes).unwrap();
+        let plan = keep_decline(plan(Preset::Yes, false), true);
+        assert!(!consent_step(
+            &storage,
+            &store,
+            &paths,
+            plan,
+            &mut |_| panic!("asked"),
+            &mut |_, _| panic!("changed a reader hook"),
+            &mut |_| panic!("warning"),
+        )
+        .unwrap());
+        assert_eq!(store.get(MACHINE, CARD_ANSWER_KEY).unwrap(), Some(card_yes));
+        assert!(dreams::dreams_on(&paths));
+        assert!(native::enabled(&paths, Provider::Codex));
+        assert!(native::enabled(&paths, Provider::Agy));
+        assert!(dream_cadence::consent_declined(&storage));
+    }
+
+    #[test]
+    fn explicit_codex_on_survives_two_kept_declines() {
+        use crate::companion::{neon::native, paths::Paths};
+        let (storage, store, dir, _) = run_step(Plan::Ask, false);
+        let paths = Paths::new(dir.path().to_path_buf());
+        assert!(!native::enabled(&paths, Provider::Codex));
+        assert!(!native::enabled(&paths, Provider::Agy));
+        // The same persisted setting used by setup --what-if codex on.
+        native::set(&paths, Provider::Codex, true).unwrap();
+        for preset in [Preset::Yes, Preset::Unset] {
+            let plan = keep_decline(
+                plan(preset, false),
+                dream_cadence::consent_declined(&storage),
+            );
+            assert!(!consent_step(
+                &storage,
+                &store,
+                &paths,
+                plan,
+                &mut |_| panic!("asked"),
+                &mut |_, _| panic!("changed a reader hook"),
+                &mut |_| panic!("warning"),
+            )
+            .unwrap());
+            assert!(native::enabled(&paths, Provider::Codex));
+            assert!(!native::enabled(&paths, Provider::Agy));
+        }
+    }
+
+    #[test]
+    fn a_reader_hook_write_failure_warns_and_setup_continues() {
+        use crate::companion::{neon::native, paths::Paths};
+        let storage = Storage::open_memory().unwrap();
+        let (dir, store) = tempstore();
+        let paths = Paths::new(dir.path().to_path_buf());
+        let blocked = dir.path().join("codex-hook.json");
+        std::fs::create_dir(&blocked).unwrap();
+        let mut warnings = Vec::new();
+        let mut attempted = Vec::new();
+        let granted = consent_step(
+            &storage,
+            &store,
+            &paths,
+            Plan::Ask,
+            &mut |_| false,
+            &mut |provider, on| {
+                attempted.push((provider, on));
+                if provider == Provider::Codex {
+                    std::fs::write(&blocked, "fixture hook")?;
+                }
+                Ok(())
+            },
+            &mut |line| warnings.push(line.to_string()),
+        )
+        .unwrap();
+        assert!(!granted);
+        assert!(dream_cadence::consent_declined(&storage));
+        assert_eq!(
+            store.get(MACHINE, CARD_ANSWER_KEY).unwrap().unwrap()["value"],
+            false
+        );
+        assert!(!native::enabled(&paths, Provider::Codex));
+        assert!(!native::enabled(&paths, Provider::Agy));
+        assert_eq!(
+            attempted,
+            [(Provider::Codex, false), (Provider::Agy, false)]
+        );
+        let warning = warnings.join("\n");
+        assert!(warning.contains("Setup will continue"), "{warning}");
+        assert!(
+            warning.contains("csr-engine setup --what-if codex off"),
+            "{warning}"
+        );
     }
 
     #[test]
@@ -929,7 +1140,13 @@ mod tests {
         let blocker = dir.path().join("csr-companion");
         std::fs::write(&blocker, "not a folder").unwrap();
         let store = Store::at(blocker.join("companion.db"));
-        let granted = consent_step(&storage, &store, plan(Preset::Yes, false), &mut |_| true);
+        let granted = fixture_step(
+            &storage,
+            &store,
+            &dir,
+            plan(Preset::Yes, false),
+            &mut |_| true,
+        );
         assert!(granted.unwrap(), "the decision still stands");
         assert!(!dream_cadence::consent_declined(&storage));
     }

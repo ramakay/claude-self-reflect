@@ -9,7 +9,7 @@
 pub mod cli;
 pub(crate) mod gemma;
 mod gemma_manifests;
-mod gemma_model;
+pub(crate) mod gemma_model;
 mod gemma_queue;
 mod gemma_store;
 mod gemma_window;

@@ -408,6 +408,12 @@ fn gpu_weights(key: &str) -> Option<&'static ModelFile> {
 
 fn wanted(settings: &PartSettings) -> Result<Vec<&'static ModelSpec>> {
     let mut specs = vec![spec(EMBEDDERS, &settings.embedder)?];
+    specs.extend(rerankers(settings)?);
+    Ok(specs)
+}
+
+fn rerankers(settings: &PartSettings) -> Result<Vec<&'static ModelSpec>> {
+    let mut specs = Vec::new();
     if settings.reranker.is_empty() {
         return Ok(specs);
     }
@@ -451,10 +457,65 @@ fn missing(settings: &PartSettings) -> Result<Vec<(&'static ModelSpec, &'static 
         .collect())
 }
 
+/// File pins for offline use. A builder also needs the GPU embedder weights.
+/// Until the language is known, setup gets the rerankers alone.
+fn offline_files(
+    settings: &PartSettings,
+    builder: bool,
+) -> Result<Vec<(&'static ModelSpec, &'static ModelFile)>> {
+    let pending = settings.embedder == super::language::AUTO;
+    let specs = if pending {
+        rerankers(settings)?
+    } else {
+        wanted(settings)?
+    };
+    let mut files: Vec<_> = specs
+        .into_iter()
+        .flat_map(|spec| spec.files().iter().map(move |file| (spec, file)))
+        .collect();
+    if builder && !pending {
+        let embedder = spec(EMBEDDERS, &settings.embedder)?;
+        if let Some(file) = gpu_weights(embedder.key) {
+            files.push((embedder, file));
+        }
+    }
+    Ok(files)
+}
+
+fn unverified(
+    settings: &PartSettings,
+    builder: bool,
+) -> Result<Vec<(&'static ModelSpec, &'static ModelFile)>> {
+    Ok(offline_files(settings, builder)?
+        .into_iter()
+        .filter(|(spec, file)| {
+            !super::offline::checked_file(
+                &spec.dir().join(file.name),
+                Some(file.bytes),
+                file.sha256,
+            )
+        })
+        .collect())
+}
+
+pub(crate) fn offline_missing(settings: &PartSettings, builder: bool) -> Result<Vec<String>> {
+    Ok(unverified(settings, builder)?
+        .into_iter()
+        .map(|(spec, file)| format!("{} {}", spec.key, file.name))
+        .collect())
+}
+
+pub(crate) fn fetch_offline(settings: &PartSettings) -> Result<()> {
+    fetch_files(unverified(settings, true)?)
+}
+
 /// Fetch what is missing. For the builder only. Runs on a thread of its own,
 /// so a caller inside an async runtime may use it.
 pub fn fetch_missing(settings: &PartSettings) -> Result<()> {
-    let missing = missing(settings)?;
+    fetch_files(missing(settings)?)
+}
+
+fn fetch_files(missing: Vec<(&'static ModelSpec, &'static ModelFile)>) -> Result<()> {
     if missing.is_empty() {
         return Ok(());
     }
@@ -1068,6 +1129,35 @@ pub(crate) mod stand_ins {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_files_wait_for_the_language_choice() {
+        use crate::parts::language;
+        for chosen in [language::AUTO, language::ENGLISH, language::MANY] {
+            let settings = PartSettings {
+                embedder: chosen.to_owned(),
+                first_reranker: String::new(),
+                reranker: ETTIN.to_owned(),
+                ..PartSettings::default()
+            };
+            let files = offline_files(&settings, true).unwrap();
+            let names: std::collections::HashSet<_> = files
+                .iter()
+                .filter_map(|(spec, _)| {
+                    EMBEDDERS
+                        .iter()
+                        .any(|known| known.key == spec.key)
+                        .then_some(spec.key)
+                })
+                .collect();
+            if chosen == language::AUTO {
+                assert!(names.is_empty());
+            } else {
+                assert_eq!(names, std::collections::HashSet::from([chosen]));
+            }
+            assert!(files.iter().any(|(spec, _)| spec.key == ETTIN));
+        }
+    }
 
     #[test]
     fn every_model_has_a_graph_a_tokenizer_and_a_full_digest() {

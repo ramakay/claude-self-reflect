@@ -6,7 +6,7 @@ Ask in your own words, get the passages that answer, then read the original turn
 
 There are two searches.
 
-- The **message search** reads each part of a message on its own. Only `csr_reflect_on_past` uses it.
+- The **message search** reads each part of a message on its own. `csr_reflect_on_past` and the terminal command `csr-engine recall` use it.
 - The **earlier search** reads conversation chunks. The other search tools and the hooks use it.
 
 Claude Code and Codex search their imported sessions. agy search covers known workspaces and sessions in the Bridge. Subagent sessions, saved plans and `store_reflection` notes are searched as well.
@@ -19,6 +19,14 @@ Claude Code and Codex search their imported sessions. agy search covers known wo
 | Recent work on a project | `get_recent_work` |
 | A theme | `csr_search_by_concept` |
 | Whether something came up at all | `csr_quick_check` |
+
+Ask from your terminal without an agent:
+
+```sh
+csr-engine recall "Why do retries wait a random time?"
+```
+
+Each hit includes an `Open it: csr-engine show <id>` command. Add `--around 2` to that command to read surrounding messages. The output names the live transcript or the saved copy. Recall defaults to the current project, or all projects if the folder matches none. Use `--all` to widen the search and `--json` for scripts. The message index and models must already be on disk.
 
 ## Follow a decision back to the original turn
 

@@ -360,7 +360,26 @@ pub(super) fn dream_proof(d: &serde_json::Value) -> Option<String> {
     }
     bits.extend(text("thread").map(str::to_owned));
     bits.extend(text("receipt").map(|r| format!("From {}", r.trim_start_matches('⌗'))));
-    (!bits.is_empty()).then(|| bits.join("  ·  "))
+    let mut proof = bits.join("  ·  ");
+    if let Some(usage) = csr_engine::companion::dreams::look_token_line(d) {
+        if !proof.is_empty() {
+            proof.push('\n');
+        }
+        proof.push_str(&usage);
+    }
+    (!proof.is_empty()).then_some(proof)
+}
+
+#[cfg(test)]
+#[test]
+fn dream_proof_shows_the_look_token_counts_when_available() {
+    let row = serde_json::json!({"usage":{"input_tokens":4000,"output_tokens":100,
+        "cache_read_input_tokens":38000}});
+    assert_eq!(
+        dream_proof(&row).as_deref(),
+        Some("This look: 4.1k new, 38k from cache")
+    );
+    assert_eq!(dream_proof(&serde_json::json!({"usage":{}})), None);
 }
 
 fn worker(w: f32, p: Palette, v: &Worker) -> El {

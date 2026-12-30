@@ -750,6 +750,24 @@ impl PartStore {
         Ok(out)
     }
 
+    /// All the saved parts of the named message and the surrounding messages.
+    pub(crate) fn message_range(&self, conv: i64, seq: i64, around: i64) -> Result<Vec<Body>> {
+        let mut stmt = self.db.prepare_cached(&format!(
+            "SELECT {BODY} FROM bodies b WHERE b.conv=?1 AND b.seq BETWEEN ?2 AND ?3
+             ORDER BY b.seq, b.block"
+        ))?;
+        let mut rows = stmt.query(params![
+            conv,
+            seq.saturating_sub(around),
+            seq.saturating_add(around)
+        ])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(read_body(row, 0)?);
+        }
+        Ok(out)
+    }
+
     /// Where a piece comes from: transcript, line, message, block and range.
     pub fn place_of(&self, piece: i64) -> Result<serde_json::Value> {
         Ok(self

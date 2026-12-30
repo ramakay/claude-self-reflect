@@ -779,74 +779,13 @@ impl Daemon {
             })
         };
 
-        // W3-B1 review#2 (HIGH): backfill `conversation_entrypoint` for
-        // conversations imported before that column existed, one bounded
-        // batch per idle window, same shape as `provenance_backfill_handle`
-        // just above. Stops entirely once `entrypoint_backfill::DONE_META_KEY`
-        // is set (checked inside the batch call itself, so a done daemon
-        // just spins on the outer 5-minute sleep with no work).
-        const ENTRYPOINT_BACKFILL_BATCH_SIZE: usize = 500;
-        let entrypoint_backfill_handle = {
-            let storage = self.storage.clone();
-            let shutdown = shutdown.clone();
-            let heavy_work = heavy_work.clone();
-            tokio::spawn(async move {
-                loop {
-                    for _ in 0..30 {
-                        if shutdown.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        tokio::time::sleep(crate::runtime::loop_tick(10)).await;
-                    }
-                    let Some(permit) =
-                        acquire_heavy_work_unless_shutdown(heavy_work.clone(), shutdown.as_ref())
-                            .await
-                    else {
-                        return;
-                    };
-                    let storage = storage.clone();
-                    let done = tokio::task::spawn_blocking(move || {
-                        let _permit = permit;
-                        match crate::import::entrypoint_backfill::backfill_conversation_entrypoints_batch(
-                            &storage,
-                            ENTRYPOINT_BACKFILL_BATCH_SIZE,
-                        ) {
-                            Ok(stats) => {
-                                if stats.scanned > 0 {
-                                    tracing::info!(
-                                        scanned = stats.scanned,
-                                        recorded = stats.recorded,
-                                        missing_or_unknown = stats.missing_or_unknown,
-                                        done = stats.done,
-                                        "conversation entrypoint backfill batch completed"
-                                    );
-                                }
-                                stats.done
-                            }
-                            Err(error) => {
-                                tracing::warn!(%error, "conversation entrypoint backfill failed");
-                                false
-                            }
-                        }
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if done {
-                        // Sleep out the rest of this task's life at the same
-                        // 5-minute cadence instead of busy-looping on a
-                        // meta-key check every tick.
-                        loop {
-                            for _ in 0..30 {
-                                if shutdown.load(Ordering::SeqCst) {
-                                    return;
-                                }
-                                tokio::time::sleep(crate::runtime::loop_tick(10)).await;
-                            }
-                        }
-                    }
-                }
-            })
-        };
+        let entrypoint_backfill_handle = startup::entrypoint_backfill(
+            self.storage.clone(),
+            shutdown.clone(),
+            heavy_work.clone(),
+        );
+        let secret_sweep_handle =
+            startup::secret_sweep(self.storage.clone(), shutdown.clone(), heavy_work.clone());
 
         // Prompts typed while Claude was busy exist in a transcript only as a
         // `queued_command` attachment. New imports index them as they go; this
@@ -1521,6 +1460,7 @@ impl Daemon {
             Join::new("mirror", false, mirror_handle),
             Join::new("provenance_backfill", false, provenance_backfill_handle),
             Join::new("entrypoint_backfill", false, entrypoint_backfill_handle),
+            Join::new("secret_sweep", false, secret_sweep_handle),
             Join::new(
                 "queued_prompt_backfill",
                 false,

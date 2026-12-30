@@ -206,9 +206,12 @@ pub struct Composition {
 }
 /// The layout width in pt that the pictures' x positions are measured in.
 pub const LAYOUT_WIDTH: f32 = W;
+#[path = "instrument_dream_meta.rs"]
+mod dream_meta;
 pub mod page_facts;
 #[path = "panel_parts.rs"]
 mod panel_parts;
+pub(crate) use dream_meta::meta;
 #[path = "tide_type.rs"]
 pub mod tide_type;
 pub use panel_parts::*;
@@ -949,13 +952,6 @@ fn receipt(v: &Value) -> String {
         })
         .unwrap_or_else(|| "unverified".into())
 }
-fn budget(v: &Value) -> Option<String> {
-    Some(format!(
-        "{} of {}",
-        short(v["spent"].as_f64()?),
-        short(v["cap"].as_f64()?.max(0.))
-    ))
-}
 /// A change with everything the pane knows of it: its place, what it is now, what it replaced.
 pub fn shift_full(v: &Value) -> String {
     let mut line = shift_row(v, true);
@@ -995,32 +991,8 @@ pub(super) fn age_span(seconds: f64) -> String {
         masthead::span(seconds)
     }
 }
-pub(crate) use super::dreamer_heading::status_line;
-pub(crate) fn meta(c: &Composition) -> String {
-    let d = &c.dream;
-    let mut bits = vec![];
-    if let Some(conf) = d.top["confidence"].as_f64() {
-        bits.push(format!("{conf:.2}"));
-    }
-    if let Some(thread) = d.top["thread"].as_str().filter(|s| !s.is_empty()) {
-        bits.push(thread.into());
-    }
-    if d.top["receipt"].is_string() {
-        bits.push(receipt(&d.top));
-    }
-    if !d.queue.is_empty() {
-        bits.push(format!("+{} more", d.queue.len()));
-    }
-    if let Some(b) = budget(&d.budget) {
-        bits.push(format!("dreamer {b}"));
-    }
-    dream_delivery_meta(d, &mut bits);
-    if d.carried {
-        bits.push("carried".into());
-    }
-    bits.join(" · ")
-}
 pub use super::card_registry::{CardSpec, CARD_REGISTRY};
+pub(crate) use super::dreamer_heading::status_line;
 /// The stack row as drawn: where it is, the stackable cards it holds (`STACKABLE` indexes), the
 /// span of each title drawn (left, right, kind) for taps, and the card open under it.
 #[derive(Clone, Debug, Default)]

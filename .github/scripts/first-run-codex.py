@@ -196,7 +196,7 @@ def run_fixture(root, runner_home, engine, native_codex):
         "HOME": str(home), "CFFIXED_USER_HOME": str(home), "CODEX_HOME": str(codex_home),
         "TMPDIR": str(tmp), "PATH": str(bin_dir), "SHELL": "/bin/sh", "LC_ALL": "C",
         "CSR_NO_DAEMON": "1", "CSR_NO_TM_EXCLUDE": "1", "CSR_NO_AI_NARRATIVES": "1",
-        "CSR_NO_DREAMING": "1", "CSR_DREAMS_CONSENT": "no", "CSR_NO_BRIDGE": "1",
+        "CSR_NO_DREAMING": "1", "CSR_NO_BRIDGE": "1",
         "CSR_NO_AGY": "1", "CSR_SECURITY_BIN": str(bin_dir / "security"),
         "HF_HUB_OFFLINE": "1", "HF_ENDPOINT": "http://127.0.0.1:1",
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",

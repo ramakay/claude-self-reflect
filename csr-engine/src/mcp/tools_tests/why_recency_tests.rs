@@ -1301,3 +1301,82 @@ async fn hybrid_recall_under_the_cross_encoder_policy_returns_every_session_and_
     // No flat boost on this path: the user-authored rows carry no `adj`.
     assert!(!output.contains("adj="), "{output}");
 }
+
+/// One passage whose function changed, one whose function is gone, one with no
+/// mark, in the order the walk ranked them.
+fn why_marked_items() -> Vec<crate::search::reinstatement::EvidenceItem> {
+    let at = "2026-10-13T00:00:00Z";
+    vec![
+        why_item("evolved", "conv-annotated", 0.9, at),
+        why_item("stale", "conv-demoted", 0.8, at),
+        why_item("valid-1", "conv-clean-1", 0.7, at),
+    ]
+}
+
+/// `CSR_DREAM_CONSUMPTION=off` hides both marks, as in search. `full` marks the
+/// same passages in the same words. The switch is read from the process
+/// environment, so the rendering with it off runs in a process of its own.
+#[test]
+fn why_marks_follow_the_dream_switch() {
+    const CHILD: &str = "CSR_TEST_WHY_MARKS_OFF_CHILD";
+    let (storage, _) = dream_consumption_fixture();
+    if std::env::var_os(CHILD).is_some() {
+        let rendered = render_why_evidence(
+            &storage,
+            "q",
+            why_marked_items(),
+            &HashSet::new(),
+            &crate::search::reinstatement::ReinstateTrace::default(),
+        )
+        .unwrap();
+        assert!(rendered.contains("conv_conv-annotated:"), "{rendered}");
+        assert!(!rendered.contains("[evolved]"), "{rendered}");
+        assert!(!rendered.contains("[stale anchor]"), "{rendered}");
+        return;
+    }
+    let items = why_marked_items();
+    let marks =
+        |value| code_marks::evidence_marks(&storage, &items, dream_consumption_mode_from(value));
+    assert_eq!(marks(None).len(), 2);
+    assert_eq!(marks(Some("full")), marks(None));
+
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "mcp::tools::tests::why_recency_tests::why_marks_follow_the_dream_switch",
+        ])
+        .env(CHILD, "1")
+        .env("CSR_DREAM_CONSUMPTION", "off")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
+}
+
+/// csr_why prints the mark search prints, under the passage that has one.
+#[test]
+fn why_marks_changed_and_removed_code_with_the_commit() {
+    // Two other tests set the switches this reads, under the same guard.
+    let _env = crate::daemon::dream_cadence::env_test_guard();
+    let (storage, _) = dream_consumption_fixture();
+    let rendered = render_why_evidence(
+        &storage,
+        "q",
+        why_marked_items(),
+        &HashSet::new(),
+        &crate::search::reinstatement::ReinstateTrace::default(),
+    )
+    .unwrap();
+    for entry in [
+        "conv_conv-annotated: excerpt\n    [evolved] evolved_fn changed since this conversation (as of bbb)\n",
+        "conv_conv-demoted: excerpt\n    [stale anchor] old_fn no longer in current code (receipt deadbee)\n",
+        // No mark: the entry is followed by the blank line that ends its group.
+        "conv_conv-clean-1: excerpt\n\n",
+    ] {
+        assert!(rendered.contains(entry), "{entry}\n{rendered}");
+    }
+    // A mark never moves an entry, not even a removed function's.
+    let at = |conv: &str| rendered.find(&format!("conv_{conv}:\n")).unwrap();
+    assert!(at("conv-annotated") < at("conv-demoted"), "{rendered}");
+    assert!(at("conv-demoted") < at("conv-clean-1"), "{rendered}");
+}

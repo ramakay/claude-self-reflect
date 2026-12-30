@@ -16,7 +16,7 @@ A compaction swaps the turns in your agent's context for a summary. That is the 
 | **Old turns** | In Claude Code's own file, which it [deletes after 30 days](https://code.claude.com/docs/en/claude-directory) by default | Readable by number, also after that file is deleted |
 | **When** | Near its limit: [about 400,000 tokens](https://code.claude.com/docs/en/model-config#context-window-and-auto-compaction) on current models with a 1M window, or the size you set. Also [after about an hour idle](https://code.claude.com/docs/en/settings-reference#idlecompaction) | At the end of a turn, from about 181,000 tokens |
 | **Who decides** | Claude Code | You. On Auto, Self-Reflect decides |
-| **Work in progress** | It can come in the middle of a turn | It waits for background agents and commands. Past a limit it stops waiting and names them for the summary: 269,000 tokens or less if you set `autoCompactWindow`, otherwise 305,000 |
+| **Work in progress** | It can come in the middle of a turn | It waits for background agents and commands. Past a forced line it stops waiting and names them for the summary. The line is 247,000 tokens while Claude Code's auto-compact is on. `autoCompactWindow` moves it, to 269,000 at most. The line is 305,000 while Claude Code's auto-compact is off |
 | **A question to you** | Not documented | It waits for your answer. When you are away, only up to that limit |
 | **Your draft** | Not documented | Typing cancels the offer or the countdown. It comes back after about 20,000 more tokens |
 | **What the agent gets after** | [A summary, and most of its start content again](https://code.claude.com/docs/en/context-window#what-survives-compaction) | The same, plus a pointer when the transcript is available |
@@ -59,6 +59,8 @@ agy [compacts by itself near the context limit](https://antigravity.google/docs/
 - For Codex, `csr-engine companion bridge codex-compact set auto|ask|off` does the same. `same` follows Claude Code's choice.
 - `1` means Compact now. `0` means no.
 - For Claude Code, "at the keyboard" means that you typed a prompt in the last 10 minutes. After that, or past 305,000 tokens, Auto compacts without a countdown.
+- In Claude Code, Self-Reflect cannot compact inside a running turn. When Auto is on and a running turn passes the forced line, one line tells you the size and that Self-Reflect will compact when the turn ends. If that turn ends on a question to you while you are at the keyboard, Self-Reflect waits for your answer, up to 305,000 tokens. A turn that you interrupt does not compact.
+- A queued prompt can start the next turn before a forced compaction runs. The compaction then stays owed. It runs at the next turn end with no countdown. At the keyboard, a question to you still waits for your answer. Choosing `off`, or typing a draft while no turn runs, drops it.
 
 Codex follows Claude Code’s choice until you choose separately. Ask is the default when neither has a choice. On Codex 0.156.0 or later, Auto keeps your existing percentage. If you have none, Self-Reflect sets 70% of the effective window (180,880 tokens for a 258,400-token window). It does this when you choose Auto or run setup with Auto selected or inherited.
 

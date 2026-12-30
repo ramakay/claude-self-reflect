@@ -13,7 +13,7 @@ use std::sync::LazyLock;
 use regex::{Captures, Regex};
 
 /// Every kind the scrubber reports, in status order.
-pub const KINDS: [&str; 13] = [
+pub const KINDS: [&str; 19] = [
     "anthropic_key",
     "openai_key",
     "openrouter_key",
@@ -27,6 +27,12 @@ pub const KINDS: [&str; 13] = [
     "jwt",
     "env_secret",
     "posthog_key",
+    "huggingface_token",
+    "xai_key",
+    "gitlab_token",
+    "bearer_token",
+    "url_password",
+    "named_secret",
 ];
 
 const ANTHROPIC: usize = 0;
@@ -42,6 +48,12 @@ const PRIVATE_KEY: usize = 9;
 const JWT: usize = 10;
 const ENV_SECRET: usize = 11;
 const POSTHOG: usize = 12;
+const HUGGINGFACE: usize = 13;
+const XAI: usize = 14;
+const GITLAB: usize = 15;
+const BEARER: usize = 16;
+const URL_PASSWORD: usize = 17;
+const NAMED_SECRET: usize = 18;
 
 /// Per-kind hit counts, indexed like [`KINDS`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -118,11 +130,12 @@ impl SecretCounts {
     }
 }
 
-/// Literal prefixes every pattern needs. One automaton pass over the text
+/// The shortest text every pattern needs. One automaton pass over the text
 /// keeps the common no-secret case cheap: import runs this over every chunk.
+/// The mirror asks it about raw JSON lines, so a quote may carry its backslash.
 static PREFILTER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"sk-|_live_|gh[pousr]_|github_pat_|AKIA|ASIA|xox[abprs]-|AIza|npm_|-----BEGIN|eyJ|SECRET|TOKEN|API_KEY|APIKEY|PASSWORD|PASSWD|phx_|phc_",
+        r#"sk-|_live_|gh[pousr]_|github_pat_|AKIA|ASIA|xox[abprs]-|AIza|npm_|-----BEGIN|eyJ|SECRET|TOKEN|API_KEY|APIKEY|PASSWORD|PASSWD|phx_|phc_|hf_|xai-|glpat-|(?i:bearer[ \t]+[a-z0-9])|://[A-Za-z0-9._%+~\-]+:[^\s/@"'<>]+@|(?i:(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)(?:\\?["'])?[ \t]*[:=])"#,
     )
     .expect("secret prefilter compiles")
 });
@@ -136,7 +149,7 @@ struct TokenRule {
 static TOKEN_RULES: LazyLock<Vec<TokenRule>> = LazyLock::new(|| {
     // Order matters: the narrow `sk-` shapes run before the generic OpenAI one,
     // which would otherwise also match them.
-    let rules: [(usize, &str); 10] = [
+    let rules: [(usize, &str); 13] = [
         (ANTHROPIC, r"\bsk-ant-[A-Za-z0-9_\-]{20,}"),
         (OPENROUTER, r"\bsk-or-v1-[a-f0-9]{40,}"),
         (OPENAI, r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{32,}"),
@@ -150,6 +163,9 @@ static TOKEN_RULES: LazyLock<Vec<TokenRule>> = LazyLock::new(|| {
         (STRIPE, r"(?:sk|rk)_live_[A-Za-z0-9]{20,}"),
         (NPM, r"npm_[A-Za-z0-9]{36}"),
         (POSTHOG, r"\bph[xc]_[A-Za-z0-9]{30,}"),
+        (HUGGINGFACE, r"\bhf_[A-Za-z0-9]{30,}"),
+        (XAI, r"\bxai-[A-Za-z0-9]{32,}"),
+        (GITLAB, r"\bglpat-[A-Za-z0-9_\-]{20,}"),
     ];
     rules
         .into_iter()
@@ -196,6 +212,109 @@ static ENV_SECRET_INLINE_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("inline env secret pattern compiles")
 });
+
+/// Credentials known by what stands before them, not by their own shape. Only the `v` group goes.
+/// A value here must hold a digit and a letter, so prose, type names and variables stay.
+static CONTEXT_RULES: LazyLock<Vec<TokenRule>> = LazyLock::new(|| {
+    [
+        (
+            BEARER,
+            r"(?i)\bbearer[ \t]+(?P<v>[a-z0-9._~+/=\-]{20,})",
+        ),
+        (
+            URL_PASSWORD,
+            r#"\b[a-z][a-z0-9+.\-]{1,15}://[A-Za-z0-9._%+~\-]{1,64}:(?P<v>[^\s/@"'<>]{4,128})@"#,
+        ),
+        // `"api_key": "..."`, `db_password = '...'`, and the same inside a JSON string.
+        (
+            NAMED_SECRET,
+            r#"(?i)(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)(?:\\?["'])?[ \t]*[:=][ \t]*\\?["'](?P<v>[^\s"'\\]{12,})"#,
+        ),
+        // `?access_token=...` in a link.
+        (
+            NAMED_SECRET,
+            r#"(?i)[?&][a-z0-9_.\-]{0,40}(?:password|secret|token|api[_-]?key|access[_-]?key)=(?P<v>[^\s"'\\&<>]{16,})"#,
+        ),
+    ]
+    .into_iter()
+    .map(|(kind, pattern)| TokenRule {
+        kind,
+        regex: Regex::new(pattern).expect("secret context pattern compiles"),
+    })
+    .collect()
+});
+
+/// Bump this when the matching or replacement code changes without a pattern edit.
+const RULES_VERSION: u32 = 1;
+
+fn fingerprint_rules<'a>(
+    version: u32,
+    rules: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&version.to_le_bytes());
+    for (kind, pattern) in rules {
+        for text in [kind, pattern] {
+            hash.update(&(text.len() as u64).to_le_bytes());
+            hash.update(text.as_bytes());
+        }
+    }
+    hash.finalize().to_hex().to_string()
+}
+
+/// Identity of the actual rules in this build, independent of comments and tests.
+pub(crate) fn rules_fingerprint() -> String {
+    static FINGERPRINT: LazyLock<String> = LazyLock::new(|| {
+        let fixed = [
+            ("prefilter", PREFILTER.as_str()),
+            (KINDS[PRIVATE_KEY], PRIVATE_KEY_BEGIN.as_str()),
+            (KINDS[PRIVATE_KEY], PRIVATE_KEY_END.as_str()),
+            (KINDS[JWT], JWT_RE.as_str()),
+            (KINDS[ENV_SECRET], ENV_SECRET_RE.as_str()),
+            ("env_secret_inline", ENV_SECRET_INLINE_RE.as_str()),
+        ];
+        let tokens = TOKEN_RULES
+            .iter()
+            .map(|rule| (KINDS[rule.kind], rule.regex.as_str()));
+        let context = CONTEXT_RULES
+            .iter()
+            .map(|rule| (KINDS[rule.kind], rule.regex.as_str()));
+        fingerprint_rules(
+            RULES_VERSION,
+            fixed.into_iter().chain(tokens).chain(context),
+        )
+    });
+    FINGERPRINT.as_str().to_owned()
+}
+
+fn redact_in_context(text: &str, rule: &TokenRule, counts: &mut SecretCounts) -> Option<String> {
+    let mut hits = 0usize;
+    let out = rule.regex.replace_all(text, |caps: &Captures| {
+        let (whole, value) = (&caps[0], &caps["v"]);
+        let mixed = value.bytes().any(|byte| byte.is_ascii_digit())
+            && value.bytes().any(|byte| byte.is_ascii_alphabetic());
+        if is_placeholder_value(value)
+            || value.contains(['(', '['])
+            || (rule.kind != URL_PASSWORD && !mixed)
+        {
+            return whole.to_string();
+        }
+        hits += 1;
+        // `v` ends at most one byte (the URL's `@`) before the match does.
+        let at = whole.rfind(value).unwrap_or(0);
+        format!(
+            "{}{}{}",
+            &whole[..at],
+            marker(rule.kind),
+            &whole[at + value.len()..]
+        )
+    });
+    if hits == 0 {
+        return None;
+    }
+    counts.0[rule.kind] += hits;
+    Some(out.into_owned())
+}
 
 fn marker(kind: usize) -> String {
     format!("[secret redacted: {}]", KINDS[kind])
@@ -268,7 +387,61 @@ pub fn redact_secrets_counted<'a>(text: &'a str, counts: &mut SecretCounts) -> C
     if let Some(out) = redact_env_secrets(&current, counts) {
         current = Cow::Owned(out);
     }
+    for rule in CONTEXT_RULES.iter() {
+        if let Some(out) = redact_in_context(&current, rule, counts) {
+            current = Cow::Owned(out);
+        }
+    }
     current
+}
+
+/// Redact credentials from every string in a message's content: prose, tool
+/// inputs and tool results alike. Runs on the whole string, ahead of the
+/// per-field truncation and the chunk budget, so a key is never cut in half
+/// and left half-visible. Object keys are redacted too.
+pub(crate) fn redact_content_secrets(value: &mut serde_json::Value, counts: &mut SecretCounts) {
+    match value {
+        serde_json::Value::String(text) => {
+            if let Cow::Owned(redacted) = redact_secrets_counted(text, counts) {
+                *text = redacted;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_content_secrets(item, counts);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            // Keys too: a token-to-account map keeps its credential in the key.
+            // Keys the scrub leaves alone go in first, so a renamed key never
+            // lands on one of them (it may sort before or after); two keys that
+            // redact to the same marker stay apart (`#2`).
+            let mut renamed = Vec::new();
+            for (key, mut item) in std::mem::take(map) {
+                redact_content_secrets(&mut item, counts);
+                let redacted = match redact_secrets_counted(&key, counts) {
+                    Cow::Owned(redacted) => Some(redacted),
+                    Cow::Borrowed(_) => None,
+                };
+                match redacted {
+                    Some(base) => renamed.push((base, item)),
+                    None => {
+                        map.insert(key, item);
+                    }
+                }
+            }
+            for (base, item) in renamed {
+                let mut name = base.clone();
+                let mut n = 1;
+                while map.contains_key(&name) {
+                    n += 1;
+                    name = format!("{base} #{n}");
+                }
+                map.insert(name, item);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn redact_tokens(text: &str, rule: &TokenRule, counts: &mut SecretCounts) -> Option<String> {
@@ -413,6 +586,18 @@ fn looks_like_kebab_slug(token: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rules_fingerprint_is_stable_and_changes_with_a_pattern() {
+        assert_eq!(rules_fingerprint(), rules_fingerprint());
+        let first = fingerprint_rules(1, [("kind", "first pattern")]);
+        assert_ne!(first, fingerprint_rules(1, [("kind", "other pattern")]));
+        assert_ne!(first, fingerprint_rules(2, [("kind", "first pattern")]));
+        assert_ne!(
+            first,
+            fingerprint_rules(1, [("another kind", "first pattern")])
+        );
+    }
+
     // Fixtures are assembled at runtime so no literal credential-shaped string
     // sits in the source tree.
     fn rep(prefix: &str, ch: char, n: usize) -> String {
@@ -450,8 +635,71 @@ mod tests {
             ("npm_token", rep("npm_", 'n', 36)),
             ("posthog_key", rep("phx_", 'P', 43)),
             ("posthog_key", format!("phc_{}", varied(43))),
+            ("huggingface_token", format!("hf_{}", varied(34))),
+            ("xai_key", format!("xai-{}", varied(80))),
+            ("gitlab_token", format!("glpat-{}", varied(20))),
             ("jwt", jwt),
         ]
+    }
+
+    #[test]
+    fn a_value_named_as_a_secret_goes_and_the_text_around_it_stays() {
+        let value = varied(24);
+        for (kind, before, after) in [
+            ("bearer_token", "curl -H 'Authorization: Bearer ", "' x"),
+            ("url_password", "postgres://app:", "@db.internal:5432/app"),
+            ("named_secret", "{\"client_secret\": \"", "\", \"a\": 1}"),
+            ("named_secret", "{\\\"apiKey\\\":\\\"", "\\\"}"),
+            ("named_secret", "db_password = '", "'"),
+            ("named_secret", "GET /v1?page=2&access_token=", "&limit=5"),
+        ] {
+            let text = format!("{before}{value}{after}");
+            let mut counts = SecretCounts::default();
+            let out = redact_secrets_counted(&text, &mut counts);
+            let want = format!("{before}[secret redacted: {kind}]{after}");
+            assert_eq!(out, want, "{kind}");
+            assert_eq!((counts.get(kind), counts.total()), (1, 1), "{kind}");
+            assert_eq!(redact_secrets(&want), want, "a second pass changes nothing");
+            assert!(may_hold_secret(&text), "the mirror would skip {kind}");
+        }
+    }
+
+    #[test]
+    fn ordinary_code_and_prose_about_secrets_is_left_alone() {
+        for text in [
+            "The bearer of this letter is internationally-recognised",
+            "Authorization: Bearer ${ACCESS_TOKEN_FROM_ENV1}",
+            "password: string; token = \"refreshTokenExpired\"",
+            "const token = 'getToken(user1).value';",
+            "api_key = os.environ[\"SERVICE_API_KEY_V2\"]",
+            "\"password\": \"your-password-1234\"",
+            "\"max_tokens\": 128000, \"token_count\": \"1234567890123\"",
+            "http://localhost:3000/@user and git@github.com:me/repo2.git",
+            "https://user:<password>@host1 or https://app:****@host1",
+            "?token=$TOKEN_FROM_ENV_12345 &page_token=1234567890123456",
+        ] {
+            assert_eq!(redact_secrets(text), text);
+        }
+    }
+
+    /// Picture data is the widest false-positive source there was: it must not start to match.
+    #[test]
+    fn picture_data_never_matches_the_new_shapes() {
+        let mut state = 7u64;
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let picture: String = (0..400_000)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                alphabet[(state >> 58) as usize] as char
+            })
+            .collect();
+        let mut counts = SecretCounts::default();
+        redact_secrets_counted(&picture, &mut counts);
+        for kind in &KINDS[HUGGINGFACE..] {
+            assert_eq!(counts.get(kind), 0, "{kind}");
+        }
     }
 
     #[test]

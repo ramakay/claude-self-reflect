@@ -55,10 +55,11 @@ fn more_results(
     out.push_str(&labels.meta_lines());
 
     for (i, r) in results.iter().enumerate() {
-        let preview = if r.chunk.content.chars().count() > PREVIEW_CHARS {
-            format!("{}...", truncate_chars(&r.chunk.content, PREVIEW_CHARS))
+        let content = crate::redact::redact_secrets(&r.chunk.content);
+        let preview = if content.chars().count() > PREVIEW_CHARS {
+            format!("{}...", truncate_chars(&content, PREVIEW_CHARS))
         } else {
-            r.chunk.content.clone()
+            content.into_owned()
         };
         out.push_str(&format!("  <result index=\"{}\">\n", offset + i + 1));
         if r.chunk.content.starts_with("[keyword] ") {

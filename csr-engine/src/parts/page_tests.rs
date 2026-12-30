@@ -52,6 +52,26 @@ fn rows_of(page: &str) -> usize {
     page.matches("    <r rank=").count()
 }
 
+#[test]
+fn an_old_message_index_cannot_return_newly_known_secrets() {
+    let rig = Rig::new();
+    let key = format!("phx_{}", "H7k9M2n4".repeat(5));
+    let text = format!("warehouse {key} dispatch");
+    let settings = PartSettings::default();
+    {
+        let _off = crate::redact::DisabledForTest::set(true);
+        rig.transcript("old", "doors", &[&text, "dispatch confirmed"]);
+        rig.pass(&settings);
+    }
+    let store = rig.store();
+    let output = page(&store, &["warehouse"], &settings, 16_000);
+    assert!(!output.contains(&key));
+    assert!(output.contains("[secret redacted: posthog_key]"));
+    let context = page(&store, &["dispatch confirmed"], &settings, 16_000);
+    assert!(!context.contains(&key));
+    assert!(context.contains("[secret redacted: posthog_key]"));
+}
+
 /// Two exchanges in one conversation, with a tool-free long answer.
 fn talk(rig: &Rig) {
     rig.transcript(

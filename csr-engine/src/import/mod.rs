@@ -27,6 +27,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use uuid::Uuid;
 
+use crate::redact::redact_content_secrets;
 pub(crate) use harness_rows::{classify_message_author, SKILL_BODIES_SUPPRESSED_KEY};
 use harness_rows::{is_harness_written_row, is_meta_row, RowText, SkillBodyCut};
 
@@ -1636,57 +1637,6 @@ fn sanitize_message_for_search(
         }
     }
     sanitizer.stats.skill_bodies_suppressed += skill.count();
-}
-
-/// Redact credentials from every string in a message's content: prose, tool
-/// inputs and tool results alike. Runs on the whole string, ahead of the
-/// per-field truncation and the chunk budget, so a key is never cut in half
-/// and left half-visible. Object keys are redacted too.
-fn redact_content_secrets(value: &mut serde_json::Value, counts: &mut crate::redact::SecretCounts) {
-    match value {
-        serde_json::Value::String(text) => {
-            if let std::borrow::Cow::Owned(redacted) =
-                crate::redact::redact_secrets_counted(text, counts)
-            {
-                *text = redacted;
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                redact_content_secrets(item, counts);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            // Keys too: a token-to-account map keeps its credential in the key.
-            // Keys the scrub leaves alone go in first, so a renamed key never
-            // lands on one of them (it may sort before or after); two keys that
-            // redact to the same marker stay apart (`#2`).
-            let mut renamed = Vec::new();
-            for (key, mut item) in std::mem::take(map) {
-                redact_content_secrets(&mut item, counts);
-                let redacted = match crate::redact::redact_secrets_counted(&key, counts) {
-                    std::borrow::Cow::Owned(redacted) => Some(redacted),
-                    std::borrow::Cow::Borrowed(_) => None,
-                };
-                match redacted {
-                    Some(base) => renamed.push((base, item)),
-                    None => {
-                        map.insert(key, item);
-                    }
-                }
-            }
-            for (base, item) in renamed {
-                let mut name = base.clone();
-                let mut n = 1;
-                while map.contains_key(&name) {
-                    n += 1;
-                    name = format!("{base} #{n}");
-                }
-                map.insert(name, item);
-            }
-        }
-        _ => {}
-    }
 }
 
 fn sanitize_content(

@@ -42,6 +42,7 @@ pub struct StatusReport {
     pub graph_drain_error: Option<String>,
     /// Credentials redacted from imported text before chunking. Counts only.
     pub secrets_redacted: SecretsRedactedStatus,
+    pub secret_sweep: crate::secret_sweep::SweepStatus,
     /// The transcript mirror, read from its state table (no directory walk).
     pub mirror: MirrorStatus,
     /// The code map: what it holds and how stale it is. Read from its own
@@ -68,6 +69,8 @@ pub struct StatusReport {
     pub db_size_bytes: u64,
     pub legacy_index: Option<LegacyIndexStatus>,
     pub message_parts: Option<message_parts::MessagePartsStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offline_ready: Option<String>,
     pub db_path: String,
     /// None until an integrity verdict has been cached or --deep has scanned.
     pub healthy: Option<bool>,
@@ -234,25 +237,7 @@ pub struct DreamVerdictTotals {
 }
 
 mod suppressed;
-pub use suppressed::SecretsRedactedStatus;
-
-/// Conversations whose chunk rows predate the secret scrubber. Import never
-/// rewrites those rows: it resumes after the last message they cover.
-#[derive(Serialize, Debug, Default, PartialEq, Eq)]
-pub struct LegacyFrontierStatus {
-    /// A frontier is recorded: new messages import, scrubbed, after the stored rows.
-    pub placed: i64,
-    /// Import could not find where the stored rows end in the transcript, so it
-    /// left the conversation alone (its new messages stay out) until it can.
-    pub waiting: i64,
-}
-
-impl LegacyFrontierStatus {
-    pub fn read(storage: &Storage) -> Self {
-        let (placed, waiting) = storage.legacy_frontier_counts().unwrap_or_default();
-        Self { placed, waiting }
-    }
-}
+pub use suppressed::{LegacyFrontierStatus, SecretsRedactedStatus};
 
 #[path = "status/vector_generation.rs"]
 mod vector_generation;
@@ -1160,50 +1145,11 @@ pub struct RatificationStatus {
     pub coverage_pct: f64, // scored / distinct conversation_ids in chunks table, 0-100
 }
 
-/// Run status check — opens SQLite directly (no EmbeddingEngine needed).
-/// `deep` forces a fresh `PRAGMA integrity_check` (~10s on multi-GB DBs) and
-/// the exact provenance counts; otherwise the cached verdict and the daemon's
-/// last provenance measurement are served, with its age on stderr.
-pub fn handle(
-    db_path: &Path,
-    projects_dir: &Path,
-    compact: bool,
-    swiftbar: bool,
-    deep: bool,
-) -> Result<()> {
-    let report = gather_status_with(
-        db_path,
-        projects_dir,
-        deep,
-        scope_for(compact, swiftbar),
-        crate::binary_identity::default_run_dir().as_deref(),
-        crate::hooks::install::default_settings_path().as_deref(),
-        dirs::home_dir().as_deref(),
-    )?;
-
-    if swiftbar {
-        print_swiftbar(&report);
-    } else if compact {
-        print_compact(&report);
-    } else {
-        let note = report.provenance_coverage.basis.note();
-        crate::companion::ysk::eprint_status(db_path, projects_dir, note);
-        let (json, line) = crate::telemetry::prompt_delivery::status_with_line(&report)?;
-        message_parts::eprint_lines(&line, report.message_parts.as_ref());
-        crate::tail_heal::eprint_status(db_path);
-        println!("{json}");
-    }
-    Ok(())
-}
-
-/// Only the plain compact statusline can omit the full gather's blocks.
-fn scope_for(compact: bool, swiftbar: bool) -> Scope {
-    if compact && !swiftbar {
-        Scope::Compact
-    } else {
-        Scope::Full
-    }
-}
+#[path = "status/cli.rs"]
+mod cli;
+pub use cli::handle;
+#[cfg(test)]
+use cli::scope_for;
 
 #[path = "status/narratives.rs"]
 mod narrative_status;
@@ -1276,8 +1222,10 @@ fn gather_status_with(
         .map(crate::binary_identity::live_mcp_servers)
         .unwrap_or_default();
     let maintenance = db_path.parent().and_then(crate::maintenance::active);
+    let daemon = gather_daemon_for_db(home, scope == Scope::Full, now, db_path);
+    let offline_ready =
+        (scope == Scope::Full).then(|| message_parts::offline_ready(db_path, daemon.up));
 
-    // If DB doesn't exist yet, return empty report
     if !db_path.exists() {
         return Ok(StatusReport {
             mcp_binary_stale,
@@ -1296,6 +1244,7 @@ fn gather_status_with(
             skill_bodies_suppressed: 0,
             graph_drain_error: None,
             secrets_redacted: SecretsRedactedStatus::default(),
+            secret_sweep: Default::default(),
             mirror: MirrorStatus::default(),
             codemap: CodemapStatusBlock {
                 disabled: crate::codemap::disabled(),
@@ -1318,13 +1267,14 @@ fn gather_status_with(
             db_size_bytes: 0,
             legacy_index: legacy_index_status(db_path),
             message_parts: None,
+            offline_ready,
             db_path: db_path.to_string_lossy().to_string(),
             healthy: None,
             fts_dangling_rowids: None,
             aux: AuxStatus::default(),
             memory_registry: MemoryRegistryStatus::default(),
             dream: DreamStatus::default(),
-            daemon: gather_daemon_for_db(home, scope == Scope::Full, now, db_path),
+            daemon,
             dream_threads: DreamThreadStatus::default(),
             trained_rerank: empty_trained_rerank_status(),
             backfill: BackfillStatus::default(),
@@ -1478,6 +1428,11 @@ fn gather_status_with(
         skill_bodies_suppressed,
         graph_drain_error,
         secrets_redacted,
+        secret_sweep: if compact {
+            Default::default()
+        } else {
+            crate::secret_sweep::status(&storage).unwrap_or_default()
+        },
         mirror,
         codemap,
         legacy_frontier,
@@ -1502,13 +1457,14 @@ fn gather_status_with(
             legacy_index_status(db_path)
         },
         message_parts: (!compact).then(|| message_parts::gather(db_path)).flatten(),
+        offline_ready,
         db_path: db_path.to_string_lossy().to_string(),
         healthy,
         fts_dangling_rowids,
         aux,
         memory_registry,
         dream,
-        daemon: gather_daemon_for_db(home, !compact, now, db_path),
+        daemon,
         dream_threads,
         trained_rerank,
         backfill,
@@ -2768,6 +2724,7 @@ mod tests {
             skill_bodies_suppressed: 0,
             graph_drain_error: None,
             secrets_redacted: SecretsRedactedStatus::default(),
+            secret_sweep: Default::default(),
             mirror: MirrorStatus::default(),
             codemap: CodemapStatusBlock::default(),
             legacy_frontier: LegacyFrontierStatus::default(),
@@ -2789,6 +2746,7 @@ mod tests {
             db_size_bytes: 100_000_000,
             legacy_index: None,
             message_parts: None,
+            offline_ready: None,
             db_path: "/tmp/test.db".to_string(),
             healthy: Some(true),
             fts_dangling_rowids: Some(0),

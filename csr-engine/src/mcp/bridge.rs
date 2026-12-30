@@ -225,7 +225,7 @@ impl CsrServer {
 
     #[tool(
         name = "csr_bridge_pull",
-        description = "Pull bridge items in this repository room. Lists cover the last 24 hours by default, or all history when kinds is ['task'] or when since, before, or thread is passed. Pass id to read one item and its paged body. Use next_since_seq or next_offset to continue.",
+        description = "Pull bridge items in this repository room. Lists cover the last 24 hours by default, or all history when kinds is ['task'] or when since, before, or thread is passed. A list with no cursor or filter shows unacknowledged notes addressed to you first. Pass id to read one item and its paged body. Use next_since_seq or next_offset to continue.",
         annotations(
             title = "Bridge Pull",
             read_only_hint = true,
@@ -517,6 +517,13 @@ pub(crate) fn pull(
     let open_task_window =
         task_only && p.since.is_none() && p.before.is_none() && p.thread.is_none();
     let limit = p.limit.unwrap_or(20).clamp(1, 50);
+    // Only a pull with no cursor and no filter moves addressed notes to the front.
+    let default_pull = kinds.is_none()
+        && p.since.is_none()
+        && p.before.is_none()
+        && p.thread.is_none()
+        && p.since_seq.is_none();
+    let moved = std::cell::Cell::new(0);
     let options = PullOptions {
         since_seq: if open_task_window {
             Some(p.since_seq.unwrap_or(0))
@@ -536,6 +543,7 @@ pub(crate) fn pull(
             && p.since.is_none()
             && p.before.is_none()
             && p.thread.is_none(),
+        addressed_first: default_pull.then_some(&moved),
     };
     let seq_ordered =
         (options.since.is_none() && options.before.is_none() && options.thread.is_none())
@@ -546,12 +554,7 @@ pub(crate) fn pull(
     let page_full = items.len() >= limit;
 
     let mut open_tasks_count: Option<usize> = None;
-    if kinds.is_none()
-        && p.since.is_none()
-        && p.before.is_none()
-        && p.thread.is_none()
-        && p.since_seq.is_none()
-    {
+    if default_pull {
         let count = crate::bridge::routing::visible_open_task_count(
             store,
             &caller.room,
@@ -610,7 +613,7 @@ pub(crate) fn pull(
                 let row_budget = super::tool_guards::TEXT_CAP_BYTES.saturating_sub(used_bytes);
                 let truncated = truncate_pull_entry(view.item, deliveries, row_budget);
                 used_bytes += super::redact_out(truncated.to_string()).len();
-                last_seq = Some(item_seq);
+                last_seq = (idx >= moved.get()).then_some(item_seq);
                 kept.push(truncated);
                 if idx + 1 < total_items {
                     budget_trimmed = true;
@@ -622,7 +625,8 @@ pub(crate) fn pull(
             break;
         }
         used_bytes += entry_bytes;
-        last_seq = Some(item_seq);
+        // The cursor follows the sequence order, never a note moved to the front.
+        last_seq = (idx >= moved.get()).then_some(item_seq);
         kept.push(entry);
     }
     if options.defer_replays && !kept.is_empty() {
@@ -653,7 +657,8 @@ pub(crate) fn pull(
     if page_full || budget_trimmed {
         base["more"] = json!(true);
         if seq_ordered {
-            if let Some(seq) = last_seq {
+            // Cut inside the moved notes: the walk starts at the beginning.
+            if let Some(seq) = last_seq.or((moved.get() > 0).then_some(0)) {
                 base["next_since_seq"] = json!(seq);
             }
         }
@@ -758,6 +763,10 @@ pub(crate) fn redact_cli_output(text: String) -> String {
 }
 
 #[cfg(test)]
+#[path = "bridge_default_pull_tests.rs"]
+mod default_pull_tests;
+
+#[cfg(test)]
 mod tests {
     use serde_json::json;
 
@@ -852,7 +861,8 @@ mod tests {
         assert_eq!(first["more"], true);
         let first_items = first["items"].as_array().unwrap();
         assert_eq!(first_items.len(), 2);
-        assert_eq!(first_items[0]["item"]["id"].as_str(), Some(ids[0].as_str()));
+        // All three are addressed to the caller, so the newest comes first.
+        assert_eq!(first_items[0]["item"]["id"].as_str(), Some(ids[2].as_str()));
         assert_eq!(first_items[1]["item"]["id"].as_str(), Some(ids[1].as_str()));
         assert!(first_items
             .iter()
@@ -866,7 +876,7 @@ mod tests {
         assert_eq!(second_items.len(), 1);
         assert_eq!(
             second_items[0]["item"]["id"].as_str(),
-            Some(ids[2].as_str())
+            Some(ids[0].as_str())
         );
         assert_eq!(second_items[0]["deliveries"][0]["state"], "pulled");
         assert!(!db

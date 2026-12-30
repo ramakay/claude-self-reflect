@@ -3,12 +3,13 @@
 //! (the setting changed, a cancel) overtakes the older one, which then writes nothing.
 
 use super::{
+    notice,
     outside::{Outside, Redact},
     panel,
     rules::{
-        act_why, act_why_at, countdown_text, decide, keep_list, keep_rows, mode_of, notice_line,
-        num, plan_text, seam_of, width, Act, Ask, Pay, Payback, Resume, Seam, Setting, TurnEnd,
-        COUNTDOWN_MS,
+        act_why, act_why_at, countdown_text, decide, force_at, keep_list, keep_rows, mode_of,
+        notice_line, num, plan_text, seam_of, width, Act, Ask, Mode, Pay, Payback, Resume, Seam,
+        Setting, TurnEnd, Verdict, COUNTDOWN_MS,
     },
     watch::keep_of,
     Armed, Compactor, Stopped,
@@ -29,11 +30,13 @@ pub type Out = Arc<dyn Outside>;
 /// Under HOME: `<session>.json`, the herdr pane draws it.
 pub const PLANS: &str = ".claude-self-reflect/csr-companion/compact-plan";
 
-/// One operation on the plan: the setting's stamp it began under, and its place in the order.
+/// One operation on the plan: the setting's stamp it began under, its place in the order, and the
+/// turns started by then.
 #[derive(Clone, Copy, Debug)]
 pub struct PlanOp {
     stamp: u64,
     sequence: u64,
+    turn: u64,
 }
 
 pub fn plan_op(cx: &Ctx, stamp: Option<u64>) -> PlanOp {
@@ -45,7 +48,18 @@ pub(super) fn next_op(s: &mut Compactor, stamp: Option<u64>) -> PlanOp {
     PlanOp {
         stamp: stamp.unwrap_or(s.setting_stamp),
         sequence: s.plan_version,
+        turn: s.turns,
     }
+}
+
+/// A turn overtook a forced compaction: it stays owed. Only Auto compacts unasked. True when it
+/// is owed.
+fn owe(cx: &Ctx, forced: bool) -> bool {
+    cx.kept(|s: &mut Compactor| {
+        let owes = forced && s.setting == Setting::Auto;
+        s.owed |= owes;
+        owes
+    })
 }
 
 pub fn current_plan(cx: &Ctx, op: PlanOp) -> bool {
@@ -191,8 +205,25 @@ pub async fn cancel_compact(cx: &Ctx, out: &Out, by: &str) -> Result<()> {
     let Some(was) = was else {
         return Ok(());
     };
+    // A prompt that reaches a countdown with no typing before it was queued, or sent from
+    // elsewhere: it supersedes a forced compaction and does not cancel it.
+    let owed = by == "prompt" && owe(cx, was.forced);
     let op = plan_op(cx, None);
     disarm(cx, Some(op)).await?;
+    if owed {
+        let wait = Some("the turn end");
+        let text = plan_text(was.ctx, was.payback.as_ref(), wait, was.forced);
+        show_plan(cx, out, "planned", Some(text), Map::new(), op).await?;
+        let record = fields(vec![
+            one("reason", json!("a prompt was sent")),
+            one("mode", json!(was.mode.as_str())),
+            one("ctx_before", num(was.ctx)),
+            seam_fields(&was.seam),
+        ]);
+        log_compact(cx, out, "skip", record).await;
+        return Ok(());
+    }
+    cx.kept(|s: &mut Compactor| s.owed = false);
     if !current_plan(cx, op) {
         return Ok(());
     }
@@ -236,16 +267,23 @@ async fn lost_waiting(cx: &Ctx, out: &Out) -> usize {
     }
 }
 
-/// A setting change ends the old operation. Its skip is logged without changing a newer plan.
-async fn setting_moved(cx: &Ctx, out: &Out, at: &Armed, by: &str, op: PlanOp) -> Result<()> {
+/// A newer operation ended this one. Its skip is logged with what ended it, without changing a
+/// newer plan. A forced compaction that a turn ended stays owed.
+async fn overtaken(cx: &Ctx, out: &Out, at: &Armed, by: &str, op: PlanOp) -> Result<()> {
     show_plan(cx, out, "none", None, Map::new(), op).await?;
-    let setting = cx.kept(|s: &mut Compactor| s.setting);
+    let (setting, moved, turned) =
+        cx.kept(|s: &mut Compactor| (s.setting, s.setting_stamp != op.stamp, s.turns != op.turn));
+    let reason = if moved {
+        format!("the setting changed to {}", setting.as_str())
+    } else if turned {
+        owe(cx, at.forced);
+        "a turn started".to_string()
+    } else {
+        "a newer plan replaced it".to_string()
+    };
     let record = fields(vec![
         one("by", json!(by)),
-        one(
-            "reason",
-            json!(format!("the setting changed to {}", setting.as_str())),
-        ),
+        one("reason", json!(reason)),
         one("mode", json!(at.mode.as_str())),
         one("forced", json!(at.forced)),
         one("ctx_before", num(at.ctx)),
@@ -282,7 +320,7 @@ pub async fn compact_now(
     let done = if still_auto() || panel::stopped(cx) {
         compaction(cx, out, &at, by, op, &still_auto).await
     } else {
-        setting_moved(cx, out, &at, by, op).await
+        overtaken(cx, out, &at, by, op).await
     };
     panel::end(cx);
     done
@@ -327,8 +365,11 @@ async fn compaction(
         one("receipt", json!(receipt.is_some())),
     ]);
     log_compact(cx, out, "start", record).await;
-    if !panel::stopped(cx) && !still_auto() {
-        return setting_moved(cx, out, at, by, op).await;
+    // In this order: a cancel marks the stage first and then makes the newer operation, so what
+    // overtook this one is known to be a cancel or not. The other way round, a cancel between the
+    // two was logged as a skip.
+    if !still_auto() && !panel::stopped(cx) {
+        return overtaken(cx, out, at, by, op).await;
     }
     if !panel::go(cx) {
         panel::log_stopped(cx, out, at).await;
@@ -372,6 +413,11 @@ async fn compaction(
             // a turn ran, or the summary failed
             outcome = "failed";
             let said = error.to_string();
+            // Refused for a running turn: the compaction is still to be made.
+            let turned = cx.kept(|s: &mut Compactor| s.turns != op.turn);
+            if turned || said.contains("a turn is in flight") {
+                owe(cx, at.forced);
+            }
             reason = Some(
                 said.strip_prefix("session.compact: ")
                     .unwrap_or(&said)
@@ -560,7 +606,11 @@ pub async fn setting_changed(cx: &Ctx, out: &Out, setting: Setting) -> Result<()
         s.setting = setting;
         s.loaded = true;
         s.setting_stamp += 1;
+        s.owed &= setting != Setting::Off;
     });
+    if setting != Setting::Auto {
+        notice::drop_notice(cx, out).await?;
+    }
     let op = plan_op(cx, None);
     let shown = view_of(cx);
     if !current_plan(cx, op) {
@@ -602,7 +652,7 @@ pub async fn setting_changed(cx: &Ctx, out: &Out, setting: Setting) -> Result<()
 async fn start_countdown(cx: &Ctx, out: &Out, at: Arc<Armed>, op: PlanOp) -> Result<()> {
     let ends_at = cx.clock.now() + COUNTDOWN_MS;
     if !current_plan(cx, op) {
-        return setting_moved(cx, out, &at, "countdown", op).await;
+        return overtaken(cx, out, &at, "countdown", op).await;
     }
     cancel_timers(cx);
     cx.kept(|s: &mut Compactor| s.armed = Some(at.clone()));
@@ -649,7 +699,7 @@ async fn start_countdown(cx: &Ctx, out: &Out, at: Arc<Armed>, op: PlanOp) -> Res
 }
 
 /// What the removed `pane.py --compact-plan` gave, as the decision reads it.
-fn payback_of(plan: Option<&Value>) -> Pay {
+pub(super) fn payback_of(plan: Option<&Value>) -> Pay {
     let Some(plan) = plan else {
         return Pay::Unanswered;
     };
@@ -669,27 +719,27 @@ pub async fn at_turn_end(cx: &Ctx, out: &Out, answer: &str) -> Result<()> {
     let ctx = usage
         .and_then(|usage| usage["context"]["tokens"].as_f64())
         .filter(|tokens| *tokens != 0.);
-    let Some(ctx) = ctx.filter(|_| current_plan(cx, op)) else {
+    let Some(ctx) = ctx else {
         return Ok(());
     };
     if ctx < BAND_LOW {
         // Under the band (a compaction came, the owner's or CSR's): nothing to plan, and a cancel
-        // is forgotten.
-        cx.kept(|s: &mut Compactor| s.cancelled_at = None);
+        // is forgotten, as is what was owed.
+        cx.kept(|s: &mut Compactor| {
+            s.cancelled_at = None;
+            s.owed = false;
+        });
         if has_plan(cx) {
             show_plan(cx, out, "none", None, Map::new(), op).await?;
         }
         return Ok(());
     }
     let plan = out.plan(&cx.sid, ctx as usize).await;
-    if !current_plan(cx, op) {
-        return Ok(());
-    }
     let story = plan
         .as_ref()
         .and_then(|plan| plan["story"]["text"].as_str())
         .filter(|text| !text.is_empty());
-    if let Some(story) = story {
+    if let Some(story) = story.filter(|_| current_plan(cx, op)) {
         update(cx, "infinite", |current| {
             let plan = current.map_or(Value::Null, |row| row["plan"].clone());
             Some(json!({ "plan": plan, "story": story }))
@@ -717,12 +767,9 @@ pub async fn at_turn_end(cx: &Ctx, out: &Out, answer: &str) -> Result<()> {
         )
     });
     let mode = mode_of(last, cx.clock.now(), loaded_at);
-    if !current_plan(cx, op) {
-        return Ok(());
-    }
     let stamp = op.stamp;
     let native_window = out.native_window().await;
-    let verdict = decide(&Ask {
+    let mut verdict = decide(&Ask {
         setting,
         mode,
         ctx,
@@ -731,6 +778,21 @@ pub async fn at_turn_end(cx: &Ctx, out: &Out, answer: &str) -> Result<()> {
         cancelled_at,
         native_window,
     });
+    // What is owed runs now, with no wait and no countdown. A question that the person at the
+    // keyboard has still to answer holds it.
+    let owed = cx.kept(|s: &mut Compactor| {
+        s.owed &= ctx >= force_at(native_window);
+        s.owed
+    });
+    let held = seam.question && mode == Mode::Attended;
+    let owed = owed && setting == Setting::Auto && !held;
+    if owed {
+        verdict = Verdict {
+            act: Act::Compact,
+            wait: None,
+            forced: true,
+        };
+    }
     let floor = plan.as_ref().and_then(|plan| plan["floor"].as_f64());
     let at = Arc::new(Armed {
         ctx,
@@ -741,6 +803,14 @@ pub async fn at_turn_end(cx: &Ctx, out: &Out, answer: &str) -> Result<()> {
         floor,
         answer: answer.to_string(),
     });
+    if !current_plan(cx, op) {
+        // A turn that started while this turn end was read overtakes its compaction too.
+        let due = matches!(verdict.act, Act::Countdown | Act::Compact);
+        if due && cx.kept(|s: &mut Compactor| s.setting_stamp == stamp && s.turns != op.turn) {
+            return overtaken(cx, out, &at, "turn_end", op).await;
+        }
+        return Ok(());
+    }
     if verdict.act == Act::None {
         if has_plan(cx) {
             show_plan(cx, out, "none", None, Map::new(), op).await?;
@@ -776,7 +846,7 @@ pub async fn at_turn_end(cx: &Ctx, out: &Out, answer: &str) -> Result<()> {
     match verdict.act {
         Act::Offer => {
             if !current_plan(cx, op) {
-                return setting_moved(cx, out, &at, "offer", op).await;
+                return overtaken(cx, out, &at, "offer", op).await;
             }
             cx.kept(|s: &mut Compactor| s.armed = Some(at.clone()));
             let why = act_why_at(&seam, ctx);
@@ -793,6 +863,8 @@ pub async fn at_turn_end(cx: &Ctx, out: &Out, answer: &str) -> Result<()> {
         Act::Compact => {
             let by = if ctx >= super::rules::CEILING {
                 "ceiling"
+            } else if owed {
+                "owed"
             } else {
                 "unattended"
             };
@@ -806,11 +878,12 @@ pub async fn at_turn_end(cx: &Ctx, out: &Out, answer: &str) -> Result<()> {
 /// A turn that starts during a countdown or an offer (a notification came in) ends it: the next
 /// turn end decides.
 pub async fn turn_started(cx: &Ctx, out: &Out) -> Result<()> {
-    let op = plan_op(cx, None);
     let now = cx.clock.now();
-    cx.kept(|s: &mut Compactor| {
+    let op = cx.kept(|s: &mut Compactor| {
+        s.turns += 1;
         s.turn_running = true;
         s.turn_at = now;
+        next_op(s, None)
     });
     if !current_plan(cx, op) {
         return Ok(());
@@ -825,6 +898,7 @@ pub async fn turn_started(cx: &Ctx, out: &Out) -> Result<()> {
     let Some(was) = was else {
         return Ok(());
     };
+    owe(cx, was.forced);
     disarm(cx, Some(op)).await?;
     let record = fields(vec![
         one("reason", json!("a turn started")),

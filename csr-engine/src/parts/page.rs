@@ -111,6 +111,7 @@ impl Facts {
 }
 
 fn escape(text: &str) -> String {
+    let text = crate::redact::redact_secrets(text);
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -127,6 +128,20 @@ fn escape(text: &str) -> String {
 /// `text` between CDATA marks. A text that holds the closing mark is split.
 fn verbatim(text: &str) -> String {
     format!("<![CDATA[{}]]>", text.replace("]]>", "]]]]><![CDATA[>"))
+}
+
+/// Scrub a part before cutting an excerpt. If a piece crosses a credential,
+/// the clean whole part supplies its excerpt rather than exposing a fragment.
+fn scrub_hit(hit: &mut Hit) {
+    let body = &hit.piece.body;
+    if crate::redact::may_hold_secret(&body.text) {
+        if let std::borrow::Cow::Owned(clean) = crate::redact::redact_secrets(&body.text) {
+            let body = Arc::make_mut(&mut hit.piece.body);
+            body.text = clean;
+            hit.piece.start = 0;
+            hit.piece.stop = body.text.len();
+        }
+    }
 }
 
 fn chars(text: &str) -> usize {
@@ -594,6 +609,18 @@ pub fn entries(
     Ok(shown.collect::<HashSet<_>>().len())
 }
 
+/// The opening hits of the same page, for the terminal reader.
+pub(crate) fn primary_hits(
+    store: &PartStore,
+    found: super::recall::Found,
+    limit: usize,
+    settings: &PartSettings,
+    facts: &dyn Fn(&Hit) -> Facts,
+) -> Result<Vec<Hit>> {
+    let (rows, _, _) = rows(store, found.hits, limit, found.all, settings, facts)?;
+    Ok(rows.into_iter().take(limit).map(|row| row.hit).collect())
+}
+
 /// Choose the rows: the first `limit` hits, or with grouping the first hit of
 /// each of the first `limit` exchanges, the later ones beside it. A copy of a
 /// text already on the page takes no place; its conversation is named.
@@ -739,7 +766,7 @@ fn offers(
                     parts: parts.iter().map(|part| part.id).collect(),
                     text: parts
                         .iter()
-                        .map(|part| part.text.trim())
+                        .map(|part| crate::redact::redact_secrets(part.text.trim()))
                         .collect::<Vec<_>>()
                         .join("\n\n"),
                 },
@@ -903,6 +930,12 @@ pub fn build(
     let top = hits.iter().map(|hit| hit.score).fold(0.0, f32::max);
     let (mut rows, mut exchanges, mut joined) =
         rows(store, hits, about.limit, about.all, settings, facts)?;
+    for row in &mut rows {
+        scrub_hit(&mut row.hit);
+    }
+    for item in &mut joined {
+        scrub_hit(&mut item.hit);
+    }
     // Every word of the question marks the stretch worth showing.
     let asked = words::different(about.query);
     // Every row's place, without its text. Rows go from the end if even short

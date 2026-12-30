@@ -46,7 +46,7 @@ A prompt can bring back related past work, up to about 500 tokens. It stays quie
 
 A prompt such as "what were we doing?" gets the state of a recent session. A question about how something works can get a code map with file pointers.
 
-Claude Code has no separate switch for prompt recall. For Codex and agy, `CSR_NO_HOST_MEMORY=1` turns it off.
+Recall is on by default. Set `CSR_NO_PROMPT_RECALL=1` where the agent starts to turn it off, in Claude Code, Codex or agy. A prompt then brings no past work, including the "keep going" and "what were we doing?" answers. Bridge notes and [dreams that go to your agent](#/docs/companion#dreams-that-go-to-your-agent) still arrive. Dream lines matched to your prompt do not. In Codex and agy, `CSR_NO_HOST_MEMORY=1` turns off more: recall, the opening recap and edit tracking.
 
 ## Around compaction
 

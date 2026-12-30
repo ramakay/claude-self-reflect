@@ -60,6 +60,12 @@ pub(crate) fn host_memory_disabled() -> bool {
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
+/// `CSR_NO_PROMPT_RECALL=1`: a prompt brings no past work with it, in any host.
+/// The rest of the prompt hook runs.
+pub(crate) fn prompt_recall_disabled() -> bool {
+    std::env::var("CSR_NO_PROMPT_RECALL").as_deref() == Ok("1")
+}
+
 /// Input received from Claude Code via stdin JSON.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, Default)]
 pub struct HookInput {

@@ -44,6 +44,8 @@ pub mod reaction_shadow;
 pub mod redact;
 pub mod runtime;
 pub mod search;
+#[path = "storage/secret_sweep.rs"]
+pub mod secret_sweep;
 pub mod setup;
 pub mod shell;
 pub mod stale_report;

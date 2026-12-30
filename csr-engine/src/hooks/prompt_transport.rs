@@ -201,6 +201,8 @@ pub(crate) enum Transport {
     Fallback,
     /// Nothing was injected.
     Unavailable,
+    /// Recall is switched off: nothing was asked for.
+    Off,
 }
 
 impl Transport {
@@ -209,6 +211,7 @@ impl Transport {
             Self::Socket => "socket",
             Self::Fallback => "fallback",
             Self::Unavailable => "unavailable",
+            Self::Off => "skipped",
         }
     }
 }
@@ -423,6 +426,9 @@ pub(crate) async fn resolve_decision(
     started: Instant,
     deliver: impl FnOnce(&str) -> bool,
 ) -> (Option<String>, Transport, Option<DecisionReason>) {
+    if super::prompt_recall_disabled() {
+        return (None, Transport::Off, None);
+    }
     let mut deliver = Some(deliver);
     let cutoff = started + PROCESS_BUDGET.saturating_sub(FALLBACK_MARGIN);
     let socket = exchange(

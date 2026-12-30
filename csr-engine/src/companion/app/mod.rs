@@ -56,7 +56,7 @@ pub fn table() -> Table {
     t
 }
 
-/// The finished table: each key's features in the order they run (47 entries).
+/// The finished table: each key's features in the order they run (49 entries).
 #[cfg(test)]
 const TARGET: &[(&str, &[&str])] = &[
     ("stop", &["compactor"]),
@@ -66,7 +66,7 @@ const TARGET: &[(&str, &[&str])] = &[
     ("turn_complete", &["fleet", "compactor", "pace", "story"]),
     ("spawned", &["fleet"]),
     ("edit", &["compactor", "setup_walk"]),
-    ("step", &["fleet", "pace", "dreamer"]),
+    ("step", &["fleet", "compactor", "pace", "dreamer"]),
     ("fork", &["dreamer"]),
     ("chapter", &["pace", "dreamer"]),
     ("guard", &["guard"]),
@@ -74,7 +74,7 @@ const TARGET: &[(&str, &[&str])] = &[
     ("digit", &["band", "fleet", "setup_walk", "dreamer", "band"]),
     ("marker", &["compactor"]),
     ("band", &["band"]),
-    ("config", &["compactor"]),
+    ("config", &["compactor", "setup_walk"]),
     (
         "start",
         &[
@@ -110,7 +110,7 @@ mod tests {
     #[test]
     fn the_table_registers_each_feature_where_the_map_puts_it() {
         let t = table();
-        assert_eq!(TARGET.iter().map(|(_, f)| f.len()).sum::<usize>(), 47);
+        assert_eq!(TARGET.iter().map(|(_, f)| f.len()).sum::<usize>(), 49);
         for key in t.keys() {
             let want = TARGET.iter().find(|(k, _)| *k == key);
             assert!(want.is_some(), "{key} is not a key the map names");

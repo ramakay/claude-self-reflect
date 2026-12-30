@@ -55,7 +55,7 @@ Each feature in one line, with the page that explains it.
 - [Codex can get a short note after compaction](#/docs/compaction) with your requests, rules and open steps.
 - ["Same page?"](#/docs/companion-views) shows what your agent may have missed. It is a model's reading, so check the turn it points to.
 - [Lessons](#/docs/cli) collects corrections you made in more than one session: `csr-engine lessons --project my-app`.
-- ["What if" questions about your work](#/docs/how-the-companion-thinks) run while you work. `CSR_NO_DREAMING=1` turns them off.
+- ["What if" questions about your work](#/docs/how-the-companion-thinks) run while you work. Decline Dreams at setup or set `CSR_NO_DREAMING=1` to turn them off in all three agents. Dream cards show how many new and cached tokens the look used when counts are available.
 - [Your agent checks each new question](#/docs/companion#dreams-that-go-to-your-agent) and answers with a verdict. A countdown lets you stop it.
 - [One key adds your shorthand to CLAUDE.md](#/docs/companion).
 - [Threads that went quiet come back](#/docs/companion) in Lost and found.
@@ -106,7 +106,7 @@ Each feature in one line, with the page that explains it.
 Run `csr-engine setup` once. You need no other agent. The automatic parts are then on by default. Setup asks about the Bridge, and the default is yes.
 
 - **Finds past sessions.** Ask in your own words, in this project or in all of them. The agent can read back the original words of a turn.
-- **Past work in your prompt,** when it fits. This part has no switch of its own: remove the hook, or uninstall.
+- **Past work in your prompt,** when it fits. `CSR_NO_PROMPT_RECALL=1` turns it off, in Codex and agy too.
 - **Recap at session start.** It says where the last session stopped.
 - **Checks decisions with git.** A past decision gets a mark when a commit changed its code.
 - **Help with a compaction.** In Ask, the Companion waits for your approval. After compaction, Claude Code can get a pointer to the replaced turns. [Compare it with Claude Code's own compaction](#/docs/compaction#in-claude-code), or choose Auto or Off.
@@ -118,7 +118,7 @@ What uses your Claude account:
 |---|---|---|
 | Session briefings and stories | On by default | `CSR_NO_AI_NARRATIVES=1` |
 | Checks on what you accepted | On by default, at most four calls an hour | `CSR_NO_RATIFICATION=1` |
-| What-if questions and the "Same page?" card | On by default, with your session's model | `CSR_NO_DREAMING=1`, or Dreams in `/config` |
+| What-if questions and the "Same page?" card | On by default, with your session's model | Decline Dreams at setup, set `CSR_NO_DREAMING=1`, or use Dreams in `/config` |
 | A what-if question that goes to the agent | On with the Bridge (including terminal sessions without a pane) | `csr-engine setup --dreams-to-agent off`, or `CSR_DUCK_AUTO_REVIEW=0` |
 | Facts added to "You should know" | When that part of Claude Code runs | `CSR_NO_YSK_BRIEF=1` |
 | Notes that reach it over the Bridge | On with the Bridge | `csr-engine companion bridge off`, or `CSR_NO_BRIDGE=1` for this process |
@@ -131,7 +131,7 @@ Run `csr-engine setup` once. Claude Code is not needed. Setup asks about the Bri
 - **Finds past sessions** after setup, and reads back the original words of a turn.
 - **Prompt recall, the opening recap and the git check:** on by default, without the Bridge. Approve the hooks with `/hooks`. The local hook records confirmed `apply_patch` edits in the Git worktree. It skips shell writes. `CSR_NO_HOST_MEMORY=1` stops recall, recaps and local edit tracking.
 - **Compaction in the terminal.** Ask needs the full Bridge Stop hook and the shared server. The hook keeps working after you turn the Bridge off. Auto uses Codex’s own post-turn setting. Either local or Bridge SessionStart can restore a short note. [Compare it with Codex's own compaction](#/docs/compaction#in-codex).
-- **What-if questions:** on by default, on your ChatGPT plan. The reader uses scrubbed session text and waits if quota is low or unavailable. Turn off on Dreams or with `csr-engine setup --what-if codex off`.
+- **What-if questions:** on by default, on your ChatGPT plan. The reader uses scrubbed session text and waits if quota is low or unavailable. Decline Dreams at setup, turn off on Dreams or use `csr-engine setup --what-if codex off`.
 - **The panel** can open in herdr through either local or Bridge SessionStart.
 
 What uses your Codex account:
@@ -152,7 +152,7 @@ Run `csr-engine setup`, then start a new agy session. Search and local memory wo
 - **Finds past sessions** by default, and reads back the original words of a turn. An agy session is searchable when its project already has history or the session joined the room.
 - **Prompt recall, the opening recap and the git check:** on by default, without the Bridge. Start a new agy session. The local hook records confirmed `edit_file` and `write_file` edits in the Git worktree. It skips shell writes. The Bridge can report recognized shell writes to active peers. `CSR_NO_HOST_MEMORY=1` stops recall, recaps and local edit tracking.
 - **Help with a compaction:** not yet. There is no offer and no note in agy.
-- **What-if questions:** on by default, on your Google plan. The reader uses scrubbed session text and waits if quota is low or unavailable. Turn off on Dreams or with `csr-engine setup --what-if agy off`.
+- **What-if questions:** on by default, on your Google plan. The reader uses scrubbed session text and waits if quota is low or unavailable. Decline Dreams at setup, turn off on Dreams or use `csr-engine setup --what-if agy off`.
 - **The panel** can open in herdr through either local or Bridge SessionStart.
 
 What uses your agy account:
