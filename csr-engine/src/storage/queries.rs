@@ -91,7 +91,7 @@ pub(crate) fn parent_provenance_context(
         |row| row.get::<_, Option<i64>>(0),
     )?;
     Ok(crate::import::ParentContext {
-        floor: TrustTier::from_db(floor),
+        floor: TrustTier::from_db(floor).min(TrustTier::External), // no spawn receipt, no user authority
         event_id: None,
     })
 }

@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Import
 
 - **A stopped import picks up where it left off.** If the first import of a conversation stopped halfway, or two imports of it met, the rest of a long message could stay out of search for good, or the conversation went without its summary. The next import now stores what is missing. After the upgrade, a one-time repair looks for conversations an earlier version cut short and reads their transcripts again. It needs the transcript to still be on disk.
+- **A helper agent's words do not count as yours.** If nothing on record shows which message started a helper agent, its text no longer gets the extra weight that your own words get in search.
 
 ### Privacy
 

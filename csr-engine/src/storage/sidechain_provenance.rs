@@ -10,7 +10,8 @@ pub(crate) use delta::install_step;
 pub(crate) use delta::{advance, advance_or_repair, drain_import, needs_relink};
 
 /// Caller owns the transaction. Exact links are preferred; without a surviving
-/// spawn receipt the whole parent context is a conservative lower-only fallback.
+/// spawn receipt the whole parent context is a conservative lower-only fallback,
+/// and never more than External: nothing shows who asked for that child.
 pub(crate) fn relink(conn: &Connection) -> Result<usize> {
     let seeds:Vec<String>=conn.prepare("SELECT DISTINCT conversation_id FROM provenance_events WHERE parent_event_id IS NOT NULL UNION SELECT conversation_id FROM chunks WHERE is_sidechain=1")?.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
     relink_conversations(conn, &seeds)
@@ -324,6 +325,42 @@ mod tests {
     fn relink_entry_points_wait_for_a_concurrent_writer() {
         waits_for_concurrent_writer(|_| {}, |s| s.relink_conversation("agent-c").map(|_| ()));
         waits_for_concurrent_writer(|_| {}, |s| s.relink_sidechains().map(|_| ()));
+    }
+
+    #[test]
+    fn a_child_without_a_spawn_receipt_never_gets_user_authority() {
+        let storage = Storage::open_memory().unwrap();
+        storage
+            .with_connection(|conn| {
+                let context = |key| queries::parent_provenance_context(conn, "parent", key);
+                assert_eq!(context(None)?.floor, TrustTier::Unknown, "no parent yet");
+                queries::insert_provenance_event(
+                    conn,
+                    &ProvenanceEvent {
+                        event_id: "typed".into(),
+                        conversation_id: "parent".into(),
+                        message_key: "typed".into(),
+                        seq: 0,
+                        channel: "user_message".into(),
+                        trust_tier: TrustTier::UserHistory,
+                        parent_event_id: None,
+                        receipt_kind: "jsonl".into(),
+                        receipt_ref: None,
+                        observed_at: "2026-12-30T00:00:00Z".into(),
+                    },
+                )?;
+                // The parent holds typed text only: it has no tool result to lower it.
+                for key in [None, Some("another message")] {
+                    let unlinked = context(key)?;
+                    assert_eq!(unlinked.floor, TrustTier::External);
+                    assert_eq!(unlinked.event_id, None);
+                }
+                let linked = context(Some("typed"))?;
+                assert_eq!(linked.floor, TrustTier::UserHistory);
+                assert_eq!(linked.event_id.as_deref(), Some("typed"));
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
