@@ -366,7 +366,7 @@ pub(crate) fn bind_codex_session_from_herdr(
     }
 }
 
-/// The database is the mailbox. A wake submits only a pointer, once, to a verified idle agent.
+/// The database is the mailbox. A wake submits only a pointer, once, to a verified agent.
 /// Submission is not a CSR receipt.
 pub(crate) fn wake_addressed(
     keep: &Path,
@@ -438,7 +438,7 @@ pub(crate) fn wake_addressed_with_mode(
     }
     if provider == Provider::Codex {
         if let Some(result) =
-            super::native_wake::submit(keep, db, sent, session, herdr.codex(), now, automatic)
+            super::native_wake::submit(keep, db, sent, session, herdr, now, automatic)
         {
             return result;
         }

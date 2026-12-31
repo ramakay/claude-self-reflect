@@ -3,7 +3,7 @@ use crate::bridge::{
     item::{Origin, Trust},
     pane_seat::{AGY_EMPTY_PROMPT, EMPTY_PROMPT},
     scope,
-    store::{explicit_join, PublishRequest},
+    store::{explicit_join, PublishRequest, SessionRecord},
 };
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Mutex};
@@ -127,6 +127,13 @@ impl Rig {
         self.temp.path()
     }
 
+    fn enroll_process(&self) {
+        let proc = scope::proc_info(std::process::id()).unwrap();
+        self.db
+            .touch_session("target", Some(proc.pid), Some(proc.started_at_us), NOW)
+            .unwrap();
+    }
+
     fn bind_reported_pane(&self) {
         crate::bridge::pane_binding::bind(
             &self.db,
@@ -181,6 +188,9 @@ impl Rig {
 struct Runner {
     support: Queue,
     thread: ThreadState,
+    interrupted: bool,
+    writer_open: bool,
+    writer_checked: Mutex<Vec<SessionRecord>>,
     submits: bool,
     pane: Option<Value>,
     screen: Option<&'static str>,
@@ -193,6 +203,9 @@ impl Runner {
         Self {
             support: Queue::Supported,
             thread: ThreadState::Idle,
+            interrupted: false,
+            writer_open: false,
+            writer_checked: Mutex::new(Vec::new()),
             submits: true,
             pane: None,
             screen: Some(EMPTY_PROMPT),
@@ -232,8 +245,8 @@ impl Codex for Runner {
     fn capability(&self) -> Queue {
         self.support
     }
-    fn idle_thread(&self, _: &str) -> ThreadState {
-        self.thread
+    fn idle_thread(&self, _: &str) -> (ThreadState, bool) {
+        (self.thread, self.interrupted)
     }
     fn queue(&self, session: &str, pointer: &str) -> bool {
         self.queued
@@ -247,6 +260,10 @@ impl Codex for Runner {
 impl Herdr for Runner {
     fn codex(&self) -> &dyn Codex {
         self
+    }
+    fn codex_writer_is_open(&self, target: &SessionRecord, _: Instant) -> bool {
+        self.writer_checked.lock().unwrap().push(target.clone());
+        self.writer_open
     }
     fn env(&self, _: &str) -> Option<String> {
         None
@@ -289,7 +306,7 @@ fn default_ask_and_task_queue_the_session_id_and_pointer_only() {
             &(
                 "target".into(),
                 format!(
-                    "CSR bridge item {} is pending. Pull it by ID.",
+                    "CSR bridge item {} is pending. Pull it by ID and answer the sender.",
                     sent.item.id
                 )
             )
@@ -297,6 +314,7 @@ fn default_ask_and_task_queue_the_session_id_and_pointer_only() {
         assert!(rig.db.has_pending_addressed("target", NOW).unwrap());
     }
     assert!(fake.herdr.lock().unwrap().is_empty());
+    assert!(fake.writer_checked.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -320,7 +338,7 @@ fn only_direct_peer_asks_and_tasks_are_automatic() {
     let mut item = sent.clone();
     item.item.data["to_agent"] = json!("child");
     assert_eq!(rig.wake(&item, None, &fake, NOW), None);
-    for sender in ["csr-duck-review", "csr-derived-goals"] {
+    for sender in ["csr-duck-review", "csr-dream-pane", "csr-derived-goals"] {
         let mut item = sent.clone();
         item.item.origin.session = sender.into();
         assert_eq!(rig.wake(&item, None, &fake, NOW), None);
@@ -350,6 +368,13 @@ fn explicit_wake_overrides_automatic_setting_and_false_never_wakes() {
             .publish(rig.request(kind, kind.as_str(), NOW), None)
             .unwrap();
         assert_eq!(rig.wake(&sent, Some(true), &fake, NOW), Some("submitted"));
+        assert_eq!(
+            fake.queued.lock().unwrap().last().unwrap().1,
+            format!(
+                "CSR bridge item {} is pending. Pull it by ID.",
+                sent.item.id
+            )
+        );
     }
 }
 
@@ -456,12 +481,18 @@ fn supported_queue_never_falls_back_to_herdr_on_closed_thread_or_failure() {
     let mut fake = Runner::native().with_pane(Provider::Codex);
     fake.thread = ThreadState::NotIdle;
     let unloaded = rig.send("unloaded", NOW);
+    fake.writer_open = true;
     for mode in [None, Some(true)] {
         assert_eq!(
             rig.wake(&unloaded, mode, &fake, NOW),
             Some("no_verified_live_thread")
         );
     }
+    assert!(
+        fake.writer_checked.lock().unwrap().is_empty(),
+        "a loaded busy thread's status wins"
+    );
+    fake.writer_open = false;
     fake.thread = ThreadState::Unknown;
     assert_eq!(
         rig.wake(&unloaded, Some(true), &fake, NOW),
@@ -499,7 +530,11 @@ fn unreachable_codex_server_allows_only_requested_wakes_and_checks_the_draft() {
         let item = rig.send("unreachable", NOW);
         assert_eq!(
             rig.wake(&item, None, &fake, NOW),
-            Some("codex_server_unreachable")
+            Some(if missing_binary {
+                "codex_server_unreachable"
+            } else {
+                "no_verified_live_thread"
+            })
         );
         assert!(fake.herdr.lock().unwrap().is_empty());
         fake.screen = Some("────────────────────\n› half typed\n────────────────────\n");
@@ -512,6 +547,177 @@ fn unreachable_codex_server_allows_only_requested_wakes_and_checks_the_draft() {
         assert_eq!(rig.wake(&item, Some(true), &fake, NOW), Some("submitted"));
         assert_eq!(fake.typed(), 1);
         assert!(fake.queued.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn unloaded_or_unreachable_server_with_live_writer_queues_the_own_process() {
+    for state in [ThreadState::Unloaded, ThreadState::Unreachable] {
+        let rig = Rig::new(Provider::Codex);
+        rig.enroll_process();
+        let mut fake = Runner::native();
+        fake.thread = state;
+        fake.writer_open = true;
+        let sent = rig.send("own-idle", NOW);
+        assert_eq!(rig.wake(&sent, None, &fake, NOW), Some("submitted"));
+        let enrolled = rig.db.session_by_id("target").unwrap().unwrap();
+        assert_eq!(*fake.writer_checked.lock().unwrap(), vec![enrolled]);
+        assert_eq!(fake.queued.lock().unwrap().len(), 1);
+        assert!(fake.herdr.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn own_process_busy_turn_refuses_automatic_wake_but_queues_requested_wake() {
+    let rig = Rig::new(Provider::Codex);
+    rig.enroll_process();
+    let mut fake = Runner::native();
+    fake.thread = ThreadState::Unloaded;
+    fake.writer_open = true;
+    rig.db
+        .begin_turn(ROOM, &rig.target, "busy", Some("working"), NOW)
+        .unwrap();
+    let sent = rig.send("own-busy", NOW + 1.);
+    assert_eq!(
+        rig.wake(&sent, None, &fake, NOW + 1.),
+        Some("target_not_idle")
+    );
+    assert!(fake.queued.lock().unwrap().is_empty());
+    assert_eq!(
+        rig.wake(&sent, Some(true), &fake, NOW + 1.),
+        Some("submitted")
+    );
+    assert_eq!(fake.queued.lock().unwrap().len(), 1);
+    assert!(fake.herdr.lock().unwrap().is_empty());
+}
+
+#[test]
+fn stopped_loaded_and_own_process_threads_leave_the_note_unclaimed_until_a_later_turn() {
+    for state in [ThreadState::Idle, ThreadState::Unloaded] {
+        for mode in [None, Some(true)] {
+            let rig = Rig::new(Provider::Codex);
+            if state == ThreadState::Unloaded {
+                rig.enroll_process();
+            }
+            let mut fake = Runner::native().with_pane(Provider::Codex);
+            fake.thread = state;
+            fake.writer_open = true;
+            fake.interrupted = true;
+            let sent = rig.send("stopped", NOW);
+            assert_eq!(rig.wake(&sent, mode, &fake, NOW), Some("stopped_by_person"));
+            assert!(fake.queued.lock().unwrap().is_empty());
+            assert!(fake.herdr.lock().unwrap().is_empty());
+            assert!(rig.db.has_pending_addressed("target", NOW).unwrap());
+            let (claims, hourly): (i64, i64) = rig
+                .db
+                .with_conn(|conn| {
+                    Ok((
+                        conn.query_row("SELECT COUNT(*) FROM bridge_herdr_wakes", [], |row| {
+                            row.get(0)
+                        })?,
+                        conn.query_row("SELECT COUNT(*) FROM bridge_auto_wake_times", [], |row| {
+                            row.get(0)
+                        })?,
+                    ))
+                })
+                .unwrap();
+            assert_eq!((claims, hourly), (0, 0));
+            rig.db
+                .begin_turn(ROOM, &rig.target, "later", None, NOW + 1.)
+                .unwrap();
+            rig.db
+                .finish_turn(ROOM, &rig.target, "later", None, NOW + 2.)
+                .unwrap();
+            fake.interrupted = false;
+            assert_eq!(rig.wake(&sent, mode, &fake, NOW + 2.), Some("submitted"));
+            assert_eq!(fake.queued.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_running_turn_takes_precedence_over_an_interrupted_turn_status() {
+    let rig = Rig::new(Provider::Codex);
+    rig.enroll_process();
+    let mut fake = Runner::native().with_pane(Provider::Codex);
+    fake.thread = ThreadState::NotIdle;
+    fake.interrupted = true;
+    let sent = rig.send("busy-after-stop", NOW);
+    assert_eq!(
+        rig.wake(&sent, None, &fake, NOW),
+        Some("no_verified_live_thread")
+    );
+    assert_eq!(
+        rig.wake(&sent, Some(true), &fake, NOW),
+        Some("no_verified_live_thread")
+    );
+    fake.thread = ThreadState::Unloaded;
+    fake.writer_open = true;
+    rig.db
+        .begin_turn(ROOM, &rig.target, "running", None, NOW)
+        .unwrap();
+    assert_eq!(rig.wake(&sent, None, &fake, NOW), Some("target_not_idle"));
+    assert!(fake.queued.lock().unwrap().is_empty());
+    assert!(fake.herdr.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_unloaded_thread_without_a_live_writer_never_queues_or_falls_back() {
+    let rig = Rig::new(Provider::Codex);
+    rig.enroll_process();
+    let mut fake = Runner::native().with_pane(Provider::Codex);
+    fake.thread = ThreadState::Unloaded;
+    let sent = rig.send("not-alive", NOW);
+    for mode in [None, Some(true)] {
+        assert_eq!(
+            rig.wake(&sent, mode, &fake, NOW),
+            Some("no_verified_live_thread")
+        );
+    }
+    assert_eq!(fake.writer_checked.lock().unwrap().len(), 2);
+    assert!(fake.queued.lock().unwrap().is_empty());
+    assert!(fake.herdr.lock().unwrap().is_empty());
+}
+
+#[test]
+fn exactly_two_pointer_texts_are_recognised() {
+    use crate::bridge::herdr_wake::wake_id;
+    let id = "b1_0123456789abcdef";
+    for text in [
+        format!("CSR bridge item {id} is pending. Pull it by ID."),
+        format!("CSR bridge item {id} is pending. Pull it by ID and answer the sender."),
+    ] {
+        assert_eq!(wake_id(&text), Some(id));
+        assert_eq!(wake_id(&format!("{text} ")), None);
+    }
+    assert_eq!(
+        wake_id(&format!(
+            "CSR bridge item {id} is pending. Pull it by ID and do something else."
+        )),
+        None
+    );
+}
+
+#[test]
+fn dream_and_goal_pointers_keep_the_original_text() {
+    let rig = Rig::new(Provider::Codex);
+    let fake = Runner::native();
+    for (sender, kind) in [
+        ("csr-duck-review", ItemKind::Ask),
+        ("csr-dream-pane", ItemKind::Ask),
+        ("csr-derived-goals", ItemKind::ContextState),
+    ] {
+        let mut request = rig.request(kind, sender, NOW);
+        request.origin.session = sender.into();
+        let sent = rig.db.publish(request, None).unwrap();
+        assert_eq!(rig.wake(&sent, Some(true), &fake, NOW), Some("submitted"));
+        assert_eq!(
+            fake.queued.lock().unwrap().last().unwrap().1,
+            format!(
+                "CSR bridge item {} is pending. Pull it by ID.",
+                sent.item.id
+            )
+        );
     }
 }
 

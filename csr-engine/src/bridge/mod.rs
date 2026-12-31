@@ -36,7 +36,7 @@ pub mod goals;
 mod guard;
 pub(crate) mod handoff_config;
 pub(crate) mod helper_assignment;
-mod herdr_wake;
+pub(crate) mod herdr_wake;
 mod host_memory;
 mod independent;
 pub mod instructions;

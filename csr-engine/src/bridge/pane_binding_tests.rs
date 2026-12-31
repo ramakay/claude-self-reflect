@@ -388,7 +388,7 @@ fn test_1_codex_pane_with_reported_session_wakes_via_turn_time_binding() {
     assert!(
         wake_herdr.prompts_sent()
             == vec![format!(
-                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID and answer the sender.",
                 sent.item.id
             )],
         "pane binding"
@@ -561,7 +561,7 @@ fn test_4_two_codex_panes_with_same_cwd_wake_bound_pane() {
     assert!(
         same_socket_dup.prompts_sent()
             == vec![format!(
-                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID and answer the sender.",
                 sent.item.id
             )],
         "pane binding"
@@ -602,7 +602,7 @@ fn test_4_two_codex_panes_with_same_cwd_wake_bound_pane() {
     assert!(
         cross_socket_dup.prompts_sent()
             == vec![format!(
-                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID and answer the sender.",
                 sent2.item.id
             )],
         "pane binding"

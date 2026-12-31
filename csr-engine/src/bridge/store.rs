@@ -781,6 +781,7 @@ impl BridgeStore {
                 observed_at: req.observed_at,
                 expires_at,
             };
+            causation::address_answer(&tx, &mut item)?;
             item.validate()?;
 
             // Reap dead PID-bound sessions in this room before fan-out so exited

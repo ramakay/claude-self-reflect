@@ -575,7 +575,7 @@ pub mod fake {
         }
 
         fn errand(&self, prompt: &str) -> bool {
-            prompt == ERRAND
+            crate::bridge::herdr_wake::wake_id(prompt) == crate::bridge::herdr_wake::wake_id(ERRAND)
         }
 
         async fn missing_commits(&self, _cwd: &str, commits: &[String]) -> HashSet<String> {

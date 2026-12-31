@@ -1,7 +1,15 @@
 use anyhow::{bail, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
-use crate::bridge::MAX_CHAIN_LEN;
+use super::{BridgeStore, PublishRequest};
+use crate::bridge::{
+    item::{BridgeItem, ItemKind},
+    MAX_CHAIN_LEN,
+};
+
+#[cfg(test)]
+#[path = "causation_tests.rs"]
+mod tests;
 
 pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     const HAS_DEPTH: &str =
@@ -16,6 +24,55 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
     Ok(())
+}
+
+/// A causal answer goes back to the peer who asked, so the broadcast echo guard never drops it.
+pub(super) fn address_answer(conn: &Connection, item: &mut BridgeItem) -> Result<()> {
+    if item.kind != ItemKind::Answer || item.to.is_some() || item.data.get("to_agent").is_some() {
+        return Ok(());
+    }
+    let Some(parent) = item.caused_by.as_deref() else {
+        return Ok(());
+    };
+    item.to = peer_asker(conn, &item.room, &item.origin.session, parent)?;
+    // A legacy parent may have an address that is no longer valid.
+    if item.to.is_some() && item.validate().is_err() {
+        item.to = None;
+    }
+    Ok(())
+}
+
+fn peer_asker(conn: &Connection, room: &str, origin: &str, parent: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT i.origin_session FROM bridge_items i
+         JOIN bridge_sessions s ON s.session = i.origin_session
+         WHERE i.id = ?1 AND i.room = ?2 AND i.origin_session != ?3
+           AND i.kind IN ('ask', 'task')
+           AND i.origin_session NOT IN ('csr-duck-review', 'csr-dream-pane', 'csr-derived-goals')",
+            (parent, room, origin),
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+impl BridgeStore {
+    /// Leave the causal address to the publish transaction before applying a lead handoff target.
+    pub(in crate::bridge) fn handoff_target(
+        &self,
+        req: &PublishRequest,
+        lead: &str,
+    ) -> Result<Option<String>> {
+        if req.kind != ItemKind::Answer || req.to.is_some() || req.data.get("to_agent").is_some() {
+            return Ok(Some(lead.to_owned()));
+        }
+        let Some(parent) = req.caused_by.as_deref() else {
+            return Ok(Some(lead.to_owned()));
+        };
+        let asker =
+            self.with_conn(|conn| peer_asker(conn, &req.room, &req.origin.session, parent))?;
+        Ok(asker.is_none().then(|| lead.to_owned()))
+    }
 }
 
 /// The delivery chain tracks distinct sessions. Depth tracks items and survives

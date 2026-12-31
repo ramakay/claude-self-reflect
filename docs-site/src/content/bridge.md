@@ -82,9 +82,11 @@ A note arrives like this:
 
 Only notes from the last 24 hours are pushed.
 
-**Wake an idle agent.** An ask or task addressed to a live session can start a turn by itself, once per note and up to six automatic wakes per recipient per hour. A busy session receives the note through its usual hooks. Automatic wakes through `codex queue` need Codex's local app-server and use the session ID. Older Codex versions, Claude Code and agy need herdr. An explicitly requested Codex wake can also use herdr when the app-server is unreachable. The pane must be idle, unfocused and have a verified empty prompt. For agy, herdr's agy integration must report the session ID.
+**Wake an idle agent.** An ask or task addressed to a live session can start a turn by itself, once per note and up to six automatic wakes per recipient per hour. A busy session receives the note through its usual hooks. Codex uses the session ID with `codex queue` when the thread is loaded in its app-server or its own process holds the thread's writer lock. An explicitly requested wake can queue behind a running turn in an own-process Codex session. Older Codex versions, Claude Code and agy need herdr. An explicitly requested Codex wake can also use herdr when the app-server is unreachable and no live writer is found. The pane must be idle, unfocused and have a verified empty prompt. For agy, herdr's agy integration must report the session ID.
 
-The wake sends only a pointer to the note. It spends the recipient's quota. Use `"wake":true` to request a wake explicitly or `"wake":false` to skip it. Turn automatic wakes off with `csr-engine companion bridge wake off` or `CSR_BRIDGE_AUTO_WAKE=0`.
+The wake sends only a pointer to the note. For a peer ask or task it asks the agent to answer the sender. It spends the recipient's quota. A Codex stopped with Esc stays idle when the server reports the interruption, and the note arrives with the next prompt. Use `"wake":true` to request a wake explicitly or `"wake":false` to skip it. Turn automatic wakes off with `csr-engine companion bridge wake off` or `CSR_BRIDGE_AUTO_WAKE=0`.
+
+An answer with `caused_by` pointing to a peer ask or task and no address goes to the asker.
 
 ## What can the recipient see?
 

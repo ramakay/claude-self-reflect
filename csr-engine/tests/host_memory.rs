@@ -644,6 +644,15 @@ fn host_recall_uses_typed_local_history_once_without_a_bridge_peer() {
             json!({})
         );
         assert_eq!(
+            run(
+                9,
+                0,
+                "CSR bridge item b1_0123456789abcdef is pending. Pull it by ID and answer the sender.",
+                &off
+            ),
+            json!({})
+        );
+        assert_eq!(
             run(7, 0, PROMPT, &[("CSR_DISABLE_RECURSIVE_HOOKS", "1")]),
             json!({})
         );

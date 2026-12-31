@@ -9,6 +9,7 @@ use super::{
 
 const PREFIX: &str = "CSR bridge item ";
 const SUFFIX: &str = " is pending. Pull it by ID.";
+const ANSWER_SUFFIX: &str = " is pending. Pull it by ID and answer the sender.";
 const MAX_AGE: f64 = 120.;
 
 pub(super) fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
@@ -31,12 +32,16 @@ pub(super) enum Observation<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum Claim {
     Automatic,
+    AutomaticOwnProcess,
     ManualHerdr,
     ManualQueue,
 }
 
-pub(super) fn wake_id(text: &str) -> Option<&str> {
-    let id = text.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+pub(crate) fn wake_id(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix(PREFIX)?;
+    let id = rest
+        .strip_suffix(SUFFIX)
+        .or_else(|| rest.strip_suffix(ANSWER_SUFFIX))?;
     let hex = id.strip_prefix("b1_")?;
     (hex.len() == 16
         && hex
@@ -54,7 +59,7 @@ pub(super) fn register(
     now: f64,
     claim: Claim,
 ) -> Result<String, &'static str> {
-    let automatic = matches!(claim, Claim::Automatic);
+    let automatic = matches!(claim, Claim::Automatic | Claim::AutomaticOwnProcess);
     let allow_reaped = matches!(claim, Claim::ManualHerdr);
     if !super::scope::is_provider_enabled(keep, provider) {
         return Err("wake_unavailable");
@@ -70,6 +75,17 @@ pub(super) fn register(
         )?;
         if claimed {
             return Ok(Err("already_woken"));
+        }
+        if matches!(claim, Claim::AutomaticOwnProcess) {
+            // Without a loaded server thread, the turn ledger is our busy signal.
+            let busy: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bridge_turns
+                 WHERE room = ?1 AND session = ?2 AND started_at IS NOT NULL AND ended_at IS NULL)",
+                params![sent.item.room, recipient], |r| r.get(0),
+            )?;
+            if busy {
+                return Ok(Err("target_not_idle"));
+            }
         }
         if automatic {
             tx.execute("DELETE FROM bridge_auto_wake_times WHERE sent_at <= ?1", [now - 3600.])?;
@@ -125,7 +141,8 @@ pub(super) fn register(
         }
         tx.commit()?;
         Ok(if wrote == 1 {
-            Ok(format!("{PREFIX}{}{SUFFIX}", sent.item.id))
+            let suffix = if super::native_wake::automatic_candidate(sent) { ANSWER_SUFFIX } else { SUFFIX };
+            Ok(format!("{PREFIX}{}{suffix}", sent.item.id))
         } else {
             Err("no_pending_idle_delivery")
         })

@@ -1456,7 +1456,7 @@ pub(crate) fn publish_from_session(
                     && state.launchers.contains_key(&r.id)
                     && r.conversation.as_deref() == Some(&req.origin.session)
             }) {
-                req.to = Some(state.lead.session.clone());
+                req.to = db.handoff_target(&req, &state.lead.session)?;
                 req.caused_by.get_or_insert_with(|| {
                     item::item_id(
                         &run.room,

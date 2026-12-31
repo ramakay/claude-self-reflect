@@ -5,7 +5,11 @@ use super::{
     store::{BridgeStore, PublishOutcome},
     wake_setting,
 };
-use std::{io, path::Path};
+use std::{
+    io,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Queue {
@@ -18,15 +22,17 @@ pub(crate) enum Queue {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ThreadState {
     Idle,
-    /// The server says the thread is unloaded or busy.
+    /// The loaded thread is busy or waiting for an answer.
     NotIdle,
+    Unloaded,
     Unreachable,
     Unknown,
 }
 
 pub(crate) trait Codex {
     fn capability(&self) -> Queue;
-    fn idle_thread(&self, session: &str) -> ThreadState;
+    /// The server's thread state and whether its newest turn was interrupted.
+    fn idle_thread(&self, session: &str) -> (ThreadState, bool);
     fn queue(&self, session: &str, pointer: &str) -> bool;
 }
 
@@ -35,8 +41,8 @@ impl Codex for NoQueue {
     fn capability(&self) -> Queue {
         Queue::Absent
     }
-    fn idle_thread(&self, _: &str) -> ThreadState {
-        ThreadState::Unknown
+    fn idle_thread(&self, _: &str) -> (ThreadState, bool) {
+        (ThreadState::Unknown, false)
     }
     fn queue(&self, _: &str, _: &str) -> bool {
         false
@@ -52,20 +58,26 @@ impl Codex for RealCodex {
         classify_queue_probe(codex_output(&["queue", "--help"]))
     }
 
-    fn idle_thread(&self, session: &str) -> ThreadState {
+    fn idle_thread(&self, session: &str) -> (ThreadState, bool) {
+        use crate::companion::codex_compact::server::Status;
         let Some(home) = dirs::home_dir() else {
-            return ThreadState::Unreachable;
+            return (ThreadState::Unreachable, false);
         };
         let home = crate::hooks::install_codex::codex_home(&home);
         let mut socket = match crate::companion::codex_compact::server::Socket::open(&home) {
             Ok(socket) => socket,
-            Err(error) => return classify_server_open_error(&error),
+            Err(error) => return (classify_server_open_error(&error), false),
         };
-        match socket.wakeable_thread(session) {
-            Ok(true) => ThreadState::Idle,
-            Ok(false) => ThreadState::NotIdle,
-            Err(_) => ThreadState::Unknown,
-        }
+        let Ok((status, interrupted)) = socket.wake_thread_state(session) else {
+            return (ThreadState::Unknown, false);
+        };
+        let state = match status {
+            Some(Status::Idle) => ThreadState::Idle,
+            Some(Status::Working | Status::Asking) => ThreadState::NotIdle,
+            None => ThreadState::Unloaded,
+            Some(Status::Away) => ThreadState::Unknown,
+        };
+        (state, interrupted)
     }
 
     fn queue(&self, session: &str, pointer: &str) -> bool {
@@ -137,31 +149,59 @@ fn codex_output(args: &[&str]) -> io::Result<std::process::Output> {
         .output_with_deadline(std::time::Duration::from_secs(3))
 }
 
-/// None continues to herdr for older Codex, or for a requested wake without a reachable server.
+/// None continues to herdr for older Codex, or for a requested wake without server or writer reach.
 pub(super) fn submit(
     keep: &Path,
     db: &BridgeStore,
     sent: &PublishOutcome,
     session: &str,
-    codex: &dyn Codex,
+    herdr: &dyn Herdr,
     now: f64,
     automatic: bool,
 ) -> Option<&'static str> {
+    let codex = herdr.codex();
     match codex.capability() {
         Queue::Absent => return None,
+        // An absent executable cannot submit a queue request, even with a live writer.
         Queue::Unreachable => return automatic.then_some("codex_server_unreachable"),
         Queue::Unknown => return Some("wake_unavailable"),
         Queue::Supported => {}
     }
-    match codex.idle_thread(session) {
-        ThreadState::Idle => {}
-        ThreadState::Unreachable => return automatic.then_some("codex_server_unreachable"),
+    let (state, interrupted) = codex.idle_thread(session);
+    let own_process = match state {
+        ThreadState::Idle => false,
+        state @ (ThreadState::Unloaded | ThreadState::Unreachable) => {
+            let target = db.session_by_id(session).ok().flatten().filter(|target| {
+                target.provider == Provider::Codex
+                    && target.room == sent.item.room
+                    && target.left_at.is_none()
+            });
+            if !target.is_some_and(|target| {
+                herdr.codex_writer_is_open(&target, Instant::now() + Duration::from_millis(400))
+            }) {
+                if state == ThreadState::Unreachable && !automatic {
+                    return None;
+                }
+                return Some("no_verified_live_thread");
+            }
+            true
+        }
         ThreadState::NotIdle | ThreadState::Unknown => return Some("no_verified_live_thread"),
+    };
+    if interrupted {
+        if own_process && automatic {
+            match db.open_turn_key(&sent.item.room, session) {
+                Ok(Some(_)) => return Some("target_not_idle"),
+                Ok(None) => {}
+                Err(_) => return Some("wake_provenance_unavailable"),
+            }
+        }
+        return Some("stopped_by_person");
     }
-    let claim = if automatic {
-        super::herdr_wake::Claim::Automatic
-    } else {
-        super::herdr_wake::Claim::ManualQueue
+    let claim = match (automatic, own_process) {
+        (true, true) => super::herdr_wake::Claim::AutomaticOwnProcess,
+        (true, false) => super::herdr_wake::Claim::Automatic,
+        (false, _) => super::herdr_wake::Claim::ManualQueue,
     };
     let pointer =
         match super::herdr_wake::register(keep, db, sent, session, Provider::Codex, now, claim) {
@@ -175,7 +215,7 @@ pub(super) fn submit(
     })
 }
 
-fn automatic_candidate(sent: &PublishOutcome) -> bool {
+pub(super) fn automatic_candidate(sent: &PublishOutcome) -> bool {
     let item = &sent.item;
     matches!(item.kind, ItemKind::Ask | ItemKind::Task)
         && item
@@ -183,10 +223,8 @@ fn automatic_candidate(sent: &PublishOutcome) -> bool {
             .as_ref()
             .is_some_and(|to| to != &item.origin.session)
         && item.data.get("to_agent").is_none()
-        && !matches!(
-            item.origin.session.as_str(),
-            "csr-duck-review" | "csr-derived-goals"
-        )
+        && !super::duck_verdict::is_dream(item)
+        && item.origin.session != "csr-derived-goals"
 }
 
 pub(crate) fn publish_wake(

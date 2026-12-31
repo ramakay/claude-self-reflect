@@ -121,17 +121,35 @@ fn socket_of(codex_home: &Path) -> Result<PathBuf> {
 }
 
 impl Socket {
-    /// A saved thread can be read after it closes. Only a loaded, idle thread can be woken.
-    pub(crate) fn wakeable_thread(&mut self, thread: &str) -> Result<bool> {
+    /// A saved thread can be read after it closes. Its loaded status is a separate fact.
+    pub(crate) fn wake_thread_status(&mut self, thread: &str) -> Result<Option<Status>> {
         let loaded = self.ask("thread/loaded/list", json!({}))?;
-        if !loaded["data"]
+        let ids = loaded["data"]
             .as_array()
-            .is_some_and(|ids| ids.iter().any(|id| id == thread))
-        {
-            return Ok(false);
+            .context("no loaded threads list")?;
+        if !ids.iter().any(|id| id == thread) {
+            return Ok(None);
         }
         let read = self.ask("thread/read", json!({"threadId": thread}))?;
-        Ok(status_of(&read["thread"]) == Status::Idle)
+        if read["thread"]["status"]["type"] == "notLoaded" {
+            return Ok(None);
+        }
+        Ok(Some(status_of(&read["thread"])))
+    }
+
+    pub(crate) fn wake_thread_state(&mut self, thread: &str) -> Result<(Option<Status>, bool)> {
+        let status = self.wake_thread_status(thread)?;
+        // Without a reachable server or a successful turn list we cannot detect an Esc.
+        let interrupted = matches!(status, None | Some(Status::Idle))
+            && self
+                .turns(thread, 1)
+                .is_ok_and(|turns| turns.first().is_some_and(|turn| turn.interrupted));
+        Ok((status, interrupted))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wakeable_thread(&mut self, thread: &str) -> Result<bool> {
+        Ok(self.wake_thread_status(thread)? == Some(Status::Idle))
     }
 
     pub fn open(codex_home: &Path) -> Result<Self> {

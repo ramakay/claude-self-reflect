@@ -375,7 +375,7 @@ fn addressed_wake_needs_one_native_idle_session_and_submits_only_the_item_pointe
     assert_eq!(
         calls.last().unwrap(),
         &format!(
-            "agent prompt w1:p2 CSR bridge item {} is pending. Pull it by ID.",
+            "agent prompt w1:p2 CSR bridge item {} is pending. Pull it by ID and answer the sender.",
             sent.item.id
         )
     );
@@ -427,10 +427,13 @@ fn native_wake_keeps_owner_and_human_prompt_attribution_in_both_hooks() {
         store::{self, explicit_join, PublishRequest},
     };
 
-    for (provider, tail_first) in [
-        (Provider::Claude, false),
-        (Provider::Codex, false),
-        (Provider::Codex, true),
+    for (provider, tail_first, kind) in [
+        (Provider::Claude, false, ItemKind::Ask),
+        (Provider::Codex, false, ItemKind::Ask),
+        (Provider::Codex, true, ItemKind::Ask),
+        (Provider::Claude, false, ItemKind::Decision),
+        (Provider::Codex, false, ItemKind::Decision),
+        (Provider::Codex, true, ItemKind::Decision),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
@@ -523,7 +526,7 @@ fn native_wake_keeps_owner_and_human_prompt_attribution_in_both_hooks() {
                 PublishRequest {
                     room: room.clone(),
                     origin: owner.clone(),
-                    kind: ItemKind::Ask,
+                    kind,
                     summary: "Worker request".into(),
                     data: json!({}),
                     to: Some(peer.session.clone()),
@@ -547,10 +550,23 @@ fn native_wake_keeps_owner_and_human_prompt_attribution_in_both_hooks() {
         );
         let herdr = Fake::default().with("one", vec![pane]);
         assert_eq!(wake_addressed(&keep, &db, &sent, &herdr, 103.), "submitted");
-        let prompt = format!(
-            "CSR bridge item {} is pending. Pull it by ID.",
-            sent.item.id
-        );
+        let prompt = if kind == ItemKind::Ask {
+            format!(
+                "CSR bridge item {} is pending. Pull it by ID and answer the sender.",
+                sent.item.id
+            )
+        } else {
+            format!(
+                "CSR bridge item {} is pending. Pull it by ID.",
+                sent.item.id
+            )
+        };
+        assert!(herdr
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call == &format!("agent prompt w1:p2 {prompt}")));
         let scope_matches = |room: &str, origin: &Origin, prompt: &str| {
             crate::bridge::herdr_wake::matches_turn(
                 &db,
@@ -854,7 +870,7 @@ fn wake_addressed_verifies_idle_agy_pane_and_enforces_uniqueness_and_idle_state(
     assert!(
         calls.last().unwrap()
             == &format!(
-                "agent prompt wB:p1 CSR bridge item {} is pending. Pull it by ID.",
+                "agent prompt wB:p1 CSR bridge item {} is pending. Pull it by ID and answer the sender.",
                 sent.item.id
             ),
         "pane wake session state"
@@ -963,7 +979,7 @@ fn agy_pre_invocation_keeps_owner_attribution_on_herdr_wake_and_hands_over_item(
     assert_eq!(wake_addressed(&keep, &db, &sent, &herdr, 103.), "submitted");
 
     let wake_prompt = format!(
-        "CSR bridge item {} is pending. Pull it by ID.",
+        "CSR bridge item {} is pending. Pull it by ID and answer the sender.",
         sent.item.id
     );
     let (wrote_wake, stdout) = run_pre(&wake_prompt, 1, 104.);

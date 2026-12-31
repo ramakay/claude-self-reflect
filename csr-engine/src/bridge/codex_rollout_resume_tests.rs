@@ -1,6 +1,67 @@
 use super::*;
 
 #[test]
+fn main_rollout_turn_aborted_ends_the_open_turn_without_a_new_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&repo)
+        .status()
+        .unwrap()
+        .success());
+    scope::set_enabled(&keep, true, "test", &[Provider::Codex]).unwrap();
+    let (room, worktree) =
+        scope::resolve_room_in(&keep, &repo, Instant::now() + Duration::from_secs(2)).unwrap();
+    let origin = Origin {
+        provider: Provider::Codex,
+        session: uuid::Uuid::new_v4().to_string(),
+        worktree,
+    };
+    let now = store::now_secs().floor();
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    store::explicit_join(&db, &room, &origin, None, now).unwrap();
+    let codex_home = tmp.path().join("codex");
+    let sessions = codex_home.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let rollout = sessions.join("rollout-aborted.jsonl");
+    let append = |record: Value| {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&rollout)
+            .unwrap();
+        writeln!(file, "{record}").unwrap();
+    };
+    append(
+        json!({"type":"session_meta","payload":{"id":origin.session,"cwd":repo,"source":"cli"}}),
+    );
+    append(
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"interrupted","started_at":now}}),
+    );
+    tail_once_with_writer(&keep, &codex_home, now, |_, _, _| false).unwrap();
+    assert_eq!(
+        db.open_turn_key(&room, &origin.session).unwrap().as_deref(),
+        Some("interrupted")
+    );
+    append(json!({"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"interrupted"}}));
+    tail_once_with_writer(&keep, &codex_home, now + 1., |_, _, _| false).unwrap();
+    assert_eq!(db.open_turn_key(&room, &origin.session).unwrap(), None);
+    let ended: Option<f64> = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT ended_at FROM bridge_turns WHERE session = ?1 AND key = 'interrupted'",
+                [&origin.session],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(ended, Some(now + 1.));
+}
+
+#[test]
 fn tail_restores_only_a_new_task_for_the_exact_reaped_writer() {
     let tmp = tempfile::tempdir().unwrap();
     let keep = tmp.path().join("keep");

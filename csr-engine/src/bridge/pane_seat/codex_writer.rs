@@ -1,5 +1,5 @@
-//! Read-only reach-back diagnostic. A writer file held open by the enrolled
-//! process is evidence for using the owning app, never authority to start a turn.
+//! A writer file held open by the enrolled process shows the Codex thread is alive.
+//! A queue wake still checks delivery and the turn record.
 
 use super::{remaining_budget, BridgeStore, Herdr, Provider, PublishOutcome, SessionRecord};
 use rusqlite::params;

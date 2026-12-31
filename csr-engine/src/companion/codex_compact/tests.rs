@@ -964,6 +964,31 @@ fn a_long_note_and_a_long_rollout_stay_bounded() {
 }
 
 #[test]
+fn both_bridge_wake_pointers_stay_out_of_compaction_requests() {
+    let t = Thread::new();
+    t.turn(
+        "wake-old",
+        "CSR bridge item b1_0123456789abcdef is pending. Pull it by ID.",
+        "done",
+        20_000.,
+    );
+    t.turn(
+        "wake-new",
+        "CSR bridge item b1_0123456789abcdef is pending. Pull it by ID and answer the sender.",
+        "done",
+        20_000.,
+    );
+    let personal = "CSR bridge item b1_0123456789abcdef is pending. Please explain the item.";
+    t.turn("human", personal, "done", 20_000.);
+    let facts = rollout::read(&t.rollout).unwrap();
+    assert_eq!(facts.first_said.as_deref(), Some(personal));
+    assert_eq!(
+        facts.said.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec![personal]
+    );
+}
+
+#[test]
 fn a_huge_compaction_record_still_counts() {
     let t = Thread::new();
     t.turn("t1", "Go", "ok", 190_000.);
@@ -1140,10 +1165,26 @@ fn the_socket_speaks_to_the_owning_server_and_asks_state_last() {
             asked.push(method.to_owned());
             let result = match method {
                 "initialize" => json!({ "codexHome": served }),
+                "thread/turns/list"
+                    if request["params"]["threadId"] == "stopped-loaded"
+                        || request["params"]["threadId"] == "stopped-unloaded" =>
+                {
+                    assert_eq!(request["params"]["limit"], 1);
+                    json!({"data": [{"id": "t-stop", "status": "interrupted"}]})
+                }
+                "thread/turns/list" if request["params"]["threadId"] == "in-progress" => {
+                    assert_eq!(request["params"]["limit"], 1);
+                    json!({"data": [{"id": "t-running", "status": "inProgress"}]})
+                }
                 "thread/turns/list" => json!({"data": [{"id": "t2", "status": "completed"}]}),
-                "thread/loaded/list" => json!({"data": [THREAD, "busy"]}),
+                "thread/loaded/list" => {
+                    json!({"data": [THREAD, "busy", "just-unloaded", "stopped-loaded", "in-progress", "turn-list-fails"]})
+                }
                 "thread/read" if request["params"]["threadId"] == "busy" => {
                     json!({"thread": {"status": {"type": "active"}}})
+                }
+                "thread/read" if request["params"]["threadId"] == "just-unloaded" => {
+                    json!({"thread": {"status": {"type": "notLoaded"}}})
                 }
                 "thread/read" => json!({"thread": {"status": {"type": "idle"}}}),
                 _ => json!({}),
@@ -1151,7 +1192,11 @@ fn the_socket_speaks_to_the_owning_server_and_asks_state_last() {
             if request["id"].is_number() {
                 let noise = json!({"method": "thread/status/changed", "params": {}}).to_string();
                 stream.write_all(&server_frames(&noise)).unwrap();
-                let said = json!({"id": request["id"], "result": result}).to_string();
+                let said = if method == "thread/turns/list" && request["params"]["threadId"] == "turn-list-fails" {
+                    json!({"id": request["id"], "error": {"code": -32603, "message": "turn list failed"}})
+                } else {
+                    json!({"id": request["id"], "result": result})
+                }.to_string();
                 stream.write_all(&server_frames(&said)).unwrap();
             }
         }
@@ -1161,6 +1206,36 @@ fn the_socket_speaks_to_the_owning_server_and_asks_state_last() {
     assert!(!socket.wakeable_thread("closed").unwrap());
     assert!(!socket.wakeable_thread("busy").unwrap());
     assert!(socket.wakeable_thread(THREAD).unwrap());
+    assert_eq!(socket.wake_thread_status("closed").unwrap(), None);
+    assert_eq!(socket.wake_thread_status("just-unloaded").unwrap(), None);
+    assert_eq!(
+        socket.wake_thread_status("busy").unwrap(),
+        Some(Status::Working)
+    );
+    assert_eq!(
+        socket.wake_thread_status(THREAD).unwrap(),
+        Some(Status::Idle)
+    );
+    assert_eq!(
+        socket.wake_thread_state("stopped-loaded").unwrap(),
+        (Some(Status::Idle), true)
+    );
+    assert_eq!(
+        socket.wake_thread_state("stopped-unloaded").unwrap(),
+        (None, true)
+    );
+    assert_eq!(
+        socket.wake_thread_state("in-progress").unwrap(),
+        (Some(Status::Idle), false)
+    );
+    assert_eq!(
+        socket.wake_thread_state("turn-list-fails").unwrap(),
+        (Some(Status::Idle), false)
+    );
+    assert_eq!(
+        socket.wake_thread_state(THREAD).unwrap(),
+        (Some(Status::Idle), false)
+    );
     assert_eq!(
         socket
             .compact_if_idle(THREAD, Some("t1"), &|| false)
@@ -1180,6 +1255,19 @@ fn the_socket_speaks_to_the_owning_server_and_asks_state_last() {
         Sent::Started
     );
     let asked = server.join().unwrap();
+    assert_eq!(
+        asked
+            .iter()
+            .filter(|method| *method == "initialize")
+            .count(),
+        1
+    );
+    assert!(asked
+        .windows(3)
+        .any(|calls| calls == ["thread/loaded/list", "thread/read", "thread/turns/list"]));
+    assert!(asked
+        .windows(2)
+        .any(|calls| calls == ["thread/loaded/list", "thread/turns/list"]));
     assert_eq!(
         asked[asked.len() - 3..],
         ["thread/turns/list", "thread/read", "thread/compact/start"]

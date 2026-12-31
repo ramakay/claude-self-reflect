@@ -36,7 +36,7 @@ Local search and memory hooks are on by default in all three agents. Recall and 
 | agy usage meter | Usage and credit requests, about every 5 minutes. Signed out, it asks less often and never opens a sign-in page | agy account service | Your agy account | On when you have used agy, version 1.5.22 or later | `CSR_NO_AGY=1` |
 | Bridge notes | Notes, which can hold diffs, file contents and tool output | The receiving agent's vendor | The recipient's account | On, if you keep the setup default | `csr-engine companion bridge off`, or `CSR_NO_BRIDGE=1` |
 | Goals for the lead and the window last used | Up to four goals of the repository, and a pointer typed into an idle pane | That agent's model | That agent's account | On, with the Bridge | `CSR_GOAL_DELIVERY=0` |
-| Bridge wake for a note | A pull-by-ID pointer to an idle agent | That agent's model | That agent's quota | On for addressed asks and tasks, with the Bridge | `csr-engine companion bridge wake off` or `CSR_BRIDGE_AUTO_WAKE=0` |
+| Bridge wake for a note | A pull-by-ID pointer asking the agent to answer the sender for a peer ask or task | That agent's model | That agent's quota | On for addressed asks and tasks, with the Bridge | `csr-engine companion bridge wake off` or `CSR_BRIDGE_AUTO_WAKE=0` |
 | Nightly threads | Past sessions and plans | Claude, or your own `CSR_NIGHT_ACTOR_CMD` | Yours | Off | Leave `CSR_DREAM_THREADS` unset |
 | Dream strategy, backfill and journal report commands | Evidence or a headline prompt | Claude | Your Claude login or key | Only when you run them | `CSR_NO_AI_NARRATIVES=1` |
 | Batch narratives | Conversation material | Anthropic API | Your API key | Off without a key in the daemon's environment | Remove the key, or run `csr-engine daemon --no-ai` |
