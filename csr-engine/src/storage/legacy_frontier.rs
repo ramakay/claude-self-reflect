@@ -75,6 +75,41 @@ impl super::Storage {
         })
     }
 
+    /// [`Self::legacy_state`], and for a conversation that reads "fresh" the
+    /// scrub stamp, written before the import stores its first chunk. Without it
+    /// an import that dies half way, or one that a second importer meets half
+    /// way, leaves chunk rows with no stamp: the next import takes them for rows
+    /// older than the scrubber and skips the rest of the message they end in.
+    /// The empty `file_mtime` keeps the file "not imported" until the import ends.
+    pub fn begin_import(
+        &self,
+        file_path: &std::path::Path,
+        conversation_id: &str,
+    ) -> Result<LegacyState> {
+        let path = file_path.to_string_lossy();
+        let mut conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        if crate::redact::scrub_disabled() || stamped(&conn, &path)? {
+            let tx = conn.unchecked_transaction()?;
+            return legacy_state(&tx, file_path, conversation_id);
+        }
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let state = legacy_state(&tx, file_path, conversation_id)?;
+        if state == LegacyState::Fresh {
+            tx.execute(
+                "INSERT INTO import_state (
+                     file_path, conversation_id, chunks_imported, file_mtime, secrets_redacted,
+                     csr_tool_blocks_suppressed, csr_hook_wrappers_scrubbed, skill_bodies_suppressed
+                 )
+                 VALUES (?1, ?2, 0, '', '{}', 0, 0, 0)
+                 ON CONFLICT(file_path) DO UPDATE SET
+                     secrets_redacted = COALESCE(secrets_redacted, excluded.secrets_redacted)",
+                params![path.as_ref(), conversation_id],
+            )?;
+            tx.commit()?;
+        }
+        Ok(state)
+    }
+
     /// The stored chunks of `conversation_id`, oldest first: id and text.
     pub fn legacy_chunk_texts(&self, conversation_id: &str) -> Result<Vec<(String, String)>> {
         self.with_connection(|conn| {
@@ -221,6 +256,72 @@ impl super::Storage {
             Ok((placed, waiting))
         })
     }
+}
+
+/// Whether a scrubbing build has begun or finished an import of this file.
+fn stamped(conn: &Connection, path: &str) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT secrets_redacted IS NOT NULL FROM import_state WHERE file_path = ?1",
+            params![path],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Remove the frontiers that builds before [`super::Storage::begin_import`] put
+/// on conversations that are not legacy, and the "cannot be placed" marks beside
+/// them, and return the files to compare again.
+///
+/// A frontier is false when every row it protects was written after this store's
+/// first stamped import: a scrubbing build wrote them all. The rule errs toward
+/// keeping. One older row, or a store with no stamped import, keeps the frontier.
+pub(crate) fn retire_false_frontiers(tx: &Connection) -> Result<Vec<String>> {
+    let first: Option<String> = tx.query_row(
+        "SELECT MIN(datetime(imported_at)) FROM import_state WHERE secrets_redacted IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    let Some(first) = first else {
+        return Ok(Vec::new());
+    };
+    let ids = tx
+        .prepare(
+            "SELECT f.conversation_id FROM (
+                 SELECT conversation_id, first_chunk FROM legacy_import_frontier
+                 UNION
+                 SELECT conversation_id, 9223372036854775807 FROM legacy_import_unplaced
+                 WHERE conversation_id NOT IN (SELECT conversation_id FROM legacy_import_frontier)
+             ) f
+             WHERE EXISTS (SELECT 1 FROM chunks c WHERE c.conversation_id = f.conversation_id)
+               AND NOT EXISTS (
+                 SELECT 1 FROM chunks c
+                 WHERE c.conversation_id = f.conversation_id
+                   AND (c.seq IS NULL OR c.seq < f.first_chunk)
+                   AND c.id NOT IN (SELECT chunk_id FROM queued_prompt_chunks)
+                   AND COALESCE(datetime(c.created_at), '') <= ?1)",
+        )?
+        .query_map([&first], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut files = Vec::new();
+    for id in &ids {
+        for table in ["legacy_import_frontier", "legacy_import_unplaced"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE conversation_id = ?1"),
+                [id],
+            )?;
+        }
+        files.extend(
+            tx.prepare_cached(
+                "UPDATE import_state SET secrets_redacted = COALESCE(secrets_redacted, '{}')
+                 WHERE conversation_id = ?1 RETURNING file_path",
+            )?
+            .query_map([id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+    }
+    Ok(files)
 }
 
 fn frontier(conn: &Connection, conversation_id: &str) -> Result<Option<(usize, usize)>> {

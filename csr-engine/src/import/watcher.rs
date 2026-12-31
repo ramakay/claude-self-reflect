@@ -779,34 +779,26 @@ pub(crate) async fn content_diff(
             storage.set_conversation_entrypoint(&conv_id, ep)?;
         }
         import::dream_marker::bind_markers(storage, &conv_id, &chunks);
-    } else {
+    }
+    storage.relink_conversation(&conv_id)?;
+    index_queued_prompts(storage, embeddings, search, &target, &queued).await;
+    enrich_once(
+        file_path,
+        &conv_id,
+        &attribution.project_name,
+        storage,
+        embeddings,
+        search,
+    )
+    .await;
+    if !force {
+        // Last: an import that stops before this line is run again.
         storage.mark_file_imported_with_suppression_at(
             file_path,
             chunk_count,
             suppression,
             &parsed_mtime,
         )?;
-    }
-    storage.relink_conversation(&conv_id)?;
-    index_queued_prompts(storage, embeddings, search, &target, &queued).await;
-
-    // Layer 1: Heuristic enrichment (inline, instant, free)
-    if !storage
-        .is_conversation_enriched(&conv_id, "heuristic")
-        .unwrap_or(false)
-    {
-        if let Err(e) = crate::extraction::heuristic::enrich_conversation(
-            file_path,
-            &conv_id,
-            &attribution.project_name,
-            storage,
-            embeddings,
-            search,
-        )
-        .await
-        {
-            tracing::warn!(conv = %conv_id, error = %e, "heuristic enrichment failed (non-fatal)");
-        }
     }
 
     tracing::info!(
@@ -820,6 +812,38 @@ pub(crate) async fn content_diff(
     );
 
     Ok(reindexed)
+}
+
+/// Layer 1: the heuristic summary of a conversation that has none yet (inline,
+/// instant, free). Never fatal. Both import paths call it before they mark the
+/// file imported, so an import that stops in between leaves no conversation
+/// without its summary.
+pub(crate) async fn enrich_once(
+    file_path: &Path,
+    conv_id: &str,
+    project_name: &str,
+    storage: &Storage,
+    embeddings: &Arc<EmbeddingEngine>,
+    search: &Arc<RwLock<SearchEngine>>,
+) {
+    if storage
+        .is_conversation_enriched(conv_id, "heuristic")
+        .unwrap_or(false)
+    {
+        return;
+    }
+    if let Err(e) = crate::extraction::heuristic::enrich_conversation(
+        file_path,
+        conv_id,
+        project_name,
+        storage,
+        embeddings,
+        search,
+    )
+    .await
+    {
+        tracing::warn!(conv = %conv_id, error = %e, "heuristic enrichment failed (non-fatal)");
+    }
 }
 
 /// Compare every parsed chunk, including the formerly partial tail and any

@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`csr_why` shows what changed.** An entry whose code a later commit changed is marked `[evolved]`, and `[stale anchor]` if the function is gone. Both name the commit, as in search results. The order does not change.
 - **Turn off past work in prompts.** `CSR_NO_PROMPT_RECALL=1` stops it in Claude Code, Codex and agy. Bridge notes and dreams sent to your agent still arrive. It stays on by default.
 
+### Import
+
+- **A stopped import picks up where it left off.** If the first import of a conversation stopped halfway, or two imports of it met, the rest of a long message could stay out of search for good, or the conversation went without its summary. The next import now stores what is missing. After the upgrade, a one-time repair looks for conversations an earlier version cut short and reads their transcripts again. It needs the transcript to still be on disk.
+
 ### Privacy
 
 - **More kinds of secrets are removed before storage.** The list grew from 13 kinds to 19: Hugging Face, xAI and GitLab tokens, bearer tokens, passwords inside web addresses, and values named as a key, token or password, also in the fields of a tool call. Plain words such as `designToken = "color-blue-500"` stay.

@@ -289,10 +289,17 @@ enum Via {
 }
 
 async fn import_via(engine: &crate::engine::Engine, rig: &Rig, src: &Path, via: Via) {
+    try_import_via(engine, rig, src, via).await.unwrap();
+}
+
+async fn try_import_via(
+    engine: &crate::engine::Engine,
+    rig: &Rig,
+    src: &Path,
+    via: Via,
+) -> anyhow::Result<()> {
     match via {
-        Via::Engine => {
-            engine.import_file(src, "proj").await.unwrap();
-        }
+        Via::Engine => engine.import_file(src, "proj").await.map(|_| ()),
         Via::Watcher => {
             crate::import::watcher::import_file_content_diff(
                 engine.storage(),
@@ -302,7 +309,6 @@ async fn import_via(engine: &crate::engine::Engine, rig: &Rig, src: &Path, via: 
                 src,
             )
             .await
-            .unwrap();
         }
     }
 }

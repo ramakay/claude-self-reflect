@@ -93,7 +93,7 @@ fn resolve_inner(
     // the scrubber is as unrewritable with the scrub off as with it on.
     // A few rounds: only a changed row set sends the loop round again.
     for _ in 0..3 {
-        let rows = match storage.legacy_state(file_path, conversation_id)? {
+        let rows = match storage.begin_import(file_path, conversation_id)? {
             // A frontier recorded since the look above is the answer, never "fresh".
             LegacyState::Placed(after_seq, first_chunk) => {
                 return Ok(placed(after_seq, first_chunk));
