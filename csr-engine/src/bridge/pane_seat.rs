@@ -436,6 +436,11 @@ pub(crate) fn wake_addressed_with_mode(
     if !super::scope::is_provider_enabled(keep, provider) {
         return "wake_unavailable";
     }
+    if provider == Provider::Claude {
+        if let Some(result) = super::wake_wait::submit(keep, db, sent, session, now, automatic) {
+            return result;
+        }
+    }
     if provider == Provider::Codex {
         if let Some(result) =
             super::native_wake::submit(keep, db, sent, session, herdr, now, automatic)
@@ -594,6 +599,15 @@ pub(crate) fn wake_addressed_with_mode(
             && codex_writer::verified_open_writer(db, sent, session, herdr, deadline, now)
         {
             return codex_writer::PULL_IN_OWNER_APP;
+        }
+        if provider == Provider::Claude
+            && db
+                .open_turn_key(&sent.item.room, session)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return "target_not_idle";
         }
         return "no_verified_target";
     };

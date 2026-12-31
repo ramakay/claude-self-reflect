@@ -428,8 +428,9 @@ pub(crate) fn publish_with_tool_use(
         observed_at: now,
         ttl_secs: p.ttl_secs,
     };
-    let outcome = crate::bridge::lead::publish_from_session(keep, store, req)
-        .map_err(|e| rmcp::ErrorData::invalid_params(store::safe_err(&e), None))?;
+    let outcome =
+        crate::bridge::lead::publish_from_session(keep, store, req, p.wake != Some(false))
+            .map_err(|e| rmcp::ErrorData::invalid_params(store::safe_err(&e), None))?;
     let mut reply = json!({
         "id": outcome.item.id,
         "seq": outcome.item.seq,

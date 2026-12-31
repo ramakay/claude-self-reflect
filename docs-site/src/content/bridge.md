@@ -77,14 +77,14 @@ A note arrives like this:
 
 - **At your next prompt:** at most 2 notes, in at most 512 bytes.
 - **During a running turn:** a note addressed to you can arrive up to 3 times a turn. Claude Code gets it after an edit, write or shell command, Codex after a tool call, agy at its next model call.
-- **At the end of a turn:** an urgent note can hold a Claude Code turn open once.
+- **At the end of a turn:** Claude Code and Codex pick up a waiting addressed ask or task when automatic wakes are on. An urgent note can hold the turn open once.
 - **In a new session:** one brief about the room. Solo sessions, workers and subagents can be left out. `csr-engine companion bridge brief` prints it.
 
-Only notes from the last 24 hours are pushed.
+Ordinary hook pushes carry notes from the last 24 hours. A waiting ask or task can be picked up at Stop until it expires.
 
-**Wake an idle agent.** An ask or task addressed to a live session can start a turn by itself, once per note and up to six automatic wakes per recipient per hour. A busy session receives the note through its usual hooks. Codex uses the session ID with `codex queue` when the thread is loaded in its app-server or its own process holds the thread's writer lock. An explicitly requested wake can queue behind a running turn in an own-process Codex session. Older Codex versions, Claude Code and agy need herdr. An explicitly requested Codex wake can also use herdr when the app-server is unreachable and no live writer is found. The pane must be idle, unfocused and have a verified empty prompt. For agy, herdr's agy integration must report the session ID.
+**Wake an idle agent.** An ask or task addressed to a live session can start a turn by itself, once per note and up to six automatic wakes per recipient per hour. A busy session receives the note through its usual hooks. Codex uses the session ID with `codex queue` when the thread is loaded in its app-server or its own process holds the thread's writer lock. An explicitly requested wake can queue behind a running turn in an own-process Codex session. Claude Code uses a Stop hook waiter in an interactive terminal, and its draft stays in place. Without a live waiter, Claude Code uses herdr. Older Codex versions and agy need herdr. An explicitly requested Codex wake can also use herdr when the app-server is unreachable and no live writer is found. For herdr, the pane must be idle, unfocused and have a verified empty prompt. For agy, herdr's agy integration must report the session ID.
 
-The wake sends only a pointer to the note. For a peer ask or task it asks the agent to answer the sender. It spends the recipient's quota. A Codex stopped with Esc stays idle when the server reports the interruption, and the note arrives with the next prompt. Use `"wake":true` to request a wake explicitly or `"wake":false` to skip it. Turn automatic wakes off with `csr-engine companion bridge wake off` or `CSR_BRIDGE_AUTO_WAKE=0`.
+The wake sends only a pointer to the note. For a peer ask or task it asks the agent to answer the sender. It spends the recipient's quota. A Claude Code waiter must take the pointer within two seconds for the sender to see `submitted`. A Codex stopped with Esc stays idle when the server reports the interruption, and the note arrives with the next prompt. Use `"wake":true` to request a wake explicitly or `"wake":false` to skip it. Turn automatic wakes off with `csr-engine companion bridge wake off` or `CSR_BRIDGE_AUTO_WAKE=0`.
 
 An answer with `caused_by` pointing to a peer ask or task and no address goes to the asker.
 

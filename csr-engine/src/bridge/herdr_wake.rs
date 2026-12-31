@@ -50,6 +50,28 @@ pub(crate) fn wake_id(text: &str) -> Option<&str> {
     .then_some(id)
 }
 
+pub(super) fn pointer(sent: &PublishOutcome) -> String {
+    let suffix = if super::native_wake::automatic_candidate(sent) {
+        ANSWER_SUFFIX
+    } else {
+        SUFFIX
+    };
+    format!("{PREFIX}{}{suffix}", sent.item.id)
+}
+
+pub(super) fn hourly_available(
+    conn: &Connection,
+    recipient: &str,
+    now: f64,
+) -> anyhow::Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM bridge_auto_wake_times WHERE recipient = ?1 AND sent_at > ?2",
+        params![recipient, now - 3600.],
+        |r| r.get(0),
+    )?;
+    Ok(count < 6)
+}
+
 pub(super) fn register(
     keep: &std::path::Path,
     db: &BridgeStore,
@@ -89,11 +111,7 @@ pub(super) fn register(
         }
         if automatic {
             tx.execute("DELETE FROM bridge_auto_wake_times WHERE sent_at <= ?1", [now - 3600.])?;
-            let count: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM bridge_auto_wake_times WHERE recipient = ?1",
-                [recipient], |r| r.get(0),
-            )?;
-            if count >= 6 {
+            if !hourly_available(&tx, recipient, now)? {
                 return Ok(Err("hourly_wake_limit"));
             }
         }
@@ -141,8 +159,7 @@ pub(super) fn register(
         }
         tx.commit()?;
         Ok(if wrote == 1 {
-            let suffix = if super::native_wake::automatic_candidate(sent) { ANSWER_SUFFIX } else { SUFFIX };
-            Ok(format!("{PREFIX}{}{suffix}", sent.item.id))
+            Ok(pointer(sent))
         } else {
             Err("no_pending_idle_delivery")
         })

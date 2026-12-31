@@ -14,7 +14,7 @@
 //!    - `prompt-submit`: pending lead handoff, first room brief (2,048 B), or Tier 3 push (512 B).
 //!    - `post-tool-use` (Tier 1, verified on Codex 0.170.0): fast signal-file
 //!      stat on miss; `hookSpecificOutput.additionalContext` ≤ 512 B on hit.
-//!    - `stop` (Tier 2 urgent): once per turn when `!stop_hook_active`.
+//!    - `stop` (Tier 2 urgent or wake candidate): once per turn when `!stop_hook_active`.
 //!    - `stop`, `pre-compact`, `post-compact` and `session-start` with the source `compact` also
 //!      drive the compactor (`companion::codex_compact`), with the bridge on or off.
 
@@ -1515,11 +1515,12 @@ fn handle_hook_with_prompt_context<W: Write>(
             }
             let res = store::with_addressed_signal(keep, sid, || {
                 let store = BridgeStore::open_for_hook(&store::default_path(keep))?;
-                let Some((block, item_id)) = store.prepare_stop_urgent(
+                let Some((block, item_id, automatic)) = store.prepare_stop_with_wait_candidates(
                     sid,
                     &turn_key,
                     input.stop_hook_active == Some(true),
                     now,
+                    super::wake_setting::enabled(keep),
                 )?
                 else {
                     return Ok(None);
@@ -1529,10 +1530,26 @@ fn handle_hook_with_prompt_context<W: Write>(
                     "reason": block,
                 });
                 let line = format!("{payload}\n");
-                if writer.write_all(line.as_bytes()).is_err() || writer.flush().is_err() {
-                    return Ok(None);
+                let mut emit =
+                    || writer.write_all(line.as_bytes()).is_ok() && writer.flush().is_ok();
+                if automatic {
+                    if store.mark_stop_blocked_with_wake(
+                        sid,
+                        &turn_key,
+                        &item_id,
+                        Some(keep),
+                        now,
+                        Some(emit),
+                    )? == 0
+                    {
+                        return Ok(None);
+                    }
+                } else {
+                    if !emit() {
+                        return Ok(None);
+                    }
+                    let _ = store.mark_stop_blocked(sid, &turn_key, &item_id, Some(keep), now);
                 }
-                let _ = store.mark_stop_blocked(sid, &turn_key, &item_id, Some(keep), now);
                 Ok(Some(item_id))
             })?;
             if input.transcript_path.is_none() || host::mode(input) == store::Mode::Interactive {

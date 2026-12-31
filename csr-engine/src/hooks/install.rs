@@ -94,7 +94,11 @@ fn generate_hook_config(binary_path: &str) -> serde_json::Value {
                 "hooks": [{"type": "command", "command": format!("{} hook post-compact", binary_path)}]
             }],
             "Stop": [{
-                "hooks": [{"type": "command", "command": format!("{} hook stop", binary_path)}]
+                "hooks": [
+                    {"type": "command", "command": format!("{} hook stop", binary_path)},
+                    {"type": "command", "command": format!("{} hook bridge-wait", binary_path),
+                     "asyncRewake": true, "timeout": 86400}
+                ]
             }],
             "PostToolUse": [{
                 "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
@@ -272,7 +276,11 @@ fn merge_hook_config(
         for (hook_type, entries) in new_hooks {
             if let Some(existing_arr) = hooks_obj.get_mut(hook_type).and_then(|v| v.as_array_mut())
             {
-                existing_arr.retain(|entry| !is_csr_entry(entry));
+                if hook_type == "Stop" {
+                    sweep_retired_group(existing_arr);
+                } else {
+                    existing_arr.retain(|entry| !is_csr_entry(entry));
+                }
                 if let Some(new_arr) = entries.as_array() {
                     existing_arr.extend(new_arr.iter().cloned());
                 }
@@ -580,6 +588,9 @@ fn apply_to_settings(config: &serde_json::Value) -> Result<Vec<String>> {
 #[cfg(test)]
 #[path = "install_missing_tests.rs"]
 mod missing_tests;
+#[cfg(test)]
+#[path = "install_wait_tests.rs"]
+mod wait_tests;
 
 #[cfg(test)]
 mod tests {

@@ -457,6 +457,7 @@ pub(super) fn run_with_message_io(
                     observed_at: now,
                     ttl_secs: None,
                 },
+                false,
             )?;
             let projects = super::claude_agents::projects_dir().unwrap_or_default();
             let _ = super::lead::drive::tick(keep, &projects, &room, super::store::now_secs());

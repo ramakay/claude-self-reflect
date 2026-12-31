@@ -1418,19 +1418,19 @@ pub(crate) fn publish_from_session(
     keep: &Path,
     db: &BridgeStore,
     mut req: PublishRequest,
+    wait_candidate: bool,
 ) -> Result<store::PublishOutcome> {
-    // Numbered questions belong to the run's CLI inbox/outbox protocol.
-    // Session-authored metadata cannot acknowledge a supervisor's question.
+    // Only the run's CLI inbox/outbox protocol can acknowledge a supervisor's question.
     if let Some(data) = req.data.as_object_mut() {
         data.remove("question");
     }
     // Preserve the author's addressing when the lead role is explicit.
     // A session target takes precedence over the room-visible role.
     if req.kind == ItemKind::Ask && req.data["to_role"] == "lead" {
-        return db.publish(req, Some(keep));
+        return db.publish_for_wait(req, keep, wait_candidate);
     }
     if super::goals::envelope::Declaration::parse(&req)?.is_some() {
-        return db.publish(req, Some(keep));
+        return db.publish_for_wait(req, keep, wait_candidate);
     }
     if !matches!(
         req.kind,
@@ -1441,7 +1441,7 @@ pub(crate) fn publish_from_session(
             | ItemKind::Decision
     ) || !path(keep, &req.room).is_file()
     {
-        return db.publish(req, Some(keep));
+        return db.publish_for_wait(req, keep, wait_candidate);
     }
     let _guard = room_lock(keep, &req.room, false)?;
     if let Some(state) = record(keep, &req.room)?.filter(|s| !s.handoff.is_empty()) {
@@ -1468,7 +1468,7 @@ pub(crate) fn publish_from_session(
             }
         }
     }
-    db.publish(req, Some(keep))
+    db.publish_for_wait(req, keep, wait_candidate)
 }
 
 #[cfg(test)]

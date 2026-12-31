@@ -482,6 +482,7 @@ impl BridgeStore {
         enable_wal(&conn, busy)?;
         conn.execute_batch(SCHEMA_SQL)?;
         super::herdr_wake::migrate(&mut conn)?;
+        super::wake_wait::migrate(&conn)?;
         conn.execute_batch(turns::SCHEMA_SQL)?;
         conn.execute_batch(turn_tools::SCHEMA_SQL)?;
         conn.execute_batch(agents::SCHEMA_SQL)?;
@@ -682,7 +683,7 @@ impl BridgeStore {
         keep_for_wake: Option<&Path>,
     ) -> Result<PublishOutcome> {
         let now = req.observed_at;
-        self.publish_with_turn(req, keep_for_wake, None, false, now)
+        self.publish_with_turn(req, keep_for_wake, None, false, now, false)
     }
 
     pub(super) fn publish_at(
@@ -692,7 +693,7 @@ impl BridgeStore {
         turn_key: Option<&str>,
         now: f64,
     ) -> Result<PublishOutcome> {
-        self.publish_with_turn(req, keep_for_wake, turn_key, false, now)
+        self.publish_with_turn(req, keep_for_wake, turn_key, false, now, false)
     }
 
     pub fn publish_in_turn(
@@ -705,13 +706,14 @@ impl BridgeStore {
         self.publish_at(req, keep_for_wake, Some(turn_key), now)
     }
 
-    fn publish_with_turn(
+    pub(super) fn publish_with_turn(
         &self,
         req: PublishRequest,
         keep_for_wake: Option<&Path>,
         turn_key: Option<&str>,
         peer_reply: bool,
         now: f64,
+        wait_candidate: bool,
     ) -> Result<PublishOutcome> {
         if !peer_reply && req.kind == ItemKind::Turn && req.data["channel"] == "peer_reply" {
             bail!("peer replies must use the hook-observed reply channel");
@@ -817,6 +819,7 @@ impl BridgeStore {
 
             retention::insert_item(&tx, &item, depth)?;
             item.seq = tx.last_insert_rowid();
+            super::wake_wait::record_candidate(&tx, &item, wait_candidate)?;
             replay::record(&tx, &item, &recipients, fresh, now)?;
             if let Some(goal) = goal {
                 goal.project(&tx, &item)?;
@@ -1691,7 +1694,7 @@ fn has_pending_addressed_conn(conn: &Connection, recipient: &str, now: f64) -> R
     Ok(exists.is_some())
 }
 
-fn load_item_by_id(conn: &Connection, id: &str) -> Result<Option<BridgeItem>> {
+pub(super) fn load_item_by_id(conn: &Connection, id: &str) -> Result<Option<BridgeItem>> {
     conn.query_row(
         "SELECT seq, id, room, origin_session, origin_provider, kind,
                 summary, data, to_session, trust, chain, caused_by,

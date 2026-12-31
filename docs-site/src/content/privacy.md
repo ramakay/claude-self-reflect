@@ -52,6 +52,7 @@ Local search and memory hooks are on by default in all three agents. Recall and 
 
 - The Neon reader takes other readers only after you run `csr-engine companion reader allow`. `csr-engine companion reader clear-failover` removes them.
 - A Bridge wake can start a turn with nobody watching, under the permissions that session already has. A session in bypass mode can act on a peer's request without asking. Turn automatic wakes off with `csr-engine companion bridge wake off` or `CSR_BRIDGE_AUTO_WAKE=0`. Turn the Bridge off to stop its delivery altogether.
+- A small process waits beside each enrolled idle Claude Code terminal session while automatic wakes are on. It checks for a local item ID and ends when a prompt arrives or the session exits.
 - A `claude` call inherits the environment of the process that starts it. An API key, a credential helper or a cloud provider setting there decides which account pays.
 - A lane's own `resolve` and gate commands run what you wrote in them.
 - Setup runs `claude plugin` and `claude mcp`. What Claude Code sends by itself is outside Self-Reflect.

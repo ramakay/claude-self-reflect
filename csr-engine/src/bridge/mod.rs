@@ -73,6 +73,7 @@ pub(crate) mod store_lead; // S12 WP2: bridge_lead_terms (declared here, not in 
 pub mod team;
 mod verify;
 pub(crate) mod wake_setting;
+pub mod wake_wait;
 
 #[cfg(test)]
 mod late_edit_tests;

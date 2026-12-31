@@ -72,6 +72,42 @@ fn main() -> Result<()> {
     {
         return Ok(());
     }
+    if matches!(&args.command, Some(Commands::Hook { name, .. }) if name == "bridge-wait") {
+        std::process::exit(csr_engine::bridge::wake_wait::run(&args.db_path, started));
+    }
+    if matches!(&args.command, Some(Commands::Hook { name, .. }) if name == "session-end")
+        && std::env::var("CSR_HOOK_DETACHED").as_deref() != Ok("1")
+    {
+        if std::env::var("CSR_DISABLE_RECURSIVE_HOOKS").as_deref() == Ok("1") {
+            return Ok(());
+        }
+        use std::io::{Read, Write};
+        let mut stdin_buf = Vec::new();
+        let _ = std::io::stdin().read_to_end(&mut stdin_buf);
+        csr_engine::bridge::wake_wait::end_session(&args.db_path, &stdin_buf);
+        let Some(_operation) = csr_engine::hooks::try_start(&args.db_path, "session-end") else {
+            return Ok(());
+        };
+        // Claude cancels hooks when the session exits. Detach the corpus work.
+        let exe = std::env::current_exe()?;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["hook", "session-end"])
+            .env("CSR_HOOK_DETACHED", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(csr_engine::telemetry::detached_session_end_stderr());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        if let Ok(mut child) = cmd.spawn() {
+            if let Some(mut pipe) = child.stdin.take() {
+                let _ = pipe.write_all(&stdin_buf);
+            }
+        }
+        return Ok(());
+    }
     let _hook_operation = match &args.command {
         // `stop-work` waits for the lock itself, below: a maintenance run that
         // starts between the parent's spool and this process must not strand the
@@ -1460,37 +1496,6 @@ async fn run(
         // sessions (briefing, narratives, ratification) inherit hook config —
         // exit before paying model/index startup for a no-op.
         if std::env::var("CSR_DISABLE_RECURSIVE_HOOKS").as_deref() == Ok("1") {
-            return Ok(());
-        }
-
-        // SessionEnd races app exit: Claude Code cancels hooks still running at
-        // quit, so engine startup + HNSW flush (~0.5s) almost always dies as
-        // "Hook cancelled". Re-spawn ourselves disowned and return immediately;
-        // the child does the real work and survives the parent's cancellation.
-        // SessionEnd output is never injected, so nothing is lost by detaching.
-        if name == "session-end" && std::env::var("CSR_HOOK_DETACHED").as_deref() != Ok("1") {
-            use std::io::{Read, Write};
-            let mut stdin_buf = Vec::new();
-            let _ = std::io::stdin().read_to_end(&mut stdin_buf);
-            let exe = std::env::current_exe()?;
-            let mut cmd = std::process::Command::new(exe);
-            cmd.args(["hook", "session-end"])
-                .env("CSR_HOOK_DETACHED", "1")
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                // Failures of the detached child land in a log (rotated at open past 1 MiB) under
-                // the data dir instead of vanishing.
-                .stderr(csr_engine::telemetry::detached_session_end_stderr());
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                cmd.process_group(0);
-            }
-            if let Ok(mut child) = cmd.spawn() {
-                if let Some(mut pipe) = child.stdin.take() {
-                    let _ = pipe.write_all(&stdin_buf);
-                }
-            }
             return Ok(());
         }
 
