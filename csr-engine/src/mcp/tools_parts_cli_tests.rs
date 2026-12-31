@@ -6,7 +6,14 @@ use crate::parts::models::stand_ins::WordVectors;
 fn cli_recall_finds_a_message_and_keeps_the_project_scope() {
     let rig = Rig::new();
     let query = "walnut latch adjustment";
-    rig.transcript("a", "doors", &["The walnut latch adjustment uses a shim."]);
+    // An index from before the rules knew this kind of key.
+    let key = format!("hf_{}", "H7k9M2n4".repeat(5));
+    {
+        let _off = crate::redact::DisabledForTest::set(true);
+        let text = format!("The walnut latch adjustment uses a shim. {key}");
+        rig.transcript("a", "doors", &[&text]);
+        rig.pass(&PartSettings::default());
+    }
     rig.transcript(
         "b",
         "windows",
@@ -24,18 +31,18 @@ fn cli_recall_finds_a_message_and_keeps_the_project_scope() {
         ranker: "test".to_owned(),
     };
     let cwd = "/tmp/projects/doors";
-    let scoped = cli_hits(&storage, &store, &settings, &held, query, (None, cwd), 5).unwrap();
-    assert!(scoped.iter().any(|hit| hit.passage.contains("shim")));
+    let ask = |scope| cli_hits(&storage, &store, &settings, &held, query, scope, 5).unwrap();
+    let (scoped, unknown_folder) = ask((None, cwd));
+    assert!(!unknown_folder);
+    let shim = scoped.iter().find(|hit| hit.passage.contains("shim"));
+    let shim = &shim.unwrap().passage;
+    assert!(!shim.contains(&key));
+    assert!(shim.contains("[secret redacted: huggingface_token]"));
     assert!(scoped.iter().all(|hit| hit.project == "doors"));
-    let all = cli_hits(
-        &storage,
-        &store,
-        &settings,
-        &held,
-        query,
-        (Some("all"), cwd),
-        5,
-    )
-    .unwrap();
+    let (all, unknown_folder) = ask((Some("all"), cwd));
+    assert!(!unknown_folder, "it was asked for");
     assert!(all.iter().any(|hit| hit.project == "windows"));
+    let (elsewhere, unknown_folder) = ask((None, "/tmp/projects/roof"));
+    assert!(unknown_folder, "every project was searched unasked");
+    assert!(elsewhere.iter().any(|hit| hit.project == "windows"));
 }

@@ -199,6 +199,8 @@ fn rewrite_json_strings(line: &str) -> Result<Option<String>> {
     // Per object: the keys the scrubs left alone, and the edits that renamed one.
     let mut objects: Vec<(HashSet<Cow<str>>, Vec<usize>)> = Vec::new();
     let mut open: Vec<Option<usize>> = Vec::new();
+    // The key just read, and where its colon ends: a value can be secret by its name alone.
+    let mut named: Option<(Cow<str>, usize)> = None;
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
@@ -259,7 +261,20 @@ fn rewrite_json_strings(line: &str) -> Result<Option<String>> {
         } else {
             Cow::Borrowed(inner)
         };
-        match scrub_string(&decoded) {
+        let mut scrubbed = scrub_string(&decoded);
+        let name = named
+            .take()
+            .filter(|(_, colon)| object.is_none() && line[*colon..start].trim().is_empty());
+        if let Some((name, _)) = name {
+            let mut counts = crate::redact::SecretCounts::default();
+            if let Some(clean) = crate::redact::redact_named_value(&name, &scrubbed, &mut counts) {
+                scrubbed = Cow::Owned(clean);
+            }
+        }
+        if object.is_some() {
+            named = Some((decoded.clone(), after + 1));
+        }
+        match scrubbed {
             Cow::Owned(scrubbed) => {
                 if let Some(object) = object {
                     objects[object].1.push(edits.len());

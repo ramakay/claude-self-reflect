@@ -618,7 +618,10 @@ pub(crate) fn primary_hits(
     facts: &dyn Fn(&Hit) -> Facts,
 ) -> Result<Vec<Hit>> {
     let (rows, _, _) = rows(store, found.hits, limit, found.all, settings, facts)?;
-    Ok(rows.into_iter().take(limit).map(|row| row.hit).collect())
+    let mut hits: Vec<Hit> = rows.into_iter().take(limit).map(|row| row.hit).collect();
+    // An index built before the rules knew a kind of key still holds it, as for `build`.
+    hits.iter_mut().for_each(scrub_hit);
+    Ok(hits)
 }
 
 /// Choose the rows: the first `limit` hits, or with grouping the first hit of

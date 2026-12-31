@@ -262,8 +262,11 @@ fn consent_step(
     };
     // A kept decline migrates the old daemon-only choice once. After that the agent switches
     // belong to the person, even if the daemon still keeps the original decline.
-    if matches!(basis, Basis::Asked | Basis::Installer) || (basis == Basis::Kept && wrote_answer) {
-        if let Err(error) = super::hosts::apply_dreams_consent(paths, granted, update_reader) {
+    let carried = basis == Basis::Kept;
+    if matches!(basis, Basis::Asked | Basis::Installer) || (carried && wrote_answer) {
+        if let Err(error) =
+            super::hosts::apply_dreams_consent(paths, granted, carried, update_reader)
+        {
             warn(&format!("Warning: {error:#}. Setup will continue."));
         }
     }
@@ -1043,6 +1046,37 @@ mod tests {
         assert!(native::enabled(&paths, Provider::Codex));
         assert!(native::enabled(&paths, Provider::Agy));
         assert!(dream_cadence::consent_declined(&storage));
+    }
+
+    #[test]
+    fn codex_turned_on_in_10_1_6_after_a_no_stays_on_through_the_upgrade() {
+        use crate::companion::{neon::native, paths::Paths};
+        let storage = Storage::open_memory().unwrap();
+        let (dir, store) = tempstore();
+        let paths = Paths::new(dir.path().to_path_buf());
+        // 10.1.6 kept the no for the night passes only and left no answer for the card.
+        dream_cadence::record_consent(&storage, false).unwrap();
+        native::set(&paths, Provider::Codex, true).unwrap();
+        let mut readers = Vec::new();
+        assert!(!consent_step(
+            &storage,
+            &store,
+            &paths,
+            keep_decline(plan(Preset::Unset, false), true),
+            &mut |_| panic!("asked"),
+            &mut |provider, on| {
+                readers.push((provider, on));
+                Ok(())
+            },
+            &mut |_| panic!("warning"),
+        )
+        .unwrap());
+        assert!(native::enabled(&paths, Provider::Codex));
+        assert!(!native::enabled(&paths, Provider::Agy));
+        assert_eq!(readers, [(Provider::Agy, false)]);
+        // A new no, said to setup itself, still turns it off.
+        fixture_step(&storage, &store, &dir, Plan::Ask, &mut |_| false).unwrap();
+        assert!(!native::enabled(&paths, Provider::Codex));
     }
 
     #[test]

@@ -91,10 +91,13 @@ pub fn recall(db_path: &Path, question: &str, all: bool, limit: usize, json: boo
         )
     };
     let gpu = models::gpu().is_ok();
-    let hits = match ask() {
+    let (hits, unknown_folder) = match ask() {
         Err(_) if gpu && models::gpu().is_err() => ask()?,
         result => result?,
     };
+    if unknown_folder {
+        eprintln!("No chats from this folder are stored. Searched every project.");
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&hits)?);
     } else if hits.is_empty() {

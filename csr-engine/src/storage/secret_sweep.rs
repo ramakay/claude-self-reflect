@@ -10,10 +10,15 @@ use anyhow::Result;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
+use cut::{Cut, Run};
+
 use crate::redact::{self, SecretCounts};
 use crate::storage::{
     artifact_provenance, queries, sidechain_provenance::begin_immediate, Storage,
 };
+
+#[path = "secret_cut.rs"]
+mod cut;
 
 pub(crate) const BATCH: usize = 2_000;
 const CHECKPOINT_ROWS: usize = 100_000;
@@ -180,6 +185,8 @@ impl Window {
 
 /// One bounded rowid window, including clean rows so the cursor never skips a
 /// match. Empty tables are passed together, without a checkpoint for each one.
+/// It passes `limit` to the end of a long message, whose chunks are read together: both sides of
+/// each cut are then written in one transaction, and a restart never finds one side cleaned.
 fn scan(conn: &Connection, mut position: Position, limit: usize) -> Result<Window> {
     while let Some(&(table, columns)) = TABLES.get(position.table) {
         let identity = match table {
@@ -197,20 +204,39 @@ fn scan(conn: &Connection, mut position: Position, limit: usize) -> Result<Windo
         } else {
             "?1 IS NULL"
         };
-        let sql = format!("SELECT rowid,{identity},{} FROM {table} WHERE {cursor}{filter} ORDER BY rowid LIMIT ?2", columns.join(","));
+        let thread = if table == "chunks" {
+            "conversation_id"
+        } else {
+            "NULL"
+        };
+        let sql = format!("SELECT rowid,{identity},{thread},{} FROM {table} WHERE {cursor}{filter} ORDER BY rowid", columns.join(","));
         let mut changed = Vec::new();
         let mut scanned = 0;
         let was_in_table = position.after.is_some();
+        let mut run = Run::default();
         let mut statement = conn.prepare(&sql)?;
-        let mut rows = statement.query(params![position.after, limit as i64])?;
-        while let Some(row) = rows.next()? {
+        let mut rows = statement.query([position.after])?;
+        let table_end = loop {
+            let full = run.last().filter(|cut| cut.is_full());
+            if scanned >= limit && full.is_none() {
+                break false;
+            }
+            let Some(row) = rows.next()? else {
+                break true;
+            };
+            let thread: Option<String> = row.get(2)?;
+            let goes_on = full.is_some_and(|cut| cut.is_of(thread.as_deref()));
+            if scanned >= limit && !goes_on {
+                break false;
+            }
             scanned += 1;
             let rowid: i64 = row.get(0)?;
             position.after = Some(rowid);
             let mut cells = Vec::new();
             for (i, &column) in columns.iter().enumerate() {
-                let value = row.get_ref(i + 2)?;
-                if matches!(value, rusqlite::types::ValueRef::Null) {
+                let value = row.get_ref(i + 3)?;
+                let is_chunk_text = table == "chunks" && column == "content";
+                if is_chunk_text || matches!(value, rusqlite::types::ValueRef::Null) {
                     continue;
                 }
                 let value = value.as_str()?;
@@ -225,15 +251,16 @@ fn scan(conn: &Connection, mut position: Position, limit: usize) -> Result<Windo
                     });
                 }
             }
-            if !cells.is_empty() {
-                changed.push(ChangedRow {
-                    rowid,
-                    id: row.get(1)?,
-                    cells,
-                });
+            let id: Option<String> = row.get(1)?;
+            let row_change = ChangedRow { rowid, id, cells };
+            if table == "chunks" {
+                let here = Cut::new(row_change, thread, row.get(3)?);
+                run.push(here, goes_on, &mut changed);
+            } else if !row_change.cells.is_empty() {
+                changed.push(row_change);
             }
-        }
-        let table_end = scanned < limit;
+        };
+        run.finish(&mut changed);
         if table_end {
             position.table += 1;
             position.after = None;
@@ -269,7 +296,9 @@ fn write_window(conn: &Connection, window: Window) -> Result<Counts> {
     };
     let mut counts = Counts::default();
     for row in window.changed {
-        let mut changed = false;
+        // A conversation's summary stands on each of its chunks. Where only that changed, the
+        // chunk's own text, and the evidence that points into it, are as they were.
+        let mut body_changed = false;
         for cell in row.cells {
             let column = cell.column;
             let sql = format!(
@@ -277,10 +306,10 @@ fn write_window(conn: &Connection, window: Window) -> Result<Counts> {
             );
             if conn.execute(&sql, params![row.rowid, cell.next, cell.old, row.id])? > 0 {
                 counts.changed(table, &cell.hits);
-                changed = true;
+                body_changed |= column != "summary";
             }
         }
-        if let Some(id) = row.id.as_ref().filter(|_| changed) {
+        if let Some(id) = row.id.as_ref().filter(|_| body_changed) {
             if table == "chunks" {
                 let content: String =
                     conn.query_row("SELECT content FROM chunks WHERE id=?1", [id], |r| r.get(0))?;

@@ -225,6 +225,220 @@ fn write_window_compares_each_cell_and_preserves_concurrent_text() {
 }
 
 #[test]
+fn a_cleaned_summary_leaves_the_evidence_of_a_clean_chunk() {
+    let store = Storage::open_memory().unwrap();
+    let body = "Refund retries wait a random time.";
+    store.with_connection(|c| {
+        c.execute("INSERT INTO chunks(id,conversation_id,project_name,timestamp,content,summary,message_count,min_trust,tool_result_share) VALUES('c','s','p','now',?1,?2,1,3,0.5)", [body, &planted()])?;
+        c.execute("INSERT INTO provenance_events VALUES('e','s','m',0,'user_message',3,NULL,'jsonl',NULL,'now')", [])?;
+        c.execute("INSERT INTO chunk_spans VALUES('c','e',0,?1,?2)", params![body.len() as i64, crate::provenance::content_hash(body)])?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(run(&store, false).unwrap().texts_changed, 1);
+    store
+        .with_connection(|c| {
+            let (summary, trust, share): (String, i64, f64) = c.query_row(
+                "SELECT summary,min_trust,tool_result_share FROM chunks",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(summary, redact::redact_secrets(&planted()));
+            assert_eq!((trust, share), (3, 0.5));
+            let spans: i64 = c.query_row("SELECT count(*) FROM chunk_spans", [], |r| r.get(0))?;
+            assert_eq!(spans, 1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A message as 10.1.6 cut it: 900 bytes to a chunk, the edges trimmed.
+fn cut_message(store: &Storage, thread: &str, message: &str) {
+    for (n, piece) in message.as_bytes().chunks(900).enumerate() {
+        let piece = std::str::from_utf8(piece).unwrap().trim();
+        store.with_connection(|c| {
+            c.execute("INSERT INTO chunks(id,conversation_id,project_name,timestamp,content,message_count) VALUES(?1,?2,'p','now',?3,1)", params![format!("{thread}-{n}"), thread, piece])?;
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[test]
+fn a_credential_over_a_chunk_cut_goes_from_both_sides() {
+    let bearer = "aB3dE5gH7jK9mN1pQ3rS5tU7vW9xY1zC";
+    let token = format!("hf_{bearer}aB");
+    // Every place the cut can fall, from before the name to after the value.
+    for (name, value) in [
+        ("Authorization: Bearer ", bearer),
+        ("db_password = '", bearer),
+        ("load ", &token),
+    ] {
+        for lead in (900 - name.len() - value.len() - 2)..=900 {
+            for limit in [1, BATCH] {
+                let store = Storage::open_memory().unwrap();
+                let words = "word ".repeat(200);
+                let message = format!("{}{name}{value}' then {}", &words[..lead], &words[..500]);
+                cut_message(&store, "s", &message);
+                let mut sweep = Sweep::for_hash(&store, "cut".into()).unwrap();
+                while !sweep.step(&store, limit).unwrap().done {}
+                let left = store.get_chunk_content("s-0").unwrap().unwrap();
+                let right = store.get_chunk_content("s-1").unwrap().unwrap();
+                let at = format!("{name:?} lead {lead} limit {limit}");
+                let both = format!("{left}{right}");
+                for piece in [&value[..6], &value[value.len() - 6..]] {
+                    assert!(!both.contains(piece), "{at}: {left:?} {right:?}");
+                }
+                assert_eq!(both.matches("[secret redacted: ").count(), 1, "{at}");
+                assert!(right.ends_with("word") && left.starts_with("word"), "{at}");
+            }
+        }
+    }
+}
+
+/// The chunks of one message after a pass that stops and starts again at each window.
+fn swept_with_restarts(message: &str) -> Vec<String> {
+    let store = Storage::open_memory().unwrap();
+    cut_message(&store, "s", message);
+    loop {
+        let mut sweep = Sweep::for_hash(&store, "restarts".into()).unwrap();
+        let done = sweep.step(&store, 1).unwrap().done;
+        sweep.flush(&store).unwrap();
+        if done {
+            break;
+        }
+    }
+    let count = message.len().div_ceil(900);
+    let text = |n| store.get_chunk_content(&format!("s-{n}")).unwrap().unwrap();
+    (0..count).map(text).collect()
+}
+
+#[test]
+fn reading_over_a_cut_never_brings_back_what_a_chunk_loses_alone() {
+    let value = "aB3dE5gH7jK9mN1pQ3rS5tU7vW9xY1zC";
+    let words = "word ".repeat(200);
+    let lead = &words[..899];
+    assert!(lead.ends_with("word"));
+    // Joined to `word`, the first name is not at the start of a line any more.
+    let env = format!("{lead} TOKEN={value}\nAPI_KEY={value}\nthen go on");
+    let token = format!("{}xhf_{value}aB and API_KEY=\"{value}\"", &words[..899]);
+    for message in [env, token.replacen("wordxhf_", "word hf_", 1)] {
+        let chunks = swept_with_restarts(&message);
+        assert!(!chunks.concat().contains(&value[..6]), "{chunks:?}");
+        assert!(chunks[0].ends_with("word"), "{chunks:?}");
+    }
+}
+
+#[test]
+fn a_long_credential_goes_from_every_chunk_it_lies_in() {
+    let words = "word ".repeat(200);
+    let part = |n: usize| -> String {
+        let letters = "aB3dE5gH7jK9mN1pQ3rS5tU7vW9xY1zC";
+        letters.chars().cycle().take(n).collect()
+    };
+    let line = format!("{}\n", part(64));
+    let dashes = "-".repeat(5);
+    let key = |lines: usize| {
+        format!(
+            "{dashes}BEGIN RSA PRIVATE KEY{dashes}\n{}{dashes}END RSA PRIVATE KEY{dashes}",
+            line.repeat(lines)
+        )
+    };
+    let jwt = format!("eyJ{}.eyJ{}.{}", part(60), part(500), part(120));
+    let wide = format!("eyJ{}.eyJ{}.{}", part(60), part(2_600), part(120));
+    let headers = "Version: GnuPG v2.0.14 (GNU/Linux)\nComment: a key for the tests\n\n";
+    let pgp = key(20).replacen('\n', &format!("\n{headers}"), 1);
+    let bearer = format!("Bearer {}", part(2_000));
+    for (secret, kind) in [
+        (key(26), "private_key_block"),
+        (key(60), "private_key_block"),
+        (jwt, "jwt"),
+        (wide, "jwt"),
+        (pgp, "private_key_block"),
+        (bearer, "bearer_token"),
+    ] {
+        for lead in [5, 200, 450, 640, 800, 865, 885] {
+            let message = format!("{}{secret} then {}", &words[..lead], &words[..299]);
+            let chunks = swept_with_restarts(&message);
+            let all = chunks.join("|");
+            assert!(!all.contains(&part(6)), "{kind} lead {lead}: {all}");
+            assert!(all.contains(&format!("redacted: {kind}]")), "{kind} {lead}");
+            assert!(chunks.iter().all(|text| !text.is_empty()));
+            assert!(all.starts_with("word") && all.ends_with("word"), "{all}");
+            assert!(all.contains("then word"), "{kind} lead {lead}: {all}");
+        }
+    }
+}
+
+#[test]
+fn the_words_after_a_whole_credential_stay() {
+    let token = format!("hf_{}aB3dE", "aB3dE5gH7jK9mN1pQ3rS5tU7vW9xY1zC");
+    let words = "word ".repeat(200);
+    let before = &words[..900 - token.len()];
+    for after in ["hello there", "Then, it ran", "2026 was good"] {
+        // The space stood at the start of the second piece and was trimmed.
+        let chunks = swept_with_restarts(&format!("{before}{token} {after}"));
+        assert!(!chunks[0].contains("hf_"), "{chunks:?}");
+        assert_eq!(chunks[1], after);
+    }
+    let dashes = "-".repeat(5);
+    let named = format!("{}{dashes}BEGIN PRIVATE KEY{dashes}", &words[..873]);
+    let chunks = swept_with_restarts(&format!("{named} is how the file opens"));
+    assert_eq!(chunks[1], "is how the file opens");
+    // A new line stood at the cut: the next setting is not a part of the value before it.
+    for (last, after) in [
+        ("MAX_TOKENS=4096", "TIMEOUT=30"),
+        ("MAX_TOKENS=4096", "then go on"),
+        ("MAX_TOKENS=16384", "then go on"),
+        ("http://localhost:3000", "ops@example.com wrote"),
+        ("DB_PASSWORD=Tr0ub4dorXyz", "TIMEOUT=30"),
+    ] {
+        let lead = &words[..899 - last.len()];
+        let chunks = swept_with_restarts(&format!("{lead}\n{last}\n{after}"));
+        assert_eq!(chunks[1], after, "{chunks:?}");
+        assert_eq!(chunks[0].ends_with(last), !last.starts_with("DB"));
+        assert!(!chunks[0].contains("Tr0ub"));
+    }
+}
+
+#[test]
+fn a_password_that_ends_in_a_word_goes_whole() {
+    let words = "word ".repeat(200);
+    for (line, rest, stays) in [
+        ("DB_PASSWORD=Tr0ub4dorXyz", " and more", "and more"),
+        ("DB_PASSWORD=12345", " and more", "and more"),
+        ("mongodb://admin:super", "@db.internal", "@db.internal"),
+    ] {
+        let lead = &words[..899 - line.len()];
+        let chunks = swept_with_restarts(&format!("{lead}\n{line}correcthorse{rest}"));
+        let all = chunks.concat();
+        for part in ["correct", "Tr0ub", "12345", "super"] {
+            assert!(!all.contains(part), "{chunks:?}");
+        }
+        assert_eq!(chunks[1], stays);
+    }
+}
+
+#[test]
+fn two_conversations_or_a_short_chunk_are_not_read_together() {
+    let half = "aB3dE5gH7jK9mN1pQ3rS5tU7vW9xY1zC";
+    let full = format!("{} Bearer", "word ".repeat(178).trim());
+    assert!(full.len() >= cut::FULL_CHUNK);
+    for (first, second, thread) in [
+        (full.as_str(), half, "other"),
+        ("Ask for the Bearer", half, "s"),
+        (full.as_str(), "of good news 2026", "s"),
+    ] {
+        let store = Storage::open_memory().unwrap();
+        cut_message(&store, "s", first);
+        store.with_connection(|c| {
+            c.execute("INSERT INTO chunks(id,conversation_id,project_name,timestamp,content,message_count) VALUES('next',?1,'p','now',?2,1)", [thread, second])?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(run(&store, true).unwrap().texts_changed, 0, "{second}");
+        assert_eq!(run(&store, false).unwrap().texts_changed, 0, "{second}");
+    }
+}
+
+#[test]
 fn swept_chunk_becomes_due_for_provenance_after_cursor_passed_it() {
     let store = Storage::open_memory().unwrap();
     let root = tempfile::tempdir().unwrap();

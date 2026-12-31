@@ -219,14 +219,20 @@ pub(super) fn set_dreams_reader_hook(paths: &Paths, provider: Provider, on: bool
     Ok(())
 }
 
+/// `carried`: the answer is an old one that an upgrade carries over. It does not turn off an
+/// agent that the person has turned on by name.
 pub(super) fn apply_dreams_consent(
     paths: &Paths,
     granted: bool,
+    carried: bool,
     update_reader: &mut dyn FnMut(Provider, bool) -> Result<()>,
 ) -> Result<()> {
     let mut failures = Vec::new();
     for target in [HostMemoryTarget::Codex, HostMemoryTarget::Agy] {
         let provider = target.provider();
+        if carried && !granted && native::turned_on(paths, provider) {
+            continue;
+        }
         let retry = |on| {
             format!(
                 "Run `csr-engine setup --what-if {} {}`",

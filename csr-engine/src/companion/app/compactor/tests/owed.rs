@@ -7,7 +7,7 @@ use crate::companion::{
         compactor::{
             outside::compactor_window,
             panel::answer_with,
-            rules::{force_at, COUNTDOWN_MS},
+            rules::{force_at, ATTENDED_MS, COUNTDOWN_MS},
         },
         state::{k, BAND_HIGH},
     },
@@ -84,6 +84,64 @@ async fn an_overtaken_forced_compaction_runs_at_the_next_turn_end_with_no_countd
     kit.turn(STILL, &[]).await;
     assert_eq!(kit.compactions(), 1);
     assert!(kit.band().await.has_like("Compacting in"));
+}
+
+#[tokio::test]
+async fn a_queued_turn_that_ends_before_the_compaction_gives_way_is_followed_by_it() {
+    let kit = forced();
+    let hold = kit.hold_at(Point::GitStatus);
+    kit.phone_sent(KEEP_GOING).await;
+    let first = {
+        let kit = kit.clone();
+        tokio::spawn(async move { kit.turn(STILL, &[]).await })
+    };
+    assert!(until(|| hold.paused()).await);
+    kit.typed("next thing").await;
+    started(&kit, "queued").await;
+    // no other turn end comes after this one
+    ended(&kit, "answer").await;
+    assert!(kit.compacted().is_empty());
+    hold.release();
+    first.await.unwrap();
+    assert!(until(|| kit.compactions() == 1).await);
+    assert_eq!(kit.last()["by"], "owed");
+}
+
+#[tokio::test]
+async fn a_draft_typed_while_the_queued_turn_runs_gets_the_countdown() {
+    let kit = forced();
+    overtaken(&kit).await;
+    kit.edit(typing()).await;
+    ended(&kit, "answer").await;
+    assert!(kit.compacted().is_empty());
+    assert!(kit.band().await.has_like("Compacting in"));
+    // more typing cancels it, as any countdown
+    kit.edit(typing()).await;
+    kit.advance(COUNTDOWN_MS).await;
+    assert!(kit.compacted().is_empty());
+    // the same when the prompt before it came from a phone
+    let kit = forced();
+    overtaken(&kit).await;
+    kit.phone_sent(KEEP_GOING).await;
+    kit.edit(typing()).await;
+    ended(&kit, "answer").await;
+    assert!(kit.compacted().is_empty());
+    assert!(kit.band().await.has_like("Compacting in"));
+    // ten minutes later nobody is there any more
+    let kit = forced();
+    overtaken(&kit).await;
+    kit.phone_sent(KEEP_GOING).await;
+    kit.edit(typing()).await;
+    kit.advance(ATTENDED_MS).await;
+    ended(&kit, "answer").await;
+    assert_eq!(kit.compactions(), 1);
+    // a draft that was sent holds nothing
+    let kit = forced();
+    overtaken(&kit).await;
+    kit.edit(typing()).await;
+    kit.typed("and this").await;
+    ended(&kit, "answer").await;
+    assert_eq!(kit.compactions(), 1);
 }
 
 #[tokio::test]

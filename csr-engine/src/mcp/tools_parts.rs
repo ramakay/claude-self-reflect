@@ -548,7 +548,8 @@ impl Asked<'_> {
     }
 }
 
-/// The CLI uses the same search, screening and verdict order as MCP.
+/// The CLI uses the same search, screening and verdict order as MCP. The flag says that every
+/// project was searched unasked: no conversation from this folder is stored.
 pub(crate) fn cli_hits(
     storage: &Arc<Storage>,
     store: &PartStore,
@@ -557,9 +558,10 @@ pub(crate) fn cli_hits(
     query: &str,
     scope: (Option<&str>, &str),
     limit: usize,
-) -> Result<Vec<crate::parts::cli::RecallHit>> {
+) -> Result<(Vec<crate::parts::cli::RecallHit>, bool)> {
     let (project, cwd) = scope;
     let scope = resolve_search_scope_with(storage, project, None, Some(cwd), None)?;
+    let unknown_folder = project.is_none() && scope.effective_project.is_none();
     let hints = Hints::default();
     let asked = Asked {
         storage,
@@ -576,7 +578,8 @@ pub(crate) fn cli_hits(
     let (found, facts) = asked.find(held, &scope)?;
     let facts = |hit: &Hit| facts.get(&hit.piece.id).cloned().unwrap_or_default();
     let rows = page::primary_hits(store, found, limit, settings, &facts)?;
-    rows.into_iter()
+    let hits = rows
+        .into_iter()
         .map(|hit| {
             let (session, project) = store
                 .conversation_of(hit.piece.body.conv)?
@@ -590,7 +593,8 @@ pub(crate) fn cli_hits(
                 session,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((hits, unknown_folder))
 }
 
 #[cfg(test)]

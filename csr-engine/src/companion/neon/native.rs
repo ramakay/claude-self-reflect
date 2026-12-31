@@ -15,10 +15,19 @@ pub(super) fn chosen(paths: &Paths, sid: &str) -> bool {
     lane(sid).is_some() && !super::selected(paths)
 }
 
-pub(crate) fn enabled(paths: &Paths, provider: Provider) -> bool {
-    let file = paths
+fn switch(paths: &Paths, provider: Provider) -> std::path::PathBuf {
+    paths
         .keep
-        .join(format!("what-if-{}.json", provider.as_str()));
+        .join(format!("what-if-{}.json", provider.as_str()))
+}
+
+/// On because someone turned it on, not by default: only then does the switch file say so.
+pub(crate) fn turned_on(paths: &Paths, provider: Provider) -> bool {
+    switch(paths, provider).is_file() && enabled(paths, provider)
+}
+
+pub(crate) fn enabled(paths: &Paths, provider: Provider) -> bool {
+    let file = switch(paths, provider);
     match std::fs::symlink_metadata(&file) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
         Ok(metadata) if metadata.is_file() => {
@@ -52,9 +61,7 @@ fn clear_setup_owner(paths: &Paths, provider: Provider) -> std::io::Result<()> {
 
 fn write_switch(paths: &Paths, provider: Provider, on: bool) -> std::io::Result<()> {
     private::write_atomic(
-        &paths
-            .keep
-            .join(format!("what-if-{}.json", provider.as_str())),
+        &switch(paths, provider),
         if on { "true" } else { "false" },
         &paths.keep,
     )

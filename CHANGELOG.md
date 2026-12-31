@@ -9,20 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Search
 
-- **Search from the terminal.** `csr-engine recall "why do retries wait a random time?"` prints up to five matching messages, each with its date, agent and project. `csr-engine show <id>` opens one; `--around 2` adds the messages beside it. It searches the current project, or everything with `--all`. `--json` is for scripts. No agent is needed, and it never downloads anything.
+- **Search from the terminal.** `csr-engine recall "why do retries wait a random time?"` prints up to five matching messages, each with its date, agent and project. `csr-engine show <id>` opens one; `--around 2` adds the messages beside it. It searches the current project, or everything with `--all`. In a folder with no stored chats it searches everything and says so. `--json` is for scripts. No agent is needed, and it never downloads anything.
 - **Status says if search works offline.** Setup fetches the models that import and search need. `csr-engine status` prints `Offline ready: yes` once those models are checked on disk and the message index can answer. If something is missing, it names the command to run.
 - **`csr_why` shows what changed.** An entry whose code a later commit changed is marked `[evolved]`, and `[stale anchor]` if the function is gone. Both name the commit, as in search results. The order does not change.
 - **Turn off past work in prompts.** `CSR_NO_PROMPT_RECALL=1` stops it in Claude Code, Codex and agy. Bridge notes and dreams sent to your agent still arrive. It stays on by default.
 
 ### Privacy
 
-- **More kinds of secrets are removed before storage.** The list grew from 13 kinds to 19: Hugging Face, xAI and GitLab tokens, bearer tokens, passwords inside web addresses, and values named as a key, token or password.
+- **More kinds of secrets are removed before storage.** The list grew from 13 kinds to 19: Hugging Face, xAI and GitLab tokens, bearer tokens, passwords inside web addresses, and values named as a key, token or password, also in the fields of a tool call. Plain words such as `designToken = "color-blue-500"` stay.
 - **Corrections are cleaned too.** What you corrected, the claim before it and an assistant message carried with it now lose secrets and `<private>` text before they are stored. Rows stored earlier are cleaned once.
-- **Old text gets the new rules.** In the background, the daemon looks through the text already in the main database and removes secrets an earlier version missed. When the rules change, it does so again. `csr-engine backfill secrets --dry-run` counts them first. Copies that earlier versions kept, such as the transcript mirror and the message index, stay as they are on disk; secrets in them are removed when the text is shown. `CSR_NO_SECRET_SCRUB=1` turns all of this off.
+- **Old text gets the new rules.** In the background, the daemon looks through the text already in the main database and removes secrets an earlier version missed, also one that was cut between two stored passages. When the rules change, it does so again. `csr-engine backfill secrets --dry-run` counts them first. Copies that earlier versions kept, such as the transcript mirror and the message index, stay as they are on disk; secrets in them are removed when the text is shown. `CSR_NO_SECRET_SCRUB=1` turns all of this off.
 
 ### Dreams
 
-- **One "no" counts for all three agents.** If you decline what-if questions in setup, live looks stop in Claude Code, Codex and agy. A later "yes" for one agent stays through upgrades.
+- **One "no" counts for all three agents.** If you decline what-if questions in setup, live looks stop in Claude Code, Codex and agy. A later "yes" for one agent stays through upgrades, also one you gave in 10.1.6.
 - **A dream shows its tokens.** The card says how many tokens the look used.
 
 ### Bridge
@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Compaction
 
-- **A due compaction is not lost.** On Auto, a queued prompt could start the next turn just before a forced compaction, and the compaction was dropped. It now runs at the end of that turn. Cancel, a new draft or `off` still stops it.
+- **A due compaction is not lost.** On Auto, a queued prompt could start the next turn just before a forced compaction, and the compaction was dropped. It now runs at the end of that turn. If you are typing by then, you get the usual countdown first. Cancel, more typing or `off` still stops it.
 - **You are told once.** When a running turn passes the forced line, one line says how full the context is and that Self-Reflect will compact when the turn ends. It cannot compact inside a running turn.
 - **The log and the settings text are right.** A skipped compaction is logged with its real reason. The setting now names both forced lines: 247,000 tokens while Claude Code's own auto-compact is on (`autoCompactWindow` moves it, to 269,000 at most), and 305,000 while it is off.
 

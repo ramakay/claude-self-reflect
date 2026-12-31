@@ -9,7 +9,7 @@ use super::{
     rules::{
         act_why, act_why_at, countdown_text, decide, force_at, keep_list, keep_rows, mode_of,
         notice_line, num, plan_text, seam_of, width, Act, Ask, Mode, Pay, Payback, Resume, Seam,
-        Setting, TurnEnd, Verdict, COUNTDOWN_MS,
+        Setting, TurnEnd, Verdict, ATTENDED_MS, COUNTDOWN_MS,
     },
     watch::keep_of,
     Armed, Compactor, Stopped,
@@ -23,7 +23,7 @@ use crate::companion::{
 };
 use anyhow::Result;
 use serde_json::{json, Map, Value};
-use std::sync::Arc;
+use std::{future::Future, pin::Pin, sync::Arc};
 
 pub type Out = Arc<dyn Outside>;
 
@@ -323,7 +323,25 @@ pub async fn compact_now(
         overtaken(cx, out, &at, by, op).await
     };
     panel::end(cx);
+    // The turn that overtook it may have ended by now. No other turn end is on its way, so what
+    // is owed is decided here.
+    let unread = cx.kept(|s: &mut Compactor| {
+        let answer = s.unread_end.take();
+        answer.filter(|_| s.owed && !s.turn_running)
+    });
+    if let Some(answer) = unread {
+        read_turn_end(cx, out, &answer).await?;
+    }
     done
+}
+
+/// `at_turn_end`, from inside a compaction that it can start again.
+fn read_turn_end<'a>(
+    cx: &'a Ctx,
+    out: &'a Out,
+    answer: &'a str,
+) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(at_turn_end(cx, out, answer))
 }
 
 async fn compaction(
@@ -758,15 +776,22 @@ pub async fn at_turn_end(cx: &Ctx, out: &Out, answer: &str) -> Result<()> {
     });
     let now = cx.clock.now();
     // the first this module saw of the session: the 10 minutes count from here
-    let (last, loaded_at, setting, cancelled_at) = cx.kept(|s: &mut Compactor| {
+    let (last, loaded_at, setting, cancelled_at, draft) = cx.kept(|s: &mut Compactor| {
         (
             s.last,
             *s.loaded_at.get_or_insert(now),
             s.setting,
             s.cancelled_at,
+            s.draft,
         )
     });
-    let mode = mode_of(last, cx.clock.now(), loaded_at);
+    // Someone who types now is there, also when the last prompt came from a phone.
+    let draft = draft.is_some_and(|at| cx.clock.now() - at < ATTENDED_MS);
+    let mode = if draft {
+        Mode::Attended
+    } else {
+        mode_of(last, cx.clock.now(), loaded_at)
+    };
     let stamp = op.stamp;
     let native_window = out.native_window().await;
     let mut verdict = decide(&Ask {
@@ -779,12 +804,12 @@ pub async fn at_turn_end(cx: &Ctx, out: &Out, answer: &str) -> Result<()> {
         native_window,
     });
     // What is owed runs now, with no wait and no countdown. A question that the person at the
-    // keyboard has still to answer holds it.
+    // keyboard has still to answer holds it, and so does a draft: they get the countdown.
     let owed = cx.kept(|s: &mut Compactor| {
         s.owed &= ctx >= force_at(native_window);
         s.owed
     });
-    let held = seam.question && mode == Mode::Attended;
+    let held = (seam.question || draft) && mode == Mode::Attended;
     let owed = owed && setting == Setting::Auto && !held;
     if owed {
         verdict = Verdict {
@@ -882,6 +907,7 @@ pub async fn turn_started(cx: &Ctx, out: &Out) -> Result<()> {
     let op = cx.kept(|s: &mut Compactor| {
         s.turns += 1;
         s.turn_running = true;
+        s.unread_end = None;
         s.turn_at = now;
         next_op(s, None)
     });

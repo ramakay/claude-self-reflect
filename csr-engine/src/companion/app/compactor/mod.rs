@@ -97,6 +97,10 @@ pub struct Compactor {
     pub(crate) turns: u64,
     /// A forced compaction a turn overtook: it runs at the next turn end that allows it.
     pub(crate) owed: bool,
+    /// When the person last typed while a turn ran, if that is not sent yet.
+    pub(crate) draft: Option<f64>,
+    /// The answer of a turn that ended while a compaction was prepared: that end was not read.
+    pub(crate) unread_end: Option<String>,
     /// The turn that was told a compaction comes at its end.
     pub(crate) noticed: Option<String>,
     /// The turn whose payback was read for that notice.
@@ -238,6 +242,7 @@ async fn prompt_seen(cx: &Ctx, out: &Out, kind: &str, text: &str) -> Result<()> 
         };
         let armed = cx.kept(|s: &mut Compactor| {
             s.last = Some(Human { kind: source, at });
+            s.draft = s.draft.filter(|_| kind != "composer");
             if let Some(rule) = rule_in(text) {
                 if !s.rules.contains(&rule) {
                     s.rules.push(rule);
@@ -490,10 +495,15 @@ pub fn register_with(t: &mut Table, out: Out) {
                 }
                 cx.kept(|s: &mut Compactor| s.turn_running = false);
                 let _ = notice::drop_notice(&cx, &out).await;
-                let answered = e["reason"] == "answer";
-                let compacting = cx.kept(|s: &mut Compactor| s.compacting);
-                if answered && !compacting && is_person(&cx).await {
-                    let _ = flow::at_turn_end(&cx, &out, e["answer"].as_str().unwrap_or("")).await;
+                if e["reason"] == "answer" && is_person(&cx).await {
+                    let answer = e["answer"].as_str().unwrap_or("");
+                    let compacting = cx.kept(|s: &mut Compactor| {
+                        s.unread_end = s.compacting.then(|| answer.to_string());
+                        s.compacting
+                    });
+                    if !compacting {
+                        let _ = flow::at_turn_end(&cx, &out, answer).await;
+                    }
                 }
                 cx.kept(|s: &mut Compactor| {
                     s.edits = 0;
@@ -529,9 +539,13 @@ pub fn register_with(t: &mut Table, out: Out) {
                 if e["text"] == "" && digit {
                     return Ok(Reply::none());
                 }
+                let now = cx.clock.now();
                 let attended = cx.kept(|s: &mut Compactor| {
                     // A draft typed while no turn runs: the person is there, nothing is owed.
                     s.owed &= s.turn_running;
+                    if s.turn_running {
+                        s.draft = Some(now);
+                    }
                     s.armed
                         .as_ref()
                         .is_some_and(|armed| armed.mode == Mode::Attended)
