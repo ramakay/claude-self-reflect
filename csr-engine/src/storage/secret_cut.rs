@@ -254,14 +254,15 @@ fn ends_at_the_cut(whole: &str, found: &Found, cut: usize, alone: &[Range<usize>
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             && value.starts_with(|c: char| c != '=')
     });
-    // `MAX_TOKENS=16384`, `http://localhost:3000`
+    // `MAX_TOKENS=16384`
     let number = before.len() <= 6 && before.bytes().all(|b| b.is_ascii_digit());
-    // A password may be made of words: there, a word too many goes rather than one too few.
+    // A password may be made of words and years: there, a word too many goes rather than one too
+    // few. In a link that can be a port, `localhost:3000`, before a chunk that opens `ops@`.
     let name = whole[found.read.start..at.start].to_ascii_lowercase();
-    let password = name.contains("passw") || (name.contains("://") && !number);
+    let (password, link) = (name.contains("passw"), name.contains("://"));
     let whole_before = |side: &Range<usize>| side.start <= at.start && side.end == cut;
     let over = number || is_word(before) || alone.iter().any(whole_before);
-    setting || (!password && is_word(after) && over)
+    !link && (setting || (!password && is_word(after) && over))
 }
 
 /// `hello`, `Then,`, `2026`: not the rest of a credential.

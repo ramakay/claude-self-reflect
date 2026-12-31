@@ -388,7 +388,6 @@ fn the_words_after_a_whole_credential_stay() {
         ("MAX_TOKENS=4096", "TIMEOUT=30"),
         ("MAX_TOKENS=4096", "then go on"),
         ("MAX_TOKENS=16384", "then go on"),
-        ("http://localhost:3000", "ops@example.com wrote"),
         ("DB_PASSWORD=Tr0ub4dorXyz", "TIMEOUT=30"),
     ] {
         let lead = &words[..899 - last.len()];
@@ -406,11 +405,13 @@ fn a_password_that_ends_in_a_word_goes_whole() {
         ("DB_PASSWORD=Tr0ub4dorXyz", " and more", "and more"),
         ("DB_PASSWORD=12345", " and more", "and more"),
         ("mongodb://admin:super", "@db.internal", "@db.internal"),
+        ("postgres://app:2024", "@db.internal", "@db.internal"),
+        ("postgres://app:12345", "=x@db.internal", "@db.internal"),
     ] {
         let lead = &words[..899 - line.len()];
         let chunks = swept_with_restarts(&format!("{lead}\n{line}correcthorse{rest}"));
         let all = chunks.concat();
-        for part in ["correct", "Tr0ub", "12345", "super"] {
+        for part in ["correct", "Tr0ub", "12345", "super", "2024"] {
             assert!(!all.contains(part), "{chunks:?}");
         }
         assert_eq!(chunks[1], stays);
