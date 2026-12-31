@@ -62,7 +62,9 @@ fn an_owner_prompt_in_another_window_leaves_the_seat_and_term_alone() {
             room.budgets_at(85., 95., 95., at);
             typing_peer(&room, provider, at);
             room.tick(minutes * 60.);
-            assert_eq!(room.state().checked_at, at, "the monitor ran");
+            // The time goes through a JSON file, which can move its last bit.
+            let checked = room.state().checked_at;
+            assert!((checked - at).abs() < 0.001, "the monitor ran");
             assert_kept(&room, &lead, term);
         }
     }
