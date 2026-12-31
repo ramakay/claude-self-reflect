@@ -220,6 +220,7 @@ pub(crate) struct ElectionPolicy {
     pub min_term_secs: u64,
     pub attended_secs: u64,
     pub pickup_secs: u64,
+    /// Still parsed so an existing file loads. It moves no seat: a live lead keeps it.
     pub challenge: bool,
     pub weights: Weights,
 }

@@ -434,18 +434,16 @@ fn factory_hold_keeps_live_launcher_when_owner_prompts_elsewhere() {
 }
 
 #[test]
-fn factory_hold_yields_without_a_live_run() {
+fn an_unattended_live_lead_keeps_the_seat_without_a_live_run() {
     let room = Room::new();
-    let peer = challenge_unattended_factory(&room, &room.lead);
-    assert!(room.state().lead == peer, "room leadership");
-    let transfer = crate::bridge::store_lead::latest(&room.db, &room.key)
-        .unwrap()
-        .unwrap();
-    assert!(transfer.reason.contains("unattended 45 min"));
+    let term = room.state().term;
+    let _peer = challenge_unattended_factory(&room, &room.lead);
+    assert!(room.state().lead == room.lead, "room leadership");
+    assert_eq!(room.state().term, term);
 }
 
 #[test]
-fn factory_hold_ignores_exited_and_reused_run_pids() {
+fn an_exited_or_reused_run_pid_does_not_cost_a_live_lead_the_seat() {
     for reused in [false, true] {
         let room = Room::new();
         let (child, mut run) = FactoryWorker::start(&room);
@@ -460,8 +458,8 @@ fn factory_hold_ignores_exited_and_reused_run_pids() {
         run.state = "waiting on lead".into();
         run_state::save(&room.keep, &run).unwrap();
         assert!(!run_state::alive(&run));
-        let peer = challenge_unattended_factory(&room, &room.lead);
-        assert!(room.state().lead == peer, "room leadership");
+        let _peer = challenge_unattended_factory(&room, &room.lead);
+        assert!(room.state().lead == room.lead, "room leadership");
     }
 }
 
@@ -498,30 +496,25 @@ fn factory_hold_keeps_a_twenty_minute_idle_launcher_eligible() {
 }
 
 #[test]
-fn factory_hold_kill_switch_restores_the_transfer() {
+fn factory_hold_kill_switch_does_not_move_a_live_lead() {
     const SWITCH: &str = "CSR_NO_FACTORY_LEAD_HOLD";
     if std::env::var(SWITCH).as_deref() == Ok("1") {
         let room = Room::new();
         let (_child, _run) = FactoryWorker::start(&room);
-        let peer = challenge_unattended_factory(&room, &room.lead);
-        assert!(room.state().lead == peer, "room leadership");
+        let _peer = challenge_unattended_factory(&room, &room.lead);
+        assert!(room.state().lead == room.lead, "room leadership");
 
         let room = Room::new();
         let (_child, _run) = FactoryWorker::start(&room);
-        let peer = cold_factory_codex_challenge(&room, 40.);
-        assert!(room.state().lead == peer, "room leadership");
-        let transfer = crate::bridge::store_lead::latest(&room.db, &room.key)
-            .unwrap()
-            .unwrap();
-        assert!(transfer.how == "election", "room leadership");
-        assert!(transfer.reason.contains("idle 61 min"));
+        let _peer = cold_factory_codex_challenge(&room, 40.);
+        assert!(room.state().lead == room.lead, "room leadership");
         return;
     }
 
     // Exercise the real environment switch in isolation from parallel elections.
     let test = concat!(
         module_path!(),
-        "::factory_hold_kill_switch_restores_the_transfer"
+        "::factory_hold_kill_switch_does_not_move_a_live_lead"
     );
     let test = test.split_once("::").unwrap().1;
     let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -537,7 +530,7 @@ fn factory_hold_kill_switch_restores_the_transfer() {
 }
 
 #[test]
-fn factory_hold_ignores_a_live_run_from_the_previous_lead() {
+fn a_live_lead_keeps_the_seat_beside_a_run_from_the_previous_lead() {
     let room = Room::new();
     let (_child, run) = FactoryWorker::start(&room);
     let incumbent = room.peer(Provider::Claude, true);
@@ -553,8 +546,8 @@ fn factory_hold_ignores_a_live_run_from_the_previous_lead() {
         "room leadership"
     );
 
-    let peer = challenge_unattended_factory(&room, &incumbent);
-    assert!(room.state().lead == peer, "room leadership");
+    let _peer = challenge_unattended_factory(&room, &incumbent);
+    assert!(room.state().lead == incumbent, "room leadership");
 }
 
 #[test]
@@ -1020,39 +1013,21 @@ fn pickup_rule_re_elects_after_ten_minutes_when_pending_and_work_waits() {
         .contains("did not pick up the hand-off in 10 min"));
 }
 
-#[test]
-fn t4_challenge_respects_min_term_and_moves_when_challenger_outranks_after_900s() {
-    let room = Room::new();
-    let process = scope::proc_info(std::process::id()).unwrap();
-    store::explicit_join(
-        &room.db,
-        &room.key,
-        &room.lead,
-        Some((process.pid, process.started_at_us)),
-        room.now,
+/// Hand-off vehicle: the live lead switched to a model that cannot lead, so the monitor moves
+/// the seat while both windows stay open.
+fn retire_lead_model(room: &Room, at: f64) {
+    observe_model(&room.db, &room.lead, Some("claude-sonnet-5-5")).unwrap();
+    fs::write(
+        room.keep
+            .join("usage")
+            .join(format!("{}.json", room.lead.session)),
+        json!({"at": at, "model": {"id": "claude-sonnet-5-5"}}).to_string(),
     )
     .unwrap();
-    // Claude is healthy (40% > 15 + 5), Codex has much higher quota (95%).
-    room.budgets(40., 95., 49.);
-    let codex = room.peer(Provider::Codex, true);
-    // Inside min_term (600s < 900s): incumbent keeps the lead.
-    room.tick(600.);
-    assert_eq!(room.state().lead, room.lead);
-    // Past min_term (901s >= 900s) with an active challenger: challenge succeeds.
-    room.db
-        .touch_session(&codex.session, None, None, room.now + 600.)
-        .unwrap();
-    room.db
-        .note_verified_human(
-            &codex.session,
-            store::Mode::Interactive,
-            true,
-            room.now + 600.,
-        )
-        .unwrap();
-    room.tick(901.);
-    assert_eq!(room.state().lead, codex);
 }
+
+#[path = "sticky_seat_tests.rs"]
+mod sticky_seat_tests;
 
 #[path = "term_71_tests.rs"]
 mod term_71_tests;
@@ -1266,6 +1241,7 @@ fn two_claude_sessions_auto_handoff_names_both_by_pane_name_and_short_id() {
     )
     .unwrap();
 
+    retire_lead_model(&room, later);
     room.tick(510. * 60.);
     assert_eq!(room.state().lead, challenger);
     let decisions: Vec<String> = room
@@ -1298,7 +1274,7 @@ fn two_claude_sessions_auto_handoff_names_both_by_pane_name_and_short_id() {
         "still uses bare provider name: {msg}"
     );
     assert!(
-        msg.contains("csr-engine-7c") && msg.contains("510 min"),
+        msg.contains("csr-engine-3b is not eligible to lead"),
         "missing plain-English reason naming sessions: {msg}"
     );
     assert!(msg.len() <= crate::bridge::MAX_SUMMARY_BYTES, "{msg}");
@@ -1357,6 +1333,7 @@ fn prompt_submit_handoff_tells_winner_and_loser_in_you_words() {
     )
     .unwrap();
 
+    retire_lead_model(&room, later);
     room.tick(510. * 60.);
     assert_eq!(room.state().lead, challenger);
 
@@ -1377,8 +1354,7 @@ fn prompt_submit_handoff_tells_winner_and_loser_in_you_words() {
     let win_first = winner_out[0].lines().next().unwrap_or("");
     assert!(
         win_first.starts_with("You are now the lead of this room (term 1, since ")
-            && win_first.contains("): ")
-            && win_first.contains("csr-engine-7c"),
+            && win_first.contains("): csr-engine-3b is not eligible to lead"),
         "winner handoff must address the winner in 'you' words: {winner_out:?}"
     );
     assert!(winner_out[0].trim_end().ends_with("[[CSR:BRIDGE]]"));
@@ -1607,6 +1583,7 @@ fn failed_flush_consumes_winner_claim_and_retries_loser_notice_on_next_prompt() 
     )
     .unwrap();
 
+    retire_lead_model(&room, later);
     room.tick(510. * 60.);
     assert_eq!(room.state().lead, challenger);
     assert!(room.state().pending);

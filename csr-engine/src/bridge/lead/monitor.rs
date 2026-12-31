@@ -207,7 +207,6 @@ enum TriggerKind {
     PickupTimeout,
     T3NotEligible,
     T2QuotaOrSeatFailed,
-    T4Challenge,
 }
 
 impl TriggerKind {
@@ -215,7 +214,7 @@ impl TriggerKind {
         match self {
             Self::T1GoneWaitingWork | Self::PickupTimeout => "succession",
             Self::T2QuotaOrSeatFailed => "quota",
-            Self::T3NotEligible | Self::T4Challenge => "election",
+            Self::T3NotEligible => "election",
         }
     }
 }
@@ -582,9 +581,11 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
     let cfg = config::load(keep, &root)?.config;
     let policy = policy::Policy::load(keep)?;
     let quota = report::quotas_at(&cfg, keep, None, &labels, now)?;
-    // The companion already recorded this reading. Share one bounded cache read
-    // across the election before taking the room lock.
-    let codex_weekly = report::cached_codex_weekly(Some(&cfg), keep, now);
+    // The companion already recorded this reading. One bounded cache read before the room
+    // lock; it backs the weekly gate when a Codex lead has no local reading.
+    let codex_weekly = (state.lead.provider == Provider::Codex)
+        .then(|| report::cached_codex_weekly(Some(&cfg), keep, now))
+        .flatten();
     let at_str = gates::short_clock_at(&cfg.defaults.timezone, now);
 
     let take_guard = take_lock(keep, room, false)?;
@@ -633,7 +634,12 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
     let lead_headroom = lead_reading
         .weekly_left_pct
         .map(|left| left - lead_reading.weekly_floor_pct)
-        .or_else(|| quota.headroom.get(provider.as_str()).copied());
+        .or_else(|| quota.headroom.get(provider.as_str()).copied())
+        .or_else(|| {
+            codex_weekly
+                .filter(|_| seat_run_model.is_none())
+                .map(|left| left - lead_reading.weekly_floor_pct)
+        });
     let lead_available = lead_reading.weekly_left_pct.map_or_else(
         || {
             quota
@@ -651,6 +657,8 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
     let role_asks = open_role_asks(&db, &state, now)?;
     let waiting_count = has_waiting_work(&db, room, &state, &runs, &role_asks, now)?;
     let waiting_work = waiting_count > 0;
+    // A live lead keeps its seat. Nothing here compares it with another session: an owner
+    // prompt elsewhere, its own quiet time, a higher score or a draw is no reason to move it.
     let trigger = if independent_incumbent {
         Some(TriggerKind::T3NotEligible)
     } else if view.standing == Standing::Gone
@@ -675,39 +683,18 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
         && (seat_gate_refused || seat_failed || lead_headroom.is_some_and(|left| left < margin))
     {
         Some(TriggerKind::T2QuotaOrSeatFailed)
-    } else if view.standing != Standing::Gone
-        && !state.force_hold
-        && policy.election.challenge
-        && (now - state.since >= policy.election.min_term_secs as f64)
-        && !(view.mode == store::Mode::Interactive
-            && candidates::factory_lead_can_turn(Some(&state), &runs, room, &state.lead.session))
-    {
-        Some(TriggerKind::T4Challenge)
     } else {
         None
     };
     // One blocker per blocked episode: clear the mark only when nothing blocks any more. Clearing
     // it on healthy quota re-posted a T3 or pickup blocker on every poll (CodeRabbit O09).
-    if !matches!(
-        trigger,
-        Some(
-            TriggerKind::T1GoneWaitingWork
-                | TriggerKind::T2QuotaOrSeatFailed
-                | TriggerKind::T3NotEligible
-                | TriggerKind::PickupTimeout
-        )
-    ) {
+    if trigger.is_none() {
         state.blocked_since = None;
     }
 
     if let Some(kind) = trigger {
-        let include_incumbent = matches!(kind, TriggerKind::T4Challenge);
-        let exclude_sessions = if include_incumbent {
-            Vec::new()
-        } else {
-            vec![state.lead.session.clone()]
-        };
-        let exclude_seat_lanes = if (seat_gate_refused || seat_failed) && !include_incumbent {
+        let exclude_sessions = vec![state.lead.session.clone()];
+        let exclude_seat_lanes = if seat_gate_refused || seat_failed {
             existing_seat
                 .as_ref()
                 .map(|s| vec![s.lane.clone()])
@@ -716,7 +703,7 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
             Vec::new()
         };
         let next_term = next_room_term(keep, &db, room, Some(&state))?;
-        let mut cands = candidates::gather(
+        let cands = candidates::gather(
             keep,
             &db,
             room,
@@ -725,46 +712,29 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
             &candidates::GatherOpts {
                 now,
                 automatic: !matches!(kind, TriggerKind::T1GoneWaitingWork),
-                include_incumbent,
+                include_incumbent: false,
                 exclude_sessions: &exclude_sessions,
                 exclude_seat_lanes: &exclude_seat_lanes,
             },
         )?;
-        if include_incumbent {
-            candidates::apply_cached_codex_weekly(&mut cands, Some(&cfg), codex_weekly);
-        }
-        let seed = election::seed(room, next_term);
-        let mut outcome = if include_incumbent {
-            election::elect_challenge(&cands, &policy, seed, margin)
-        } else {
-            election::elect(&cands, &policy, seed)
-        };
+        let mut outcome = election::elect(&cands, &policy, election::seed(room, next_term));
         if kind == TriggerKind::T1GoneWaitingWork {
             prefer_previous_live_lead(keep, &db, &state, &cands, &mut outcome, now)?;
         }
         if let Some(winner_idx) = outcome.winner {
             let winner = &cands[winner_idx];
-            let winner_is_incumbent = include_incumbent
-                && (winner.incumbent
-                    || winner
-                        .origin
-                        .as_ref()
-                        .is_some_and(|o| o.session == state.lead.session));
-            if !winner_is_incumbent {
-                let from_name = super::published_pane_name(keep, provider, &state.lead.session);
-                let to_name = winner
+            let winner_is_incumbent = winner.incumbent
+                || winner
                     .origin
                     .as_ref()
-                    .map(|o| super::published_pane_name(keep, o.provider, &o.session))
-                    .unwrap_or_else(|| winner.label.clone());
+                    .is_some_and(|o| o.session == state.lead.session);
+            if !winner_is_incumbent {
+                let from_name = super::published_pane_name(keep, provider, &state.lead.session);
                 let reason = explain_transfer_reason(
                     kind,
                     &from_name,
-                    &to_name,
                     waiting_count,
                     seat_gate_refused || seat_failed,
-                    &state.lead.session,
-                    winner,
                     &outcome,
                 );
                 // A low plan names the next Claude source with room (agy, an API lane) first.
@@ -974,13 +944,7 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
                     return sync_states(keep, &runs, &new_state);
                 }
             }
-        } else if matches!(
-            kind,
-            TriggerKind::T1GoneWaitingWork
-                | TriggerKind::T2QuotaOrSeatFailed
-                | TriggerKind::T3NotEligible
-                | TriggerKind::PickupTimeout
-        ) && state.blocked_since.is_none()
+        } else if state.blocked_since.is_none()
             && (kind != TriggerKind::T1GoneWaitingWork || waiting_work)
         {
             post_blocker(keep, &db, &state, &quota, waiting_count, kind, now)?;
@@ -1062,26 +1026,11 @@ fn display_percent(value: f64) -> String {
     format!("{value:.1}").trim_end_matches(".0").to_owned()
 }
 
-fn unattended_phrase(rejected: &[String]) -> Option<String> {
-    rejected.iter().find_map(|r| {
-        let (word, rest) = r
-            .strip_prefix("unattended for ")
-            .map(|rest| ("unattended", rest))
-            .or_else(|| r.strip_prefix("idle for ").map(|rest| ("idle", rest)))?;
-        let mins = rest.split(" (").next()?.trim();
-        (!mins.is_empty()).then(|| format!("{word} {mins}"))
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
 fn explain_transfer_reason(
     kind: TriggerKind,
     from_name: &str,
-    to_name: &str,
     waiting_count: usize,
     seat_failed: bool,
-    incumbent_session: &str,
-    winner: &election::Candidate,
     outcome: &election::Outcome,
 ) -> String {
     match kind {
@@ -1105,23 +1054,6 @@ fn explain_transfer_reason(
                 format!("{from_name} seat failed ({})", outcome.reason)
             } else {
                 format!("{from_name} low on weekly quota ({})", outcome.reason)
-            }
-        }
-        TriggerKind::T4Challenge => {
-            let unattended = outcome
-                .ranked
-                .iter()
-                .find(|r| r.session.as_deref() == Some(incumbent_session))
-                .and_then(|r| unattended_phrase(&r.rejected));
-            match (winner.inputs.owner_window, unattended) {
-                (true, Some(u)) => {
-                    format!("the owner is typing in {to_name} and {from_name} was {u}")
-                }
-                (false, Some(u)) => format!("{from_name} was {u}"),
-                (true, None) => {
-                    format!("the owner is typing in {to_name} ({})", outcome.reason)
-                }
-                (false, None) => outcome.reason.clone(),
             }
         }
     }

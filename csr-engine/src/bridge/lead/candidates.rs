@@ -325,21 +325,6 @@ pub(in crate::bridge) fn gather_with_lookup(
                 presence.is_some(),
             )
         };
-        // Unlike the ordinary active-turn check, the T4 hold must have a verified
-        // process identity. Reuse the live filter and exclude driver/seat paths.
-        let active_interactive_incumbent = opts.automatic
-            && is_standing_lead
-            && mode == Mode::Interactive
-            && !is_seated_conv
-            && live.is_ok()
-            && !between_turns_with_driver
-            && active.contains(&row.session)
-            && standing_view.as_ref().is_some_and(|v| {
-                v.origin.session == origin.session
-                    && v.origin.provider == origin.provider
-                    && v.standing == Standing::Live
-                    && v.mode == Mode::Interactive
-            });
 
         let proc_chain = row.agent_pid.map(scope::ancestor_chain).unwrap_or_default();
         let last_active = turn_times
@@ -476,7 +461,6 @@ pub(in crate::bridge) fn gather_with_lookup(
             },
             incumbent: is_standing_lead,
             incumbent_age_secs,
-            active_interactive_incumbent,
         });
     }
 
@@ -630,7 +614,6 @@ pub(in crate::bridge) fn gather_with_lookup(
                 },
                 incumbent: is_standing_lead,
                 incumbent_age_secs,
-                active_interactive_incumbent: false,
             });
         }
     }

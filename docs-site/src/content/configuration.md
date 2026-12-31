@@ -172,7 +172,7 @@ Anthropic API workers resolve credentials separately from Claude Code. `companio
 | Variable | What to set |
 |---|---|
 | `CSR_BRIDGE_INDEPENDENT` | Use `1` so this window joins the room and never takes the lead. |
-| `CSR_NO_FACTORY_LEAD_HOLD` | Use `1` to opt out of keeping a lead eligible while its launched workers are alive. |
+| `CSR_NO_FACTORY_LEAD_HOLD` | No longer moves the seat: a live lead keeps it, with or without live workers. |
 | `CSR_NO_CODEX_PANE_BINDING` | Use `1` to disable Codex pane binding. This can prevent a directed wake. |
 | `CSR_NO_PANE`, `CSR_PANE_HERDR_EVENTS` | Use `1` for the first to suppress automatic panes in Codex and agy. Use `0` for the second to stop subscribing to herdr events. |
 | `CSR_PANE_NO_SLEEP`, `CSR_PANE_IDLE_MINS` | Use `1` to keep a pane awake, or set its idle timeout in minutes. |

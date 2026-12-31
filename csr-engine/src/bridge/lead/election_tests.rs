@@ -51,7 +51,6 @@ fn session_candidate(
         inputs,
         incumbent: false,
         incumbent_age_secs: None,
-        active_interactive_incumbent: false,
     }
 }
 
@@ -73,7 +72,6 @@ fn seat_candidate(
         inputs,
         incumbent: false,
         incumbent_age_secs: None,
-        active_interactive_incumbent: false,
     }
 }
 
@@ -666,7 +664,7 @@ fn hard_filters_each_remove_candidate_and_log_reason() {
 }
 
 #[test]
-fn t4_hold_preserves_other_hard_rejections_and_ordinary_elections() {
+fn a_standing_lead_is_held_unless_its_model_or_week_rules_it_out() {
     let policy = Policy::default();
     let mut incumbent = session_candidate(
         "Incumbent",
@@ -677,7 +675,6 @@ fn t4_hold_preserves_other_hard_rejections_and_ordinary_elections() {
     );
     incumbent.incumbent = true;
     incumbent.incumbent_age_secs = Some(901.);
-    incumbent.active_interactive_incumbent = true;
     let challenger = session_candidate(
         "Challenger",
         Provider::Claude,
@@ -687,36 +684,35 @@ fn t4_hold_preserves_other_hard_rejections_and_ordinary_elections() {
     );
     let ordinary = elect(&[incumbent.clone(), challenger.clone()], &policy, 1);
     assert_eq!(ordinary.winner, Some(1));
-    let held = elect_challenge(&[incumbent.clone(), challenger.clone()], &policy, 1, 5.);
+    let held = elect_with_standing_lead(&[incumbent.clone(), challenger.clone()], &policy, 1, 5.);
     assert_eq!(held.winner, Some(0));
-    assert!(held.held_by_active_turn);
+    assert!(held.held_by_live_lead);
     assert!(held.ranked[0].scores.is_none());
     assert_eq!(held.ranked[1], ordinary.ranked[0]);
 
+    // None of these is a reason to replace a lead that stands.
+    let mut low_five_hour = incumbent.clone();
+    low_five_hour.inputs.quota_5h_left_pct = Some(9.);
+    let mut unattended = incumbent.clone();
+    unattended.filters.can_turn = Err("unattended for 60 min (limit 30 min)".into());
+    let mut headless = incumbent.clone();
+    headless.mode = Mode::Headless;
+    for candidate in [low_five_hour, unattended, headless] {
+        let candidates = [candidate, challenger.clone()];
+        let held = elect_with_standing_lead(&candidates, &policy, 1, 5.);
+        assert_eq!(held.winner, Some(0));
+        assert!(held.held_by_live_lead);
+        assert!(held.reason.contains("a live lead keeps its seat"));
+        assert!(held.ranked[0].rejected.is_empty());
+    }
+
     let mut cases = Vec::new();
-    for left in [f64::NAN, f64::INFINITY, 9.0, 10.0, 14.0, 101.0] {
+    for left in [f64::NAN, 9.0, 10.0, 14.0] {
         let mut candidate = incumbent.clone();
         candidate.inputs.quota_left_pct = Some(left);
         cases.push(candidate);
     }
-    for left in [f64::NAN, 9.0, 101.0] {
-        let mut candidate = incumbent.clone();
-        candidate.inputs.quota_5h_left_pct = Some(left);
-        cases.push(candidate);
-    }
     for filters in [
-        Filters {
-            live: Err("dead".into()),
-            ..Filters::ok()
-        },
-        Filters {
-            can_turn: Err("unattended".into()),
-            ..Filters::ok()
-        },
-        Filters {
-            can_command: Err("worker".into()),
-            ..Filters::ok()
-        },
         Filters {
             model: Err("model".into()),
             ..Filters::ok()
@@ -730,20 +726,11 @@ fn t4_hold_preserves_other_hard_rejections_and_ordinary_elections() {
         candidate.filters = filters;
         cases.push(candidate);
     }
-    let mut idle = incumbent.clone();
-    idle.active_interactive_incumbent = false;
-    cases.push(idle);
-    let mut headless = incumbent.clone();
-    headless.mode = Mode::Headless;
-    cases.push(headless);
-    let mut seat = incumbent.clone();
-    seat.seat_lane = Some("seat".into());
-    cases.push(seat);
     for candidate in cases {
         let candidates = [candidate, challenger.clone()];
         let ordinary = elect(&candidates, &policy, 1);
-        let challenged = elect_challenge(&candidates, &policy, 1, 5.);
-        assert!(!challenged.held_by_active_turn);
+        let challenged = elect_with_standing_lead(&candidates, &policy, 1, 5.);
+        assert!(!challenged.held_by_live_lead);
         assert_eq!(challenged.winner, ordinary.winner);
         assert_eq!(challenged.reason, ordinary.reason);
         assert_eq!(challenged.ranked[1].rejected, ordinary.ranked[1].rejected);
@@ -752,26 +739,18 @@ fn t4_hold_preserves_other_hard_rejections_and_ordinary_elections() {
     let mut disabled = policy.clone();
     disabled.election.challenge = false;
     let candidates = [incumbent.clone(), challenger.clone()];
-    let held = elect_challenge(&candidates, &disabled, 1, 5.);
+    let held = elect_with_standing_lead(&candidates, &disabled, 1, 5.);
     assert_eq!(held.winner, Some(0));
-    assert!(held.held_by_active_turn);
+    assert!(held.held_by_live_lead);
     incumbent.incumbent_age_secs = Some(899.);
     let candidates = [incumbent.clone(), challenger.clone()];
-    let held = elect_challenge(&candidates, &policy, 1, 5.);
+    let held = elect_with_standing_lead(&candidates, &policy, 1, 5.);
     assert_eq!(held.winner, Some(0));
-    assert!(held.held_by_active_turn);
-
-    // With no known weekly reading, the existing unknown-quota scoring stays intact.
-    incumbent.incumbent_age_secs = Some(901.);
-    let alone = [incumbent];
-    assert_eq!(
-        elect_challenge(&alone, &policy, 1, 5.),
-        elect(&alone, &policy, 1)
-    );
+    assert!(held.held_by_live_lead);
 }
 
 #[test]
-fn t4_healthy_hold_preserves_scores_and_existing_policy_holds() {
+fn a_held_lead_keeps_its_scores_and_the_margin_ends_the_hold() {
     let policy = Policy::default();
     let mut incumbent = session_candidate(
         "Codex Astra",
@@ -782,7 +761,6 @@ fn t4_healthy_hold_preserves_scores_and_existing_policy_holds() {
     );
     incumbent.incumbent = true;
     incumbent.incumbent_age_secs = Some(901.);
-    incumbent.active_interactive_incumbent = true;
     let mut inputs = base_inputs(Some(89.), 15.);
     inputs.owner_window = true;
     let challenger = session_candidate(
@@ -795,46 +773,25 @@ fn t4_healthy_hold_preserves_scores_and_existing_policy_holds() {
     let candidates = [incumbent.clone(), challenger.clone()];
     let ranked = elect(&candidates, &policy, 1);
     assert_eq!(ranked.winner, Some(1));
-    let held = elect_challenge(&candidates, &policy, 1, 5.);
+    let held = elect_with_standing_lead(&candidates, &policy, 1, 5.);
     assert_eq!(held.winner, Some(0));
-    assert!(held.held_by_active_turn);
+    assert!(held.held_by_live_lead);
     assert_eq!(held.ranked[0], ranked.ranked[1]);
     assert_eq!(held.ranked[1], ranked.ranked[0]);
     assert_eq!(
-        serde_json::to_value(&held).unwrap()["held_by_active_turn"],
+        serde_json::to_value(&held).unwrap()["held_by_live_lead"],
         true
     );
     assert!(serde_json::to_value(&ranked)
         .unwrap()
-        .get("held_by_active_turn")
+        .get("held_by_live_lead")
         .is_none());
 
-    let mut disabled = policy.clone();
-    disabled.election.challenge = false;
-    assert_eq!(
-        elect_challenge(&candidates, &disabled, 1, 5.),
-        elect(&candidates, &disabled, 1)
-    );
-    incumbent.incumbent_age_secs = Some(899.);
-    let candidates = [incumbent.clone(), challenger.clone()];
-    assert_eq!(
-        elect_challenge(&candidates, &policy, 1, 5.),
-        elect(&candidates, &policy, 1)
-    );
-
-    incumbent.incumbent_age_secs = Some(901.);
     incumbent.inputs.quota_left_pct = Some(15.);
-    let candidates = [incumbent.clone(), challenger.clone()];
-    assert!(elect_challenge(&candidates, &policy, 1, 5.).held_by_active_turn);
-    assert_eq!(
-        elect_challenge(&candidates, &policy, 1, 6.),
-        elect(&candidates, &policy, 1)
-    );
-
-    incumbent.inputs.quota_left_pct = Some(99.);
     let candidates = [incumbent, challenger];
+    assert!(elect_with_standing_lead(&candidates, &policy, 1, 5.).held_by_live_lead);
     assert_eq!(
-        elect_challenge(&candidates, &policy, 1, 5.),
+        elect_with_standing_lead(&candidates, &policy, 1, 6.),
         elect(&candidates, &policy, 1)
     );
 }
