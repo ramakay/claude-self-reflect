@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Bridge
 
 - **Notes for you come first.** `csr_bridge_pull` without a cursor or filter starts with unread notes addressed to your session, newest first, on at most half of the page. `csr-engine companion bridge pull` does the same. Paging by sequence is unchanged.
+- **A live lead keeps its seat.** Typing in another window, a quiet lead window or a higher score moved the seat before. Now it moves when you hand it over or take it, when the lead is gone with work waiting, when its model cannot lead, or when its week is nearly used up. `election.challenge` and `election.pickup_secs` in an existing file still load and do nothing.
 
 ### Compaction
 
