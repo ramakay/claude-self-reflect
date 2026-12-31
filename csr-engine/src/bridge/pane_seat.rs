@@ -36,7 +36,6 @@ mod lead_presence;
 #[cfg(test)]
 pub(super) use lead_presence::confirmed_gone;
 pub(super) use lead_presence::confirmed_gone_at;
-#[cfg(feature = "rune-native")]
 #[path = "pane_seat/duck_ready.rs"]
 pub(crate) mod duck_ready;
 pub(super) use codex_writer::local_writer_is_open_at;
@@ -47,6 +46,12 @@ const CSR_LABEL: &str = "CSR";
 const HERDR_READ: Duration = Duration::from_millis(800);
 /// Total herdr budget across all sockets for one Codex hook invocation (N1).
 pub(crate) const HOOK_HERDR_BUDGET: Duration = Duration::from_millis(1500);
+
+#[cfg(test)]
+pub(crate) const EMPTY_PROMPT: &str = "────────────────────\n❯ \n────────────────────\n";
+#[cfg(test)]
+pub(crate) const AGY_EMPTY_PROMPT: &str =
+    "────────────────────\n>\n────────────────────\n? for shortcuts   auto · Orchestrator";
 
 /// A herdr pane an agent sits in, and the herdr server socket that owns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +71,9 @@ pub(crate) enum HerdrOutput {
 
 /// What the seat finder needs from herdr and the hook's environment.
 pub(crate) trait Herdr {
+    fn codex(&self) -> &dyn super::native_wake::Codex {
+        &super::native_wake::NoQueue
+    }
     /// A variable of the hook process's own environment (`HERDR_PANE_ID`, `HERDR_SOCKET_PATH`).
     fn env(&self, name: &str) -> Option<String>;
     /// herdr server sockets on this machine: `~/.config/herdr/sessions/*/herdr.sock`.
@@ -358,14 +366,25 @@ pub(crate) fn bind_codex_session_from_herdr(
     }
 }
 
-/// The database is the mailbox. Herdr gets only a pointer, once, after confirming a unique
-/// native agent identity and rechecking the pane. Its submission result is not a CSR receipt.
+/// The database is the mailbox. A wake submits only a pointer, once, to a verified idle agent.
+/// Submission is not a CSR receipt.
 pub(crate) fn wake_addressed(
     keep: &Path,
     db: &BridgeStore,
     sent: &PublishOutcome,
     herdr: &dyn Herdr,
     now: f64,
+) -> &'static str {
+    wake_addressed_with_mode(keep, db, sent, herdr, now, false)
+}
+
+pub(crate) fn wake_addressed_with_mode(
+    keep: &Path,
+    db: &BridgeStore,
+    sent: &PublishOutcome,
+    herdr: &dyn Herdr,
+    now: f64,
+    automatic: bool,
 ) -> &'static str {
     use rusqlite::{params, OptionalExtension};
 
@@ -375,7 +394,10 @@ pub(crate) fn wake_addressed(
     let Some(session) = sent.item.to.as_deref() else {
         return "requires_address";
     };
-    if sent.item.data["to_agent"].is_string() || sent.item.kind.is_stream_only() {
+    if sent.item.data.get("to_agent").is_some()
+        || sent.item.kind.is_stream_only()
+        || session == sent.item.origin.session
+    {
         return "no_verified_target";
     }
     let pending_provider = || {
@@ -384,11 +406,21 @@ pub(crate) fn wake_addressed(
                 .query_row(
                     "SELECT s.provider FROM bridge_sessions s
              LEFT JOIN bridge_inbox b ON b.recipient = s.session AND b.item_id = ?3
+             JOIN bridge_items i ON i.id = ?3
              WHERE s.session = ?1 AND s.room = ?2
                AND (s.muted_until IS NULL OR s.muted_until <= ?4)
-               AND ((s.left_at IS NULL AND b.state = 'pending')
-                 OR (s.left_at IS NOT NULL AND s.reaped = 1 AND b.item_id IS NULL))",
-                    params![session, sent.item.room, sent.item.id, now],
+               AND i.expires_at > ?4
+               AND ((s.left_at IS NULL AND b.state = 'pending'
+                     AND (s.agent_pid IS NOT NULL OR s.last_seen >= ?5))
+                 OR (NOT ?6 AND s.left_at IS NOT NULL AND s.reaped = 1 AND b.item_id IS NULL))",
+                    params![
+                        session,
+                        sent.item.room,
+                        sent.item.id,
+                        now,
+                        now - super::store::PIDLESS_IDLE_SECS,
+                        automatic
+                    ],
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?)
@@ -404,6 +436,19 @@ pub(crate) fn wake_addressed(
     if !super::scope::is_provider_enabled(keep, provider) {
         return "wake_unavailable";
     }
+    if provider == Provider::Codex {
+        if let Some(result) =
+            super::native_wake::submit(keep, db, sent, session, herdr.codex(), now, automatic)
+        {
+            return result;
+        }
+    }
+
+    let claim = if automatic {
+        super::herdr_wake::Claim::Automatic
+    } else {
+        super::herdr_wake::Claim::ManualHerdr
+    };
 
     let sockets = all_herdr_sockets(herdr, None);
     let mut found = None;
@@ -478,6 +523,17 @@ pub(crate) fn wake_addressed(
             if !idle_agent(target) {
                 return "target_not_idle";
             }
+            if let Err(reason) = duck_ready::require_empty(
+                db,
+                session,
+                provider,
+                herdr,
+                &binding.socket,
+                &binding.pane_id,
+                &binding.terminal_id,
+            ) {
+                return reason;
+            }
             let Some(second) = agent_result_before(
                 herdr,
                 &binding.socket,
@@ -507,10 +563,11 @@ pub(crate) fn wake_addressed(
             if Instant::now() >= deadline {
                 return "no_verified_target";
             }
-            let Ok(Some(prompt)) = super::herdr_wake::register(db, sent, session, provider, now)
-            else {
-                return "wake_provenance_unavailable";
-            };
+            let prompt =
+                match super::herdr_wake::register(keep, db, sent, session, provider, now, claim) {
+                    Ok(prompt) => prompt,
+                    Err(reason) => return reason,
+                };
             return if agent_result_before(
                 herdr,
                 &binding.socket,
@@ -550,6 +607,11 @@ pub(crate) fn wake_addressed(
     let same_target = |a: &Value| {
         native_agent(a, provider, session) && a["pane_id"] == pane && a["terminal_id"] == terminal
     };
+    if let Err(reason) =
+        duck_ready::require_empty(db, session, provider, herdr, &socket, pane, terminal)
+    {
+        return reason;
+    }
     if !agent_result(herdr, &socket, &["agent", "get", pane])
         .is_some_and(|r| same_target(&r["agent"]) && idle_agent(&r["agent"]))
     {
@@ -558,8 +620,9 @@ pub(crate) fn wake_addressed(
     if pending_provider() != Some(provider) {
         return "no_pending_delivery";
     }
-    let Ok(Some(prompt)) = super::herdr_wake::register(db, sent, session, provider, now) else {
-        return "wake_provenance_unavailable";
+    let prompt = match super::herdr_wake::register(keep, db, sent, session, provider, now, claim) {
+        Ok(prompt) => prompt,
+        Err(reason) => return reason,
     };
     if agent_result(herdr, &socket, &["agent", "prompt", pane, &prompt])
         .is_some_and(|r| r["type"] == "agent_prompted" && same_target(&r["agent"]))
@@ -685,6 +748,10 @@ fn classify_herdr_output(out: &std::process::Output) -> HerdrOutput {
 }
 
 impl Herdr for RealHerdr {
+    #[cfg(not(test))]
+    fn codex(&self) -> &dyn super::native_wake::Codex {
+        &super::native_wake::RealCodex
+    }
     fn env(&self, name: &str) -> Option<String> {
         std::env::var(name).ok().filter(|v| !v.is_empty())
     }

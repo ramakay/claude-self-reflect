@@ -86,6 +86,17 @@ impl Herdr for Fake {
         self.asked.lock().unwrap().push(args.join(" "));
         let panes = self.panes.get(socket)?;
         match args {
+            ["agent", "read", id, ..] => {
+                let found = panes.iter().find(|p| p["pane_id"] == *id)?;
+                Some(
+                    if found["agent"] == "agy" {
+                        AGY_EMPTY_PROMPT
+                    } else {
+                        EMPTY_PROMPT
+                    }
+                    .into(),
+                )
+            }
             ["agent", "list", ..] => {
                 let agents: Vec<_> = panes.iter().filter(|p| p.get("agent").is_some()).collect();
                 Some(json!({"id": "cli:agent:list", "result": {"agents": agents, "type": "agent_list"}}).to_string())
@@ -375,11 +386,23 @@ fn addressed_wake_needs_one_native_idle_session_and_submits_only_the_item_pointe
     );
 
     crate::bridge::codex::host::end_session(&db, dir.path(), "target", 105.).unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bridge_sessions SET agent_pid = ?1, agent_started_at = -1 WHERE session = 'target'",
+            [std::process::id()],
+        )?;
+        Ok(())
+    }).unwrap();
     let mut resume_request = request;
     resume_request.event_key = "herdr-after-exit".into();
     resume_request.observed_at = 106.;
     let after_exit = db.publish(resume_request.clone(), None).unwrap();
     assert_eq!(after_exit.recipients, 0);
+    assert_eq!(
+        wake_addressed_with_mode(dir.path(), &db, &after_exit, &herdr, 106., true),
+        "no_active_pending_delivery",
+        "an automatic wake requires a live session with a pending inbox row"
+    );
     assert_eq!(
         wake_addressed(dir.path(), &db, &after_exit, &herdr, 106.),
         "submitted",

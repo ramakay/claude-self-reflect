@@ -1,7 +1,7 @@
-//! Whether a session's own window can take a dream now. Read-only: it looks, it types nothing.
+//! Whether a session's own window can take a wake now. Read-only: it looks, it types nothing.
 //!
-//! [`super::wake_addressed`] checks the window again before it submits. What it cannot see is a
-//! draft: `herdr agent prompt` appends to what stands in the prompt and submits both (measured
+//! [`super::wake_addressed`] checks the window again before it submits. A draft needs a separate
+//! read: `herdr agent prompt` appends to what stands in the prompt and submits both (measured
 //! with herdr 0.9.5, Claude Code 2.1.358 and Codex 0.180.0). So the prompt is read here, and only
 //! one that is seen to be empty counts. A window the person's cursor is in never counts: nothing
 //! can be typed between this look and the submission unless the cursor goes there first, and the
@@ -30,6 +30,7 @@ pub(crate) enum Ready {
 const FOOT: &str = "24";
 
 /// Whether a herdr holds this session, or may: one that runs and does not answer counts as yes.
+#[cfg(feature = "rune-native")]
 pub(crate) fn may_hold(herdr: &dyn Herdr, session: &str, provider: Provider) -> bool {
     let deadline = Instant::now() + Duration::from_millis(400);
     all_herdr_sockets(herdr, None).into_iter().any(|socket| {
@@ -44,17 +45,39 @@ pub(crate) fn may_hold(herdr: &dyn Herdr, session: &str, provider: Provider) -> 
     })
 }
 
+pub(super) fn require_empty(
+    db: &BridgeStore,
+    session: &str,
+    provider: Provider,
+    herdr: &dyn Herdr,
+    socket: &Path,
+    pane: &str,
+    terminal: &str,
+) -> Result<(), &'static str> {
+    match ready(db, session, provider, herdr, Some((socket, pane, terminal))) {
+        Ready::Yes => Ok(()),
+        Ready::Draft => Err("target_has_draft"),
+        Ready::Unread => Err("target_prompt_unread"),
+        Ready::Focused => Err("target_focused"),
+        Ready::Working | Ready::Question => Err("target_not_idle"),
+        Ready::NoWindow => Err("no_verified_target"),
+    }
+}
+
 pub(crate) fn ready(
     db: &BridgeStore,
     session: &str,
     provider: Provider,
     herdr: &dyn Herdr,
+    expected: Option<(&Path, &str, &str)>,
 ) -> Ready {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut found: Vec<(PathBuf, Value)> = Vec::new();
-    for socket in all_herdr_sockets(herdr, None) {
-        let AgentListRead::Agents(agents) = agent_list_before(herdr, &socket, deadline) else {
-            continue;
+    for socket in all_herdr_sockets(herdr, expected.map(|(socket, _, _)| socket)) {
+        let agents = match agent_list_before(herdr, &socket, deadline) {
+            AgentListRead::Agents(agents) => agents,
+            AgentListRead::ServerNotRunning => continue,
+            AgentListRead::Failed => return Ready::Unread,
         };
         let own = agents
             .into_iter()
@@ -64,6 +87,11 @@ pub(crate) fn ready(
     let [(socket, agent)] = found.as_slice() else {
         return Ready::NoWindow;
     };
+    if expected.is_some_and(|(sock, pane, terminal)| {
+        socket != sock || agent["pane_id"] != pane || agent["terminal_id"] != terminal
+    }) {
+        return Ready::NoWindow;
+    }
     if provider == Provider::Codex && !codex_pane_binding_disabled(herdr) {
         // The wake refuses a window that is not the one this session was bound to.
         if let Some(binding) = pane_binding::get(db, session).ok().flatten() {
@@ -89,7 +117,7 @@ pub(crate) fn ready(
         "agent", "read", pane, "--source", "visible", "--lines", FOOT, "--ansi",
     ];
     match herdr.run_with_timeout(socket, &read, left) {
-        Some(screen) => match prompt(&screen) {
+        Some(screen) => match prompt(&screen, provider) {
             Prompt::Empty => Ready::Yes,
             Prompt::Draft => Ready::Draft,
             Prompt::Unknown => Ready::Unread,
@@ -158,7 +186,7 @@ fn cells(row: &str, look: &mut Look) -> Vec<(char, Look)> {
 
 /// What the prompt holds: the rows between the screen's last two rules, the first of which starts
 /// with the prompt's mark. A dialog, a menu or a layout this does not know has no such box.
-pub(crate) fn prompt(screen: &str) -> Prompt {
+pub(crate) fn prompt(screen: &str, provider: Provider) -> Prompt {
     let mut look = Look::default();
     let rows: Vec<Vec<(char, Look)>> = screen
         .lines()
@@ -180,7 +208,8 @@ pub(crate) fn prompt(screen: &str) -> Prompt {
     let Some(mark) = first.iter().position(|(c, _)| !c.is_whitespace()) else {
         return Prompt::Unknown;
     };
-    if !matches!(first[mark].0, '❯' | '›') {
+    let agy_mark = provider == Provider::Agy && first[mark].0 == '>';
+    if !agy_mark && !matches!(first[mark].0, '❯' | '›') {
         return Prompt::Unknown;
     }
     let words: Vec<(char, Look)> = first[mark + 1..]
@@ -189,6 +218,14 @@ pub(crate) fn prompt(screen: &str) -> Prompt {
         .copied()
         .filter(|(c, _)| !c.is_whitespace())
         .collect();
+    // agy has a bare prompt, without a dim placeholder.
+    if agy_mark {
+        return if words.is_empty() {
+            Prompt::Empty
+        } else {
+            Prompt::Draft
+        };
+    }
     // The hint in an empty prompt is dim; the cursor stands on its first letter.
     let hint = match words.as_slice() {
         [(_, first), rest @ ..] if first.inverse && !rest.is_empty() => rest,

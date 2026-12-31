@@ -800,7 +800,7 @@ fn sent_today(db: &BridgeStore, room: &str, now: f64) -> anyhow::Result<Vec<f64>
 fn ready(db: &BridgeStore, peer: &SessionRecord, herdr: &dyn Herdr) -> Result<(), Wait> {
     use duck_ready::Ready;
     Err(
-        match duck_ready::ready(db, &peer.session, peer.provider, herdr) {
+        match duck_ready::ready(db, &peer.session, peer.provider, herdr, None) {
             Ready::Yes => return Ok(()),
             Ready::Working => Wait::Working,
             Ready::Question => Wait::Question,

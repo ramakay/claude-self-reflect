@@ -1141,6 +1141,10 @@ fn the_socket_speaks_to_the_owning_server_and_asks_state_last() {
             let result = match method {
                 "initialize" => json!({ "codexHome": served }),
                 "thread/turns/list" => json!({"data": [{"id": "t2", "status": "completed"}]}),
+                "thread/loaded/list" => json!({"data": [THREAD, "busy"]}),
+                "thread/read" if request["params"]["threadId"] == "busy" => {
+                    json!({"thread": {"status": {"type": "active"}}})
+                }
                 "thread/read" => json!({"thread": {"status": {"type": "idle"}}}),
                 _ => json!({}),
             };
@@ -1154,6 +1158,9 @@ fn the_socket_speaks_to_the_owning_server_and_asks_state_last() {
         asked
     });
     let mut socket = Socket::open(&home).unwrap();
+    assert!(!socket.wakeable_thread("closed").unwrap());
+    assert!(!socket.wakeable_thread("busy").unwrap());
+    assert!(socket.wakeable_thread(THREAD).unwrap());
     assert_eq!(
         socket
             .compact_if_idle(THREAD, Some("t1"), &|| false)

@@ -1,6 +1,6 @@
-//! Short-lived provenance for exact CSR prompts sent through Herdr.
+//! Once-only claims and short-lived turn provenance for exact CSR wake prompts.
 
-use rusqlite::params;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use super::{
     item::Origin,
@@ -11,9 +11,28 @@ const PREFIX: &str = "CSR bridge item ";
 const SUFFIX: &str = " is pending. Pull it by ID.";
 const MAX_AGE: f64 = 120.;
 
+pub(super) fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
+    // Item retention can delete the provenance row before the hour is over.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS bridge_auto_wake_times (
+             item_id TEXT PRIMARY KEY, recipient TEXT NOT NULL, sent_at REAL NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_bridge_auto_wake_recipient
+             ON bridge_auto_wake_times(recipient, sent_at);",
+    )?;
+    Ok(())
+}
+
 pub(super) enum Observation<'a> {
     Hook(Option<&'a str>),
     Rollout(&'a str),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Claim {
+    Automatic,
+    ManualHerdr,
+    ManualQueue,
 }
 
 pub(super) fn wake_id(text: &str) -> Option<&str> {
@@ -27,26 +46,91 @@ pub(super) fn wake_id(text: &str) -> Option<&str> {
 }
 
 pub(super) fn register(
+    keep: &std::path::Path,
     db: &BridgeStore,
     sent: &PublishOutcome,
     recipient: &str,
     provider: super::item::Provider,
     now: f64,
-) -> anyhow::Result<Option<String>> {
+    claim: Claim,
+) -> Result<String, &'static str> {
+    let automatic = matches!(claim, Claim::Automatic);
+    let allow_reaped = matches!(claim, Claim::ManualHerdr);
+    if !super::scope::is_provider_enabled(keep, provider) {
+        return Err("wake_unavailable");
+    }
+    if automatic && !super::wake_setting::enabled(keep) {
+        return Err("auto_wake_off");
+    }
     db.with_conn(|conn| {
-        let wrote = conn.execute(
-            "INSERT OR IGNORE INTO bridge_herdr_wakes (item_id, room, recipient, provider, sent_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let claimed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bridge_herdr_wakes WHERE item_id = ?1)",
+            [&sent.item.id], |r| r.get(0),
+        )?;
+        if claimed {
+            return Ok(Err("already_woken"));
+        }
+        if automatic {
+            tx.execute("DELETE FROM bridge_auto_wake_times WHERE sent_at <= ?1", [now - 3600.])?;
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM bridge_auto_wake_times WHERE recipient = ?1",
+                [recipient], |r| r.get(0),
+            )?;
+            if count >= 6 {
+                return Ok(Err("hourly_wake_limit"));
+            }
+        }
+        let process = tx.query_row(
+            "SELECT agent_pid, agent_started_at, left_at, reaped FROM bridge_sessions WHERE session = ?1",
+            [recipient],
+            |r| Ok((r.get::<_, Option<u32>>(0)?, r.get::<_, Option<i64>>(1)?,
+                r.get::<_, Option<f64>>(2)?, r.get::<_, bool>(3)?)),
+        ).optional()?;
+        if process.is_some_and(|(pid, start, left, reaped)| {
+            !(allow_reaped && left.is_some() && reaped)
+                && pid.is_some_and(|pid| !super::scope::is_agent_process_alive(pid, start))
+        }) {
+            return Ok(Err("no_active_pending_delivery"));
+        }
+        let wrote = tx.execute(
+            "INSERT INTO bridge_herdr_wakes (item_id, room, recipient, provider, sent_at)
+             SELECT ?1, ?2, ?3, ?4, ?5
+             WHERE EXISTS (
+                 SELECT 1 FROM bridge_sessions s
+                 LEFT JOIN bridge_inbox b ON b.recipient = s.session AND b.item_id = ?1
+                 JOIN bridge_items i ON i.id = ?1
+                 WHERE s.session = ?3 AND s.room = ?2 AND s.provider = ?4
+                   AND (s.muted_until IS NULL OR s.muted_until <= ?5)
+                   AND i.expires_at > ?5
+                   AND ((s.left_at IS NULL AND b.state = 'pending'
+                         AND (s.agent_pid IS NOT NULL OR s.last_seen >= ?6))
+                     OR (?7 AND s.left_at IS NOT NULL AND s.reaped = 1 AND b.item_id IS NULL))
+             )",
             params![
                 sent.item.id,
                 sent.item.room,
                 recipient,
                 provider.as_str(),
-                now
+                now,
+                now - super::store::PIDLESS_IDLE_SECS,
+                allow_reaped
             ],
         )?;
-        Ok((wrote == 1).then(|| format!("{PREFIX}{}{SUFFIX}", sent.item.id)))
+        if wrote == 1 && automatic {
+            tx.execute(
+                "INSERT INTO bridge_auto_wake_times (item_id, recipient, sent_at) VALUES (?1, ?2, ?3)",
+                params![sent.item.id, recipient, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(if wrote == 1 {
+            Ok(format!("{PREFIX}{}{SUFFIX}", sent.item.id))
+        } else {
+            Err("no_pending_idle_delivery")
+        })
     })
+    .unwrap_or(Err("wake_provenance_unavailable"))
 }
 
 /// One registered wake belongs to one turn. The Codex tail and hook can observe it in either

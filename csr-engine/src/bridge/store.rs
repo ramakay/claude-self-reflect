@@ -481,6 +481,7 @@ impl BridgeStore {
         conn.busy_timeout(busy)?;
         enable_wal(&conn, busy)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        super::herdr_wake::migrate(&mut conn)?;
         conn.execute_batch(turns::SCHEMA_SQL)?;
         conn.execute_batch(turn_tools::SCHEMA_SQL)?;
         conn.execute_batch(agents::SCHEMA_SQL)?;

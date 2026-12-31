@@ -37,6 +37,7 @@ impl Herdr for Herd {
             "pane_id":"w1:p1","terminal_id":"term1",
             "agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":SESSION}});
         let result = match args {
+            ["agent", "read", ..] => return Some(crate::bridge::pane_seat::EMPTY_PROMPT.into()),
             ["agent", "list"] => json!({"agents":[agent],"type":"agent_list"}),
             ["agent", "get", _] => json!({"agent":agent,"type":"agent_info"}),
             ["agent", "prompt", _, text] => {

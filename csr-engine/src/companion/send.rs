@@ -71,7 +71,7 @@ pub(super) fn dream_prompt_ready(
         "agent", "read", agent, "--source", "visible", "--lines", "24", "--ansi",
     ])
     .ok_or("Prompt cannot be read")?;
-    match prompt(&screen) {
+    match prompt(&screen, provider) {
         Prompt::Empty => Ok(()),
         Prompt::Draft => Err("You have text in the prompt"),
         Prompt::Unknown => Err("Prompt cannot be read"),

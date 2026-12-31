@@ -35,7 +35,7 @@ pub struct BridgePublishParams {
     pub data: Option<Value>,
     /// Optional target session id to address a specific peer directly
     pub to: Option<String>,
-    /// Only when the owner asks to wake the recipient: submit a pull-by-ID prompt to its verified idle Herdr pane.
+    /// Addressed asks and tasks wake idle peers by default. True requests a wake; false skips it.
     pub wake: Option<bool>,
     /// Optional body text (at most 64 KiB; secrets are redacted fail-closed)
     pub body: Option<String>,
@@ -438,14 +438,15 @@ pub(crate) fn publish_with_tool_use(
         "recipients": outcome.recipients,
         "redacted_secrets": outcome.redacted_secrets,
     });
-    if p.wake == Some(true) {
-        reply["wake"] = json!(crate::bridge::pane_seat::wake_addressed(
-            keep,
-            store,
-            &outcome,
-            &crate::bridge::pane_seat::RealHerdr,
-            now,
-        ));
+    if let Some(wake) = crate::bridge::native_wake::publish_wake(
+        keep,
+        store,
+        &outcome,
+        p.wake,
+        &crate::bridge::native_wake::PUBLISH_HERDR,
+        now,
+    ) {
+        reply["wake"] = json!(wake);
     }
     Ok(reply.to_string())
 }

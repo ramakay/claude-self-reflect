@@ -82,7 +82,9 @@ A note arrives like this:
 
 Only notes from the last 24 hours are pushed.
 
-**Wake an idle agent** only when you ask: add `"wake":true` to an addressed publish. It types a pointer into that agent's idle, unfocused herdr pane. Codex desktop has no terminal to wake. For agy, herdr's agy integration must report the session id.
+**Wake an idle agent.** An ask or task addressed to a live session can start a turn by itself, once per note and up to six automatic wakes per recipient per hour. A busy session receives the note through its usual hooks. Automatic wakes through `codex queue` need Codex's local app-server and use the session ID. Older Codex versions, Claude Code and agy need herdr. An explicitly requested Codex wake can also use herdr when the app-server is unreachable. The pane must be idle, unfocused and have a verified empty prompt. For agy, herdr's agy integration must report the session ID.
+
+The wake sends only a pointer to the note. It spends the recipient's quota. Use `"wake":true` to request a wake explicitly or `"wake":false` to skip it. Turn automatic wakes off with `csr-engine companion bridge wake off` or `CSR_BRIDGE_AUTO_WAKE=0`.
 
 ## What can the recipient see?
 

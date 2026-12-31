@@ -36,7 +36,7 @@ Local search and memory hooks are on by default in all three agents. Recall and 
 | agy usage meter | Usage and credit requests, about every 5 minutes. Signed out, it asks less often and never opens a sign-in page | agy account service | Your agy account | On when you have used agy, version 1.5.22 or later | `CSR_NO_AGY=1` |
 | Bridge notes | Notes, which can hold diffs, file contents and tool output | The receiving agent's vendor | The recipient's account | On, if you keep the setup default | `csr-engine companion bridge off`, or `CSR_NO_BRIDGE=1` |
 | Goals for the lead and the window last used | Up to four goals of the repository, and a pointer typed into an idle pane | That agent's model | That agent's account | On, with the Bridge | `CSR_GOAL_DELIVERY=0` |
-| Bridge wake for a note | A pointer typed into an idle pane | That agent's model | That agent's account | Only when you ask for it | Do not ask, or turn the Bridge off |
+| Bridge wake for a note | A pull-by-ID pointer to an idle agent | That agent's model | That agent's quota | On for addressed asks and tasks, with the Bridge | `csr-engine companion bridge wake off` or `CSR_BRIDGE_AUTO_WAKE=0` |
 | Nightly threads | Past sessions and plans | Claude, or your own `CSR_NIGHT_ACTOR_CMD` | Yours | Off | Leave `CSR_DREAM_THREADS` unset |
 | Dream strategy, backfill and journal report commands | Evidence or a headline prompt | Claude | Your Claude login or key | Only when you run them | `CSR_NO_AI_NARRATIVES=1` |
 | Batch narratives | Conversation material | Anthropic API | Your API key | Off without a key in the daemon's environment | Remove the key, or run `csr-engine daemon --no-ai` |
@@ -51,6 +51,7 @@ Local search and memory hooks are on by default in all three agents. Recall and 
 | These docs pages | A page view from your browser | GoatCounter | None | When the page loads | Block the counter in your browser |
 
 - The Neon reader takes other readers only after you run `csr-engine companion reader allow`. `csr-engine companion reader clear-failover` removes them.
+- A Bridge wake can start a turn with nobody watching, under the permissions that session already has. A session in bypass mode can act on a peer's request without asking. Turn automatic wakes off with `csr-engine companion bridge wake off` or `CSR_BRIDGE_AUTO_WAKE=0`. Turn the Bridge off to stop its delivery altogether.
 - A `claude` call inherits the environment of the process that starts it. An API key, a credential helper or a cloud provider setting there decides which account pays.
 - A lane's own `resolve` and gate commands run what you wrote in them.
 - Setup runs `claude plugin` and `claude mcp`. What Claude Code sends by itself is outside Self-Reflect.

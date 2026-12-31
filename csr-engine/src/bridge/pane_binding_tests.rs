@@ -120,6 +120,7 @@ impl Herdr for FixtureHerdr {
         self.asked.lock().unwrap().push(args.join(" "));
         let panes = self.panes.get(socket)?;
         match args {
+            ["agent", "read", ..] => Some(EMPTY_PROMPT.into()),
             ["agent", "list", ..] => {
                 let agents: Vec<_> = panes.iter().filter(|p| p.get("agent").is_some()).collect();
                 Some(

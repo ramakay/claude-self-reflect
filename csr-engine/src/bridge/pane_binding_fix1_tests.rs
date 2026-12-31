@@ -229,6 +229,7 @@ impl Herdr for Fix1bHerdr {
         }
         let panes = self.panes.get(socket)?;
         match args {
+            ["agent", "read", ..] => Some(EMPTY_PROMPT.into()),
             ["agent", "list", ..] => {
                 if let Some(cb) = self.on_agent_list.lock().unwrap().as_mut() {
                     cb();

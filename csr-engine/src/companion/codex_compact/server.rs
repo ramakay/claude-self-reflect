@@ -121,6 +121,19 @@ fn socket_of(codex_home: &Path) -> Result<PathBuf> {
 }
 
 impl Socket {
+    /// A saved thread can be read after it closes. Only a loaded, idle thread can be woken.
+    pub(crate) fn wakeable_thread(&mut self, thread: &str) -> Result<bool> {
+        let loaded = self.ask("thread/loaded/list", json!({}))?;
+        if !loaded["data"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == thread))
+        {
+            return Ok(false);
+        }
+        let read = self.ask("thread/read", json!({"threadId": thread}))?;
+        Ok(status_of(&read["thread"]) == Status::Idle)
+    }
+
     pub fn open(codex_home: &Path) -> Result<Self> {
         let stream = UnixStream::connect(socket_of(codex_home)?)?;
         stream.set_write_timeout(Some(ANSWER))?;

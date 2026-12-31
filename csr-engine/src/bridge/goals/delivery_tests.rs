@@ -398,6 +398,7 @@ impl Herdr for Fake<'_> {
     fn run(&self, _socket: &Path, args: &[&str]) -> Option<String> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         match args {
+            ["agent", "read", ..] => Some(crate::bridge::pane_seat::EMPTY_PROMPT.into()),
             ["agent", "list"] => {
                 Some(json!({"result":{"agents":[self.agent()],"type":"agent_list"}}).to_string())
             }

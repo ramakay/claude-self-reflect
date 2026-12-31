@@ -124,12 +124,13 @@ Prefix each entry in this section with `csr-engine companion bridge`. For exampl
 | `config check [--repo <path>]` | Validate effective Bridge settings and print their source lines. |
 | `lead elect [--stats] [--json]`, then `lead take [--force]` | Inspect the candidates with `lead elect` and the current lead with `team`. Taking the lead transfers worker routing to your session. Use `--force` to override an active lead only on the owner’s explicit instruction. |
 | `lead say <text>`, `lead wake` | Send an ask to the lead. The headless lead-seat wake entry is disabled. |
+| `wake [on\|off]` | Show or change automatic wakes for addressed asks and tasks. The setting defaults to on. |
 | `codex-compact set <mode>` | Choose for every Codex session: `auto`, `ask` (default), `off`, or `same` to follow Claude Code's choice. [What each one does](#/docs/compaction#ask-auto-or-off). |
 | `codex-compact status --thread <id>`, `now --thread <id>`, `cancel --thread <id>` | Show the state for one Codex session, compact it now when it is idle, or cancel an offer. |
 
 | Message command | Effect |
 |---|---|
-| `publish --kind <kind> --summary <text> [--data <json>] [--to <target>] [--wake]` | Publish from the enrolled caller. An explicitly requested wake targets a verified idle, unfocused pane with a pull-by-ID prompt. |
+| `publish --kind <kind> --summary <text> [--data <json>] [--to <target>] [--wake\|--no-wake]` | Publish from the enrolled caller. Addressed asks and tasks can wake idle peers by default. Request a wake with `--wake`, or skip it with `--no-wake`. |
 | `publish` attachment options | Supply `--body <text>` or `--body-file <file>`. `--body-kind <kind>` accepts `diff`, `file`, `transcript` or `tool_output`. Use `--caused-by <id>`, `--event-key <key>` and `--ttl-secs <n>` for threading, retry identity and expiry. |
 | `pull [--kinds <list>] [--limit <n>] [--since-seq <seq>] [--since <seconds>] [--before <seconds>] [--thread <id>]` | Read the caller's room items. Here `--since` is an inclusive Unix timestamp and `--before` is exclusive. Kinds are comma-separated. |
 | `read <id> [--offset <bytes>]`, `ack <id>...` | Read an item and its body page, or acknowledge items for the caller. |

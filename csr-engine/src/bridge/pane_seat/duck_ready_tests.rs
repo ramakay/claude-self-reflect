@@ -16,7 +16,9 @@ fn an_empty_prompt_is_empty_with_its_cursor_or_its_hint() {
         "\u{1b}[0m\u{1b}[38;2;168;168;168m❯\u{a0}\u{1b}[0m\u{1b}[7mP\u{1b}[0m\u{1b}[2mress up to edit queued messages\u{1b}[0m",
         "\u{1b}[0m\u{1b}[1m›\u{1b}[0m \u{1b}[0m\u{1b}[2mAsk Codex to do anything\u{1b}[0m",
     ] {
-        assert_eq!(prompt(&boxed(row, "  auto mode on")), Prompt::Empty, "{row}");
+        for provider in [Provider::Claude, Provider::Codex] {
+            assert_eq!(prompt(&boxed(row, "  auto mode on"), provider), Prompt::Empty, "{row}");
+        }
     }
 }
 
@@ -34,7 +36,9 @@ fn words_in_the_prompt_are_a_draft_wherever_the_cursor_stands() {
         "❯\u{a0}\u{1b}[38;5;2mgreen words\u{1b}[0m",
         "❯\u{a0}\u{1b}[38;2;2;2;2mdark words\u{1b}[0m",
     ] {
-        assert_eq!(prompt(&boxed(row, "")), Prompt::Draft, "{row}");
+        for provider in [Provider::Claude, Provider::Codex] {
+            assert_eq!(prompt(&boxed(row, ""), provider), Prompt::Draft, "{row}");
+        }
     }
 }
 
@@ -49,6 +53,26 @@ fn a_screen_without_the_prompt_s_box_is_not_read_as_empty() {
         boxed("  1. Yes\n  2. No", "Enter to select"),
         boxed("", ""),
     ] {
-        assert_eq!(prompt(&screen), Prompt::Unknown, "{screen}");
+        for provider in [Provider::Claude, Provider::Codex] {
+            assert_eq!(prompt(&screen, provider), Prompt::Unknown, "{screen}");
+        }
+    }
+}
+
+#[test]
+fn agy_bare_prompt_is_empty_only_for_agy_and_words_are_a_draft() {
+    let empty = boxed(
+        "\u{1b}[38;5;245m>\u{1b}[0m",
+        "? for shortcuts   auto · Orchestrator",
+    );
+    let draft = boxed(
+        "\u{1b}[38;5;245m>\u{1b}[0m half typed",
+        "? for shortcuts   auto · Orchestrator",
+    );
+    assert_eq!(prompt(&empty, Provider::Agy), Prompt::Empty);
+    assert_eq!(prompt(&draft, Provider::Agy), Prompt::Draft);
+    for provider in [Provider::Claude, Provider::Codex] {
+        assert_eq!(prompt(&empty, provider), Prompt::Unknown);
+        assert_eq!(prompt(&draft, provider), Prompt::Unknown);
     }
 }

@@ -58,6 +58,11 @@ pub enum BridgeCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show or change automatic wakes for addressed asks and tasks.
+    Wake {
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+    },
     /// List every session in this folder's room: name, vendor, role, context, state and id.
     /// Read-only; run it instead of asking peers to broadcast who they are.
     Team {
@@ -218,6 +223,13 @@ pub fn run(args: &BridgeArgs) -> Result<()> {
             Ok(())
         }
         BridgeCmd::Status { cwd, json: as_json } => run_status(&keep, cwd.as_deref(), *as_json),
+        BridgeCmd::Wake { state } => {
+            if let Some(state) = state {
+                super::wake_setting::write(&keep, state == "on")?;
+            }
+            println!("{}", super::wake_setting::line(&keep));
+            Ok(())
+        }
         BridgeCmd::Team {
             cwd,
             session,
@@ -344,10 +356,12 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
             if as_json {
                 println!(
                     "{}",
-                    json!({"state":"blocked","blocker":message,"file":marker})
+                    json!({"state":"blocked","blocker":message,"file":marker,
+                        "auto_wake":super::wake_setting::enabled(keep)})
                 );
             } else {
                 println!("BLOCKER: {message}. See {}", marker.display());
+                println!("{}", super::wake_setting::line(keep));
             }
             return Ok(());
         }
@@ -466,6 +480,7 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
             "enabled": enabled,
             "consent": consent,
             "kill_switched": kill_switched,
+            "auto_wake": super::wake_setting::enabled(keep),
             "vendors": vendors.iter().map(|v| v.as_str()).collect::<Vec<_>>(),
             "room": room.as_ref().map(|(r, _)| r),
             "worktree": room.as_ref().map(|(_, w)| w),
@@ -493,6 +508,7 @@ fn run_status(keep: &std::path::Path, cwd: Option<&std::path::Path>, as_json: bo
             if enabled { "on" } else { "off" },
             if kill_switched { "on" } else { "off" }
         );
+        println!("{}", super::wake_setting::line(keep));
         match super::handoff_config::defaults(keep) {
             Ok(defaults) if defaults.auto_handoff => println!(
                 "Auto lead hand-off: on (below floor + {} points)",

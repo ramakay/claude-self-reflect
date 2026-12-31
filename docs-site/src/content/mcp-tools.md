@@ -203,7 +203,7 @@ Required strings are `kind` and `summary`. Kinds are `decision`, `file_changed`,
 | Optional field | Type | Use |
 |---|---|---|
 | `data` | object | Structured fields. Defaults to an empty object. |
-| `to`, `wake` | string, boolean | Address a session. Request `wake: true` only on the owner's instruction. Wake requires a recipient and checks its idle pane. |
+| `to`, `wake` | string, boolean | Address a session. Asks and tasks wake live idle peers by default, up to six automatic wakes per recipient per hour. Set `wake: true` to request a wake or `wake: false` to skip it. The reply's `wake` reports submission or the reason it was skipped. |
 | `body`, `body_kind` | string | Attach up to 64 KiB of sanitized text. Body kind defaults to `transcript`. Other kinds are `diff`, `file` and `tool_output`. |
 | `caused_by`, `event_key` | string | Link a parent item or supply a stable key for retrying a publish. |
 | `ttl_secs` | number | Request an expiry in seconds, subject to the kind's retention policy. |

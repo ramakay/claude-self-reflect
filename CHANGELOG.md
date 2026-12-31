@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bridge
 
+- **An addressed ask or task wakes an idle peer.** It sends a pull-by-ID pointer once, up to six automatic wakes per recipient per hour. Automatic wakes through `codex queue` need Codex's local app-server. Older Codex versions, Claude Code and agy need a verified idle herdr pane with an empty prompt. An explicitly requested Codex wake can also use herdr when the app-server is unreachable. The turn spends the recipient's quota. Use `csr-engine companion bridge wake off` to turn automatic wakes off.
 - **Notes for you come first.** `csr_bridge_pull` without a cursor or filter starts with unread notes addressed to your session, newest first, on at most half of the page. `csr-engine companion bridge pull` does the same. Paging by sequence is unchanged.
 - **A live lead keeps its seat.** Typing in another window, a quiet lead window or a higher score moved the seat before. Now it moves when you hand it over or take it, when the lead is gone with work waiting, when its model cannot lead, or when its week is nearly used up. `election.challenge` and `election.pickup_secs` in an existing file still load and do nothing.
 

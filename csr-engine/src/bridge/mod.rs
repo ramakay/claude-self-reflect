@@ -48,6 +48,7 @@ pub(crate) mod lead;
 mod loop_guard;
 pub(crate) mod loop_watch;
 mod message_cli;
+pub(crate) mod native_wake;
 pub mod offer;
 pub(crate) mod pane_binding;
 pub(crate) mod pane_seat;
@@ -71,6 +72,7 @@ pub mod store;
 pub(crate) mod store_lead; // S12 WP2: bridge_lead_terms (declared here, not in store.rs, which is near 2,000 lines)
 pub mod team;
 mod verify;
+pub(crate) mod wake_setting;
 
 #[cfg(test)]
 mod late_edit_tests;
