@@ -128,7 +128,7 @@ A room has at most one lead. The lead sees new asks, answers and open work. To t
 
 Prompt input cannot establish that a person typed it. The latest apparent interactive prompt routes goals and replies but supplies no owner-window points. Typing does not move the lead.
 
-**When it hands over.** The seat is checked every 60 seconds. Automatic hand-off is on by default and needs the daemon. The lead moves when it is gone with work waiting, is no longer eligible, or its week falls within 5 points of the floor. It also moves when an offer is not picked up in 10 minutes. Nothing else moves it: a live lead keeps its seat however quiet its window is, and no candidate replaces it on score. A running agent keeps its seat if its attached pane closes or moves. A stopped herdr server needs confirmation on the next poll. To decide yourself, answer `n` at the handoff prompt, or set `auto_handoff = false` under `[defaults]` in `bridge.toml`.
+**When it hands over.** The seat is checked every 60 seconds. Automatic hand-off is on by default and needs the daemon. The lead moves when it is gone with work waiting, is no longer eligible, or its week falls within 5 points of the floor. Nothing else moves it: a live lead keeps its seat however quiet its window is, and no candidate replaces it on score. A running agent keeps its seat if its attached pane closes or moves. A stopped herdr server needs confirmation on the next poll. To decide yourself, answer `n` at the handoff prompt, or set `auto_handoff = false` under `[defaults]` in `bridge.toml`.
 
 ```bash
 csr-engine companion bridge lead elect            # preview, changes nothing

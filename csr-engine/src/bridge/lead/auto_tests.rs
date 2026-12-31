@@ -987,10 +987,11 @@ fn seat_off_ignores_a_persisted_seat_in_election_and_monitor() {
 }
 
 #[test]
-fn pickup_rule_re_elects_after_ten_minutes_when_pending_and_work_waits() {
+fn a_live_lead_keeps_the_seat_while_its_handoff_is_unread_and_work_waits() {
     let room = Room::new();
+    join_factory_incumbent(&room, &room.lead);
     room.budgets(85., 85., 49.);
-    let codex = room.peer(Provider::Codex, true);
+    let _codex = room.peer(Provider::Codex, true);
     // Mark current lead's handoff as pending (unpicked) and add a live worker (waiting work).
     let mut state = room.state();
     state.pending = true;
@@ -998,19 +999,17 @@ fn pickup_rule_re_elects_after_ten_minutes_when_pending_and_work_waits() {
     let agy_worker = room.peer(Provider::Agy, true);
     let _run = room.worker(&agy_worker);
 
-    // At +300s (5 min < 10 min pickup_secs): does not re-elect.
-    room.tick(300.);
-    assert_eq!(room.state().lead, room.lead);
-
-    // At +601s (10 min+): re-elects excluding the lead that failed to pick up.
-    room.tick(601.);
-    assert_eq!(room.state().lead, codex);
-    let row = crate::bridge::store_lead::latest(&room.db, &room.key)
+    for elapsed in [300., 601., 3_600.] {
+        room.tick(elapsed);
+        assert_eq!(room.state().lead, room.lead);
+        assert!(
+            room.state().pending,
+            "the hand-off waits for the next prompt"
+        );
+    }
+    assert!(crate::bridge::store_lead::latest(&room.db, &room.key)
         .unwrap()
-        .unwrap();
-    assert!(row
-        .reason
-        .contains("did not pick up the hand-off in 10 min"));
+        .is_none());
 }
 
 /// Hand-off vehicle: the live lead switched to a model that cannot lead, so the monitor moves

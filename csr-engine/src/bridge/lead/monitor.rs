@@ -204,7 +204,6 @@ fn due(state: &RoomLead, now: f64) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TriggerKind {
     T1GoneWaitingWork,
-    PickupTimeout,
     T3NotEligible,
     T2QuotaOrSeatFailed,
 }
@@ -212,7 +211,7 @@ enum TriggerKind {
 impl TriggerKind {
     fn how(self) -> &'static str {
         match self {
-            Self::T1GoneWaitingWork | Self::PickupTimeout => "succession",
+            Self::T1GoneWaitingWork => "succession",
             Self::T2QuotaOrSeatFailed => "quota",
             Self::T3NotEligible => "election",
         }
@@ -659,6 +658,7 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
     let waiting_work = waiting_count > 0;
     // A live lead keeps its seat. Nothing here compares it with another session: an owner
     // prompt elsewhere, its own quiet time, a higher score or a draw is no reason to move it.
+    // Nor is a hand-off it has not read yet: the brief waits for its next prompt.
     let trigger = if independent_incumbent {
         Some(TriggerKind::T3NotEligible)
     } else if view.standing == Standing::Gone
@@ -667,13 +667,6 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
             || !super::super::standing::active_turns(&db, room, now)?.contains(&state.lead.session))
     {
         Some(TriggerKind::T1GoneWaitingWork)
-    } else if view.standing != Standing::Gone
-        && state.pending
-        && view.mode == store::Mode::Interactive
-        && (now - state.since >= policy.election.pickup_secs as f64)
-        && waiting_work
-    {
-        Some(TriggerKind::PickupTimeout)
     } else if view.standing != Standing::Gone
         && (!lead_judgment.eligible || lead_judgment.class != Some(eligible::Class::Lead))
     {
@@ -687,7 +680,7 @@ fn refresh(keep: &Path, projects: &Path, room: &str, now: f64) -> Result<()> {
         None
     };
     // One blocker per blocked episode: clear the mark only when nothing blocks any more. Clearing
-    // it on healthy quota re-posted a T3 or pickup blocker on every poll (CodeRabbit O09).
+    // it on healthy quota re-posted a T3 blocker on every poll (CodeRabbit O09).
     if trigger.is_none() {
         state.blocked_since = None;
     }
@@ -1034,12 +1027,6 @@ fn explain_transfer_reason(
     outcome: &election::Outcome,
 ) -> String {
     match kind {
-        TriggerKind::PickupTimeout => {
-            format!(
-                "{from_name} did not pick up the hand-off in 10 min ({})",
-                outcome.reason
-            )
-        }
         TriggerKind::T1GoneWaitingWork => {
             format!(
                 "{from_name} is gone and {waiting_count} items wait ({})",
