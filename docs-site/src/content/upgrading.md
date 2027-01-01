@@ -24,7 +24,7 @@ No manual migration is needed. Some things happen by themselves, in the backgrou
 
 One new thing is on, if you use the Bridge:
 
-- **A question or a task wakes an idle agent.** The turn uses that agent's plan, at most six times an hour for each session, and runs with the permissions that session has. Nobody has to be watching. `csr-engine companion bridge wake off` turns it off for this machine.
+- **A question or a task can wake an idle agent.** The turn uses that agent's plan, at most six times an hour for each session, and runs with the permissions that session has. Nobody has to be watching. `csr-engine companion bridge wake off` turns it off for this machine.
 
 ## From 10.1.5 to 10.1.6
 

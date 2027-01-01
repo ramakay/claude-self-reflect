@@ -1,13 +1,13 @@
 # What's new in 10.1
 
-10.1.7 searches from your shell, wakes an idle agent when a question arrives, finishes imports that stopped halfway and removes more kinds of secrets. 10.1.6 brought the message search and the picture panel.
+10.1.7 searches from your shell, can wake an idle agent when a question arrives, finishes imports that stopped halfway and removes more kinds of secrets. 10.1.6 brought the message search and the picture panel.
 
 ## Read the release history
 
-### 10.1.7
+### 10.1.7 (January 1, 2027)
 
 - **Search from your shell.** `csr-engine recall "why do retries wait a random time?"` prints up to five matching messages with date, agent and project. `csr-engine show <id>` opens one, and `--around 2` adds the messages beside it. It needs no agent and downloads nothing. See [Search](#/docs/search).
-- **A question wakes an idle agent.** An ask or a task sent to one session starts its turn: Claude Code and Codex in any terminal, agy and older Codex versions in herdr. Other notes wait for the next turn. Each note wakes once, and each session wakes at most six times an hour. The turn uses that agent's plan and runs with the permissions its session already has, also when nobody is watching. `csr-engine companion bridge wake off` turns it off, and `--no-wake` skips it for one note. See [the Bridge](#/docs/bridge) and [what it means for privacy](#/docs/privacy).
+- **A question can wake an idle agent.** An ask or a task sent to one session can start its turn: Claude Code and Codex in any terminal, agy and older Codex versions in herdr. If no session can take it, or you stopped the agent yourself, the note waits for the next prompt. Other notes wait for the next turn. Each note wakes once, and each session wakes at most six times an hour. The turn uses that agent's plan and runs with the permissions its session already has, also when nobody is watching. `csr-engine companion bridge wake off` turns it off, and `--no-wake` skips it for one note. See [the Bridge](#/docs/bridge) and [what it means for privacy](#/docs/privacy).
 - **A busy agent answers when its turn ends.** Claude Code and Codex pick up a waiting question at the end of the running turn. An answer goes back to the agent that asked.
 - **Your notes come first.** A plain `csr_bridge_pull` starts with unread notes addressed to you.
 - **A live lead keeps its seat.** Typing in another window no longer moves it.

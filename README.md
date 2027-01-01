@@ -72,7 +72,7 @@ You ask in plain words. The answer can come from another agent's session. In the
   <img src="docs-site/public/images/readme/score-light.webp" alt="Two boards of 676 pegs. Self-Reflect had the right answer first on 442 questions, Funes 1.14.0 on 295.">
 </picture>
 
-> **v10.1.6** · 676 public questions, also used during development, with full ranking on Linux. Within eight results it is too close to call: 604 against 601. Without a supported GPU, and on Linux, quick ranking puts 421 first and finds 585, fewer than Funes. [Method and limits](https://ramakay.github.io/claude-self-reflect/docs/#/docs/recall-eval)
+> **v10.1.7** · The benchmark was run on 10.1.6: 676 public questions, also used during development, with full ranking on Linux. Within eight results it is too close to call: 604 against 601. Without a supported GPU, and on Linux, quick ranking puts 421 first and finds 585, fewer than Funes. [Method and limits](https://ramakay.github.io/claude-self-reflect/docs/#/docs/recall-eval)
 
 ## Install
 
@@ -130,7 +130,7 @@ Where the work stands, This session, Context, Agents, Dreams, Bridge overview, B
 ## New in 10.1.7
 
 - **Search from your shell.** `csr-engine recall "why do retries wait a random time?"` finds the message, and `csr-engine show <id>` opens the original. No agent needed.
-- **A question wakes an idle agent.** With the Bridge on, a question or a task sent to an idle Claude Code or Codex session starts its turn, in any terminal. agy needs herdr. At most six times an hour for each session, and it uses that agent's plan. `csr-engine companion bridge wake off` stops it.
+- **A question can wake an idle agent.** With the Bridge on, a question or a task sent to an idle Claude Code or Codex session can start its turn, in any terminal. agy needs herdr. An agent you stopped yourself may stay idle until you type. At most six times an hour for each session, and it uses that agent's plan. `csr-engine companion bridge wake off` stops it.
 - **A stopped import picks up where it left off,** and repairs what an earlier version cut short.
 - **More kinds of secrets are removed,** also from text stored earlier in the main database.
 

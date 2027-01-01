@@ -68,7 +68,7 @@ Each feature in one line, with the page that explains it.
 - [The lead is chosen mainly by quota and ability](#/docs/bridge).
 - [When its quota runs low, the lead hands over](#/docs/bridge).
 - [Send a note to one agent](#/docs/bridge).
-- [A question or a task wakes an idle agent](#/docs/bridge), at most six times an hour. `csr-engine companion bridge wake off` turns it off.
+- [A question or a task can wake an idle agent](#/docs/bridge), at most six times an hour. `csr-engine companion bridge wake off` turns it off.
 - [Copy an invitation](#/docs/bridge#invite-a-teammate) for another agent from the Bridge page.
 - [A side window can join and never take the lead](#/docs/bridge).
 - [Worker runs stop at the limit you set](#/docs/bridge).
