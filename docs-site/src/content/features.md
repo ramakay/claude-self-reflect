@@ -6,13 +6,14 @@ Each feature in one line, with the page that explains it.
 
 - **It works offline, in one Rust binary.** [Search needs no network](#/docs/privacy) after the models are on disk.
 - **The right answer comes first.** See [the benchmark and its limits](#/docs/recall-eval).
-- **It keeps the original conversation.** [Read a turn back](#/docs/recovery) after a compaction or a deleted file.
+- **It keeps the original conversation.** A compressed zstd copy lets your agent [read a turn back](#/docs/recovery) after a compaction or a deleted file.
 - **It searches every message on its own.** Your words, the agent's words and thinking, tool calls and tool output each get [their own search](#/docs/search).
-- **It checks the decision against your code.** [A recorded edit is compared with git](#/docs/architecture#check-a-recorded-edit-against-git).
+- **It checks the decision against your code.** CodeWitness [compares a recorded edit with git](#/docs/architecture#check-a-recorded-edit-against-git).
 - **Claude Code, Codex and agy work as one team.** [One room, one lead](#/docs/bridge).
 
 ## Search
 
+- [Ask from your shell](#/docs/search) with `csr-engine recall`. No agent needed.
 - [Paste an error](#/docs/search). The passage that holds it leads the page.
 - [A question stays in your project](#/docs/search) unless you ask for all.
 - [Send three rewordings and five exact names](#/docs/mcp-tools) with one question.
@@ -67,6 +68,7 @@ Each feature in one line, with the page that explains it.
 - [The lead is chosen mainly by quota and ability](#/docs/bridge).
 - [When its quota runs low, the lead hands over](#/docs/bridge).
 - [Send a note to one agent](#/docs/bridge).
+- [A question or a task wakes an idle agent](#/docs/bridge), at most six times an hour. `csr-engine companion bridge wake off` turns it off.
 - [Copy an invitation](#/docs/bridge#invite-a-teammate) for another agent from the Bridge page.
 - [A side window can join and never take the lead](#/docs/bridge).
 - [Worker runs stop at the limit you set](#/docs/bridge).

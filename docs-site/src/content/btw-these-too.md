@@ -1,6 +1,6 @@
 # btw, these too
 
-Small useful things in Self-Reflect 10.1.6, each with how to use it or turn it off.
+Small useful things in Self-Reflect 10.1.7, each with how to use it or turn it off.
 
 ## What each agent gets
 

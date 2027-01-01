@@ -92,7 +92,8 @@ Use `1` for a switch unless the row says otherwise. Most switches are only in th
 
 | Variable | What to set |
 |---|---|
-| `CSR_MIRROR_KEEP_IMAGES` | Use `1` to retain image payloads in mirrored transcripts. By default a picture becomes a short marker, so copies stay small. |
+| `CSR_MIRROR_KEEP_IMAGES` | Use `1` to retain image payloads in mirrored transcripts. By default a picture becomes a short marker, also inside a tool result, so copies stay small. |
+| `CSR_NO_ECHO_FOLD` | Set it to any value to print every copy of the same tool output when you read turns back. By default one page shows it once. |
 | `CSR_MIRROR_SEAL_SECS` | Seconds before an inactive mirrored transcript is eligible for sealing (default 3,600). |
 | `CSR_SQLITE_CACHE_KIB` | Set a positive page-cache budget in KiB for SQLite read connections. |
 | `CSR_TOKIO_WORKERS`, `CSR_EMBED_THREADS` | Worker thread count for the Tokio runtime and intra-operation thread count for embeddings. |

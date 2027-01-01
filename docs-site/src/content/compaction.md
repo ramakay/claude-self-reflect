@@ -19,7 +19,7 @@ A compaction swaps the turns in your agent's context for a summary. That is the 
 | **Work in progress** | It can come in the middle of a turn | It waits for background agents and commands. Past a forced line it stops waiting and names them for the summary. The line is 247,000 tokens while Claude Code's auto-compact is on. `autoCompactWindow` moves it, to 269,000 at most. The line is 305,000 while Claude Code's auto-compact is off |
 | **A question to you** | Not documented | It waits for your answer. When you are away, only up to that limit |
 | **Your draft** | Not documented | Typing cancels the offer or the countdown. It comes back after about 20,000 more tokens |
-| **What the agent gets after** | [A summary, and most of its start content again](https://code.claude.com/docs/en/context-window#what-survives-compaction) | The same, plus a pointer when the transcript is available |
+| **What the agent gets after** | [A summary, and most of its start content again](https://code.claude.com/docs/en/context-window#what-survives-compaction). The summary also names its transcript file | The same, plus the numbers of the replaced turns and the call that reads them, when the transcript is available |
 | **Turn it off** | **Auto-compact** in `/config`, or `DISABLE_AUTO_COMPACT=1` | **Compact at the right moment** in `/config`: `off`. For the pointer, `CSR_NO_COMPACT_POINTER=1` |
 
 The offer comes from the Companion plugin, which setup installs. When Self-Reflect starts the compaction, it also names your latest rules, running work and unpushed commits for the summary to keep. The main session can also get the pointer when you or Claude Code start compaction.

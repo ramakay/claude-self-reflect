@@ -15,6 +15,17 @@ With npm, use `claude-self-reflect setup`. npm can skip the install script, whic
 
 On macOS the daemon notices the new program and restarts. If you started a daemon by hand, on Linux or elsewhere, stop it and start it again.
 
+## From 10.1.6 to 10.1.7
+
+No manual migration is needed. Some things happen by themselves, in the background:
+
+- **An import repair.** It runs once. It looks for conversations an earlier version cut short and reads their transcripts again, if they are still on disk.
+- **A search for secrets.** The daemon goes through the text already in the main database with the new rules. `csr-engine backfill secrets --dry-run` counts them first. `CSR_NO_SECRET_SCRUB=1` turns all secret removal off.
+
+One new thing is on, if you use the Bridge:
+
+- **A question or a task wakes an idle agent.** The turn uses that agent's plan, at most six times an hour for each session, and runs with the permissions that session has. Nobody has to be watching. `csr-engine companion bridge wake off` turns it off for this machine.
+
 ## From 10.1.5 to 10.1.6
 
 No manual migration is needed. Check your free disk space first.

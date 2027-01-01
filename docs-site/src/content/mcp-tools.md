@@ -150,7 +150,11 @@ Read a session's turns as one of nine views, also after a compaction. It finds t
 | `include_system` | boolean | Include non-human prompt rows or show queued transport echoes in a slice. Default false. |
 | `sidechains` | boolean | Reserved. Passing true returns an error. |
 
-For example, call `csr_transcript` with `{"session":"a1b2c3d4","view":"grep","grep":"migration"}`. To continue a truncated slice, reuse the returned `resume_turns` and `resume_offset` as `turns` and `offset`, or follow the text reply's next call.
+For example, call `csr_transcript` with `{"session":"a1b2c3d4","view":"grep","grep":"migration"}`.
+
+In a text `slice`, complete tool output of at least 256 bytes that appears again on the same page is shown once. Later results name the turn that holds it. Set `result_chars`, ask for `json`, or set `CSR_NO_ECHO_FOLD=1` to get every copy.
+
+To continue a truncated slice, reuse the returned `resume_turns` and `resume_offset` as `turns` and `offset`, or follow the text reply's next call.
 
 ## Store or resolve a finding
 

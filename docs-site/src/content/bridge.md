@@ -61,7 +61,7 @@ Run `csr-engine companion bridge team` for the recipient's session id. Then ask 
 {
   "kind": "decision",
   "to": "RECIPIENT_SESSION_ID",
-  "summary": "Keep RefundJob at five retries. The provider returned HTTP 429 on every extra request. Does the worker enforce the limit after a restart? See session SOURCE_ID, turn 12."
+  "summary": "Keep the random wait in RefundJob. With a fixed wait, every refund retried in the same second. Does the worker still add it after a restart? See session SOURCE_ID, turn 12."
 }
 ```
 

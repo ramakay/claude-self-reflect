@@ -68,6 +68,7 @@ On December 24, 2026 we ran the 10.1.6 build with default settings inside a macO
 - In the background, CSR cleans text in the main database that an earlier scrubber missed. A change to the scrubber's rules starts another pass. The scan resumes from saved progress and checks up to 2,000 rows at a time. `csr-engine backfill secrets --dry-run` counts changes by table and kind. The original transcripts are untouched.
 - Copies kept by an earlier version, including the transcript mirror and message index, may still hold secrets on disk that a newer pattern recognizes. CSR scrubs their text when showing it.
 - Complete `<private>...</private>` spans stay out. A span split across two transcript records can leave text visible.
+- Corrections that you typed get the same removal.
 - The message index holds session text, tool calls and tool output, redacted by the same rules. A conversation that leaves the database leaves this index on its next pass.
 
 ## Files on your disk

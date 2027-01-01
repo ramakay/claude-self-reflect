@@ -30,15 +30,15 @@ Each hit includes an `Open it: csr-engine show <id>` command. Add `--around 2` t
 
 ## Follow a decision back to the original turn
 
-In this example the sixth retry of a refund job hit a rate limit. In a new session, ask your agent for the reason behind the five-retry limit.
+In this example a refund job waits a random time before each retry. In the code that can look like a mistake. In a new session, ask your agent for the reason.
 
-> Why did we stop at five retries? Search with `csr_reflect_on_past`. Use `RefundJob` as an exact hint and show me the original exchange.
+> Why is the retry wait random? Search with `csr_reflect_on_past`. Use `RefundJob` as an exact hint and show me the original exchange.
 
-Two messages mention retries. “Retry only transient errors” says **when** to retry. The original decision says **why five**.
+Two messages mention retries. “Retry only transient errors” says **when** to retry. The original decision says **why the wait is random**.
 
-> Cap RefundJob at five retries. More retries only added 429s.
+> Add jitter to the RefundJob backoff. With a fixed wait, every failed refund retried in the same second.
 
-Read the turns around it. Here the payment provider returned HTTP 429 (“Too Many Requests”) on every extra attempt. Keep the limit, and [send the source turn to Codex through the Bridge](#/docs/bridge#send-a-pointer-to-the-next-agent).
+Read the turns around it. Here the payment provider came back up, and the refunds knocked it over again with HTTP 503 (“Service Unavailable”). Keep the random wait, and [send the source turn to Codex through the Bridge](#/docs/bridge#send-a-pointer-to-the-next-agent).
 
 ## Narrow the search
 

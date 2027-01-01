@@ -13,7 +13,7 @@ curl -fsSL https://raw.githubusercontent.com/ramakay/claude-self-reflect/main/sc
 
 [![npm version](https://img.shields.io/npm/v/claude-self-reflect?label=npm&color=fe6e3e&labelColor=262421)](https://www.npmjs.com/package/claude-self-reflect) [![npm downloads a month](https://img.shields.io/npm/dm/claude-self-reflect?label=downloads&color=fe6e3e&labelColor=262421)](https://www.npmjs.com/package/claude-self-reflect) [![Release](https://img.shields.io/github/v/release/ramakay/claude-self-reflect?label=release&color=fe6e3e&labelColor=262421)](https://github.com/ramakay/claude-self-reflect/releases/latest) [![Written in Rust](https://img.shields.io/badge/written_in-Rust-fe6e3e?logo=rust&logoColor=white&labelColor=262421)](https://github.com/ramakay/claude-self-reflect/tree/main/csr-engine) [![MCP server](https://img.shields.io/badge/MCP-server-fe6e3e?labelColor=262421)](https://modelcontextprotocol.io/) [![Local search](https://img.shields.io/badge/search-local-fe6e3e?labelColor=262421)](#local-recall) [![MIT](https://img.shields.io/badge/license-MIT-fe6e3e?labelColor=262421)](LICENSE) [![GitHub stars](https://img.shields.io/github/stars/ramakay/claude-self-reflect?style=flat&label=stars&color=fe6e3e&labelColor=262421)](https://github.com/ramakay/claude-self-reflect)
 
-**[Watch the film](https://ramakay.github.io/claude-self-reflect/)** · [Three agents](#three-agents-one-memory) · [See it work](#see-it-work) · [Local recall](#local-recall) · [Install](#install) · [Benchmark](#benchmark) · [Companion](#companion) · [New in 10.1.6](#new-in-1016) · [Docs](https://ramakay.github.io/claude-self-reflect/docs/)
+**[Watch the film](https://ramakay.github.io/claude-self-reflect/)** · [Three agents](#three-agents-one-memory) · [See it work](#see-it-work) · [Local recall](#local-recall) · [Install](#install) · [Benchmark](#benchmark) · [Companion](#companion) · [New in 10.1.7](#new-in-1017) · [Docs](https://ramakay.github.io/claude-self-reflect/docs/)
 
 ## Three agents, one memory
 
@@ -127,9 +127,14 @@ Where the work stands, This session, Context, Agents, Dreams, Bridge overview, B
 
 [Every page](https://ramakay.github.io/claude-self-reflect/#companion) · [The pane guide](https://ramakay.github.io/claude-self-reflect/docs/#/docs/companion)
 
-## New in 10.1.6
+## New in 10.1.7
 
-Search that finds the message, a picture panel, and recap, recall and edit tracking for Codex and agy. [What's new](https://ramakay.github.io/claude-self-reflect/docs/#/docs/whats-new) · [Changelog](CHANGELOG.md)
+- **Search from your shell.** `csr-engine recall "why do retries wait a random time?"` finds the message, and `csr-engine show <id>` opens the original. No agent needed.
+- **A question wakes an idle agent.** With the Bridge on, a question or a task sent to an idle Claude Code or Codex session starts its turn, in any terminal. agy needs herdr. At most six times an hour for each session, and it uses that agent's plan. `csr-engine companion bridge wake off` stops it.
+- **A stopped import picks up where it left off,** and repairs what an earlier version cut short.
+- **More kinds of secrets are removed,** also from text stored earlier in the main database.
+
+[What's new](https://ramakay.github.io/claude-self-reflect/docs/#/docs/whats-new) · [Changelog](CHANGELOG.md)
 
 ## Papers and help wanted
 
