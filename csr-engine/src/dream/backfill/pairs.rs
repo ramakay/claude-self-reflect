@@ -1287,7 +1287,3 @@ pub(super) fn generate_era_pairs(
     }
     Ok(out)
 }
-
-#[cfg(test)]
-#[path = "pairs_tests.rs"]
-mod tests;

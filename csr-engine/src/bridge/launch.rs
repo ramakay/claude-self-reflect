@@ -1013,19 +1013,6 @@ fn command(c: &Config, r: &Run, prompt: &str) -> Result<Command> {
     Ok(cmd)
 }
 
-#[cfg(test)]
-fn capture(
-    keep: &Path,
-    r: &Run,
-    bound: &mut bool,
-    event: &Value,
-    clean_event: &Value,
-    watch: &mut super::read_watch::ReadWatch,
-    config: &Config,
-) -> Result<()> {
-    capture_attempt(keep, r, bound, (event, clean_event), watch, config, None)
-}
-
 fn capture_attempt(
     keep: &Path,
     r: &Run,

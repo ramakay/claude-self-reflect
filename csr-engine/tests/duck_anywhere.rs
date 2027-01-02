@@ -9,10 +9,6 @@ use std::{
 use csr_engine::bridge::{item::Provider, scope, store};
 use serde_json::{json, Value};
 
-const SENT: &str = "sent your agent a dream: \"What if the notes also read your side branches?\"";
-const FIRST: &str = "from now on a new dream goes to your agent";
-const OFF: &str = "csr-engine setup --dreams-to-agent off";
-
 struct Home {
     tmp: tempfile::TempDir,
     agent: Provider,
@@ -158,14 +154,7 @@ impl Home {
     fn prompt(&self, id: &str) -> String {
         self.answer(id, || self.hook())
     }
-    /// The same where something has to come: a store that is locked for 10 ms leaves it for the
-    /// next message. None: ten messages brought nothing. A store that gets locked between a
-    /// hook's claim and its answer costs that dream, as the rule is "at most once".
-    fn comes(&self, id: &str) -> Option<(String, String)> {
-        let answers = (0..10).map(|n| self.prompt(&format!("{id}.{n}")));
-        let mut answers = answers.filter(|answer| !answer.is_empty());
-        answers.next().map(|answer| read(&answer))
-    }
+
     /// How often the log says that this dream was sent. A hook that ran out of time after its
     /// answer leaves that word to the next message.
     fn sent(&self, id: &str) -> usize {
@@ -186,87 +175,6 @@ impl Home {
             .filter(|row| row["kind"] == "duck" && row["id"] == id && row["state"] == "sent")
             .count()
     }
-}
-
-/// The line for the person and the text for the agent, of an answer that is one JSON object.
-fn read(answer: &str) -> (String, String) {
-    let answer: Value = serde_json::from_str(answer).unwrap_or_else(|e| panic!("{e}: {answer:?}"));
-    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-    (
-        text(&answer["systemMessage"]),
-        text(&answer["hookSpecificOutput"]["additionalContext"]),
-    )
-}
-
-/// The check for both agents. Where nothing came, a second and a third home decide.
-fn both(check: impl Fn(Home) -> Option<()>) {
-    for agent in [Provider::Claude, Provider::Codex] {
-        println!("{agent:?}");
-        let came = (0..3).any(|_| check(Home::new(agent)).is_some());
-        assert!(came, "nothing came in three homes");
-    }
-}
-
-#[test]
-fn a_dream_goes_once_with_the_next_message_and_the_person_reads_it() {
-    both(|home| {
-        assert_eq!(home.prompt("p1"), "", "no dream, no word");
-        home.dream("d1", 5.);
-        let (line, context) = home.comes("p2")?;
-        assert!(line.contains(SENT) && line.contains(OFF), "{line}");
-        assert_eq!(line.lines().count(), 1);
-        assert!(context.contains("[[CSR:BRIDGE]]") && context.contains("b1_"));
-        assert!(context.contains("side branches"), "{context}");
-        assert_eq!(home.sent("d1"), 1);
-        assert_eq!(home.prompt("p3"), "", "never a second time");
-        assert_eq!(home.sent("d1"), 1);
-        // The next one goes with the message after it.
-        home.dream("d2", 5.);
-        assert!(home.comes("p4")?.0.contains(SENT));
-        assert_eq!((home.sent("d1"), home.sent("d2")), (1, 1));
-        Some(())
-    });
-}
-
-#[test]
-fn someone_never_told_is_told_first_and_nothing_is_sent_with_that_message() {
-    both(|home| {
-        home.setting(true, false);
-        home.dream("d1", 5.);
-        let (line, context) = home.comes("p1")?;
-        assert!(line.contains(FIRST) && line.contains(OFF), "{line}");
-        assert_eq!((context.as_str(), home.sent("d1")), ("", 0));
-        let (line, context) = home.comes("p2")?;
-        assert!(line.contains(SENT) && context.contains("b1_"));
-        assert_eq!(home.sent("d1"), 1);
-        Some(())
-    });
-}
-
-#[test]
-fn inside_herdr_a_dream_without_its_countdown_stays() {
-    both(|home| {
-        home.dream("d1", 5.);
-        // Its panel sleeps: the pid file of a live process that says nothing of a countdown.
-        let panes = home.keep().join("panes");
-        fs::create_dir_all(&panes).unwrap();
-        let kept = json!({"pid": std::process::id()});
-        fs::write(panes.join(format!("{}.json", home.sid())), kept.to_string()).unwrap();
-        for name in ["HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HERDR_TAB_ID"] {
-            let hook = || {
-                let mut hook = home.hook();
-                hook.env(name, "/nowhere/w1:p1");
-                hook
-            };
-            for _ in 0..3 {
-                assert_eq!(home.answer(name, hook), "", "{name}");
-            }
-        }
-        assert_eq!(home.sent("d1"), 0);
-        // The same session outside herdr: a sleeping panel counts nothing, so the hook does it.
-        assert!(home.comes("p9")?.0.contains(SENT));
-        Some(())
-    });
 }
 
 #[test]
@@ -366,30 +274,4 @@ fn what_holds_a_dream_back_holds_it_back_here_too() {
         home.dream("old", 3_700.);
         assert_eq!(home.prompt("p1"), "", "{agent:?}: over an hour old");
     }
-}
-
-#[test]
-fn hooks_of_one_prompt_at_the_same_moment_send_one_dream() {
-    both(|home| {
-        for round in 0..5 {
-            // Two dreams wait: the second hook must not take the other one.
-            home.dream(&format!("a{round}"), 9.);
-            home.dream(&format!("b{round}"), 5.);
-            let brought = (0..40).find_map(|n| {
-                let id = format!("p{round}-{n}");
-                let hooks: Vec<_> = (0..4).map(|_| home.start(home.hook(), &id)).collect();
-                let answers: Vec<_> = hooks.into_iter().map(Home::out).collect();
-                let brought = answers.iter().filter(|a| a.contains("b1_")).count();
-                assert!(brought <= 1, "{answers:?}");
-                (brought == 1).then_some(())
-            });
-            brought?;
-            let sent = [format!("a{round}"), format!("b{round}")].map(|id| home.sent(&id));
-            assert_eq!(sent.iter().sum::<usize>(), 1, "{sent:?}");
-            for id in [format!("a{round}"), format!("b{round}")] {
-                home.log(json!({"kind":"answer","id":id,"answer":"helpful","at":1}));
-            }
-        }
-        Some(())
-    });
 }

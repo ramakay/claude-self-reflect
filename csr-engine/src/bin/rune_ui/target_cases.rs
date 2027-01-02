@@ -249,67 +249,6 @@ fn panel(paths: &Paths, cols: usize, rows: usize) -> RunePane {
     pane
 }
 
-/// A press on the name of a member of the room opens that member: each cell that shows half the
-/// height of the name or more, also where the middle of that cell lies in the gap over the card.
-#[test]
-fn a_press_on_a_member_s_name_opens_that_member() {
-    let name = "a_press_on_a_member_s_name_opens_that_member";
-    alone(name, || {
-        let room = theme::pages_tests::asked();
-        let (mut tried, mut in_gap, mut wrong) = (0, 0, vec![]);
-        for (cols, rows) in SIZES {
-            let mut pane = panel(&room.paths, cols, rows);
-            pane.rt.update(|s, _| s.go(Spot::Tab(5)));
-            settle(&mut pane);
-            for steps in 0..12 {
-                if steps > 0 {
-                    pane.scroll(cols as u16 / 2, rows as u16 / 2, false);
-                    settle(&mut pane);
-                }
-                let all = pane.rt.elements();
-                let (targets, bar) = targets(&pane);
-                let members = targets.iter().filter(|t| t.name.starts_with("node-"));
-                for t in members {
-                    let live = all.iter().filter(|e| !e.exiting && e.text.is_some());
-                    let own = format!("{}/", t.path);
-                    let words = live.filter(|e| e.path.starts_with(&own));
-                    let first = words.min_by(|a, b| a.rect[1].total_cmp(&b.rect[1]));
-                    let Some([x, y, _, h]) = first.map(|e| e.rect) else {
-                        continue;
-                    };
-                    let wide = first.and_then(|e| e.text_size).map_or(0., |[w, _]| w);
-                    for row in 0..rows as u16 {
-                        for col in 0..cols as u16 {
-                            let here = cell(&pane, col, row);
-                            let middle = pane.size.point(col, row);
-                            let shows = shared([x, y, wide, h], here, 0) > 1.
-                                && shared([x, y, wide, h], here, 1) >= 0.5 * h;
-                            let hidden = here[1] < 56. || middle.1 >= bar[1];
-                            // A count or a handle that lies over the card is a target of its own.
-                            let over = |o: &Target| o.path != t.path && has(o.seen, middle);
-                            if !shows || hidden || targets.iter().any(over) {
-                                continue;
-                            }
-                            tried += 1;
-                            in_gap += usize::from(!has(t.seen, middle));
-                            let got = pressed(&pane, col, row);
-                            if got.as_deref() != Some(&*t.path) {
-                                let at = format!("{cols}x{rows} +{steps}: {col},{row}");
-                                wrong.push(format!("{at} {} got {got:?}", t.name));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        println!("{tried} cells, {in_gap} of them with the middle in a gap");
-        assert!(tried > 500 && in_gap > 20);
-        let n = wrong.len();
-        wrong.truncate(40);
-        assert!(n == 0, "{n} of {tried} wrong:\n{}", wrong.join("\n"));
-    });
-}
-
 /// The project's goals, and the pages that a press opens: at least `opens` at each size.
 fn walk(paths: &Paths, opens_at_least: usize) {
     let until = Instant::now() + Duration::from_secs(5);

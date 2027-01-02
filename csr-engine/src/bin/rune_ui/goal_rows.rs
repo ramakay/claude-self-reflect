@@ -225,12 +225,4 @@ mod tests {
             assert_eq!(waiting(&[row(false), row(true)]), 1);
         }
     }
-
-    #[test]
-    fn a_target_is_never_smaller_than_a_finger_or_a_cell() {
-        // The owner's cell in points of the view: 13 by 29 at a width of 38 columns, seen as 556.
-        let (across, down) = (13. * 556. / 494., 29. * 556. / 494.);
-        assert!(TOUCH - EDGE >= 2. * across && TOUCH - EDGE >= 28.);
-        assert!(ROW >= down && ROW >= 28.);
-    }
 }

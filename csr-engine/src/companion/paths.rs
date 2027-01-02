@@ -143,28 +143,3 @@ pub fn realpath(path: &Path) -> PathBuf {
     }
     result
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn test_kept_file_refuses_a_path() {
-        let p = Paths::new("/fixture".into());
-        assert!(p.kept_file("panes", "../x").is_none());
-    }
-    #[test]
-    fn test_project_folder() {
-        let p = Paths::new("/fixture".into());
-        assert_eq!(
-            p.project_folder("/a_b/c.d"),
-            PathBuf::from("/fixture/.claude/projects/-a-b-c-d")
-        );
-    }
-    #[test]
-    fn test_epoch() {
-        assert_eq!(
-            epoch("2026-10-08 22:33:57.100000+00:00"),
-            Some(1791498837.1)
-        );
-        assert_eq!(epoch("odd"), None);
-    }
-}

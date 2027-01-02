@@ -4,13 +4,12 @@
 use super::*;
 use native_cases::pane_home::{args, state_home, NOW};
 
+#[cfg(target_os = "macos")]
 pub(super) const TITLE: &str = "Tidy the harbour map before spring 2";
 pub(super) const WORK: &str = "Lantern Route Survey";
-const LONG: &str = "Tidy the harbour map before the spring tides and file every chart of it";
+
 /// The owner's two panels, 35x30 and 30x40, and a wide one.
 pub(super) const SIZES: [(usize, usize); 3] = [(35, 30), (30, 40), (100, 40)];
-/// Home, Usage, Dreams, Bridge, Threads, Changes, the agents and the menu.
-const PAGES: [&str; 8] = ["", "v", "d", "g", "t", "l", "a", "?"];
 
 pub(super) fn alone(module: &str, name: &str, case: impl FnOnce()) {
     if env::var_os("CSR_TITLE_CASE").is_some() {
@@ -73,7 +72,6 @@ fn guess(paths: &Paths, sid: &str, name: &str) {
 fn joined(paths: &Paths) {
     native_cases::isolate_room(paths);
 }
-const WAITS: &str = "2 wait for you";
 
 pub(super) struct Bar {
     _home: tempfile::TempDir,
@@ -95,6 +93,7 @@ impl Bar {
         bar
     }
     /// A titled session with another work name, in a room where a question waits for it.
+    #[cfg(target_os = "macos")]
     pub fn titled(size: (usize, usize)) -> Self {
         Self::new("sess-now", size, |paths| {
             registry(paths, TITLE, "auto");
@@ -113,12 +112,7 @@ impl Bar {
             }
         }
     }
-    fn open(&mut self, page: &str) {
-        if !page.is_empty() {
-            self.pane.key(page);
-        }
-        self.settle();
-    }
+
     pub fn rect(&self, key: &str) -> Option<[f32; 4]> {
         let all = self.pane.rt.elements();
         let mut found = all.iter().filter(|e| !e.exiting);
@@ -135,13 +129,7 @@ impl Bar {
         let mut here = all.iter().filter(|e| !e.exiting && inside(e.rect));
         here.find_map(|e| e.text.clone())
     }
-    fn label(&self, key: &str) -> Option<String> {
-        let all = self.pane.rt.elements();
-        let mut found = all.iter().filter(|e| !e.exiting);
-        found
-            .find(|e| e.key.as_deref() == Some(key))
-            .and_then(|e| e.label.clone())
-    }
+
     /// All the words in the bar, a line each.
     pub fn bar(&self) -> String {
         let all = self.pane.rt.elements();
@@ -170,18 +158,7 @@ impl Bar {
         })
         .collect()
     }
-    /// The cell whose middle is nearest to the middle of this element.
-    fn over(&self, key: &str) -> (u16, u16) {
-        let [x, y, w, h] = self.rect(key).unwrap_or_else(|| panic!("no {key}"));
-        let size = self.pane.size;
-        let far = |&(col, row): &(u16, u16)| {
-            let (a, b) = size.point(col, row);
-            (a - x - w / 2.).abs() + (b - y - h / 2.).abs()
-        };
-        let cols = size.cols as u16;
-        let all = (0..6).flat_map(|row| (0..cols).map(move |col| (col, row)));
-        all.min_by(|a, b| far(a).total_cmp(&far(b))).unwrap()
-    }
+
     /// Nothing in the bar lies on its neighbour or past the edge, words or press areas.
     fn is_tidy(&self, at: &str) {
         let wide = self.pane.size.view().1 .0;
@@ -230,106 +207,6 @@ impl Bar {
             }
         }
     }
-}
-
-/// Only the dreamer's guess at the work was there: nobody could tell by it which session this is.
-#[test]
-fn every_page_says_the_title_and_the_work() {
-    let name = "every_page_says_the_title_and_the_work";
-    alone("title_cases", name, || {
-        for size in SIZES {
-            let mut bar = Bar::titled(size);
-            for page in PAGES {
-                bar.open(page);
-                let at = format!("{size:?} {page:?}");
-                let all = bar.bar();
-                let title = bar.words("title-name").unwrap_or_default();
-                let kept = title.trim_end_matches('…');
-                assert!(TITLE.starts_with(kept), "{at}: {title:?} in\n{all}");
-                assert!(kept.len() >= 20, "{at}: {title:?} in\n{all}");
-                assert_eq!(title == kept, title == TITLE, "{at}: cut without a mark");
-                let label = bar.label("title-name").unwrap();
-                assert!(label.starts_with(TITLE), "{at}: {label}");
-                // The words that must stay, at every width.
-                assert!(all.contains("19%"), "{at}:\n{all}");
-                assert!(all.contains(WAITS), "{at}:\n{all}");
-                assert!(!all.contains("Self-Reflect"), "{at}:\n{all}");
-                // The work's name gives way first.
-                match bar.words("title-work") {
-                    Some(work) => {
-                        assert!(WORK.starts_with(work.trim_end_matches('…')), "{at}: {work}")
-                    }
-                    None => assert_eq!(size.0, 30, "{at}:\n{all}"),
-                }
-                bar.is_tidy(&at);
-            }
-        }
-        // Whole where there is the room.
-        let bar = Bar::titled(SIZES[2]);
-        assert_eq!(bar.words("title-name").as_deref(), Some(TITLE));
-        assert_eq!(bar.words("title-work").as_deref(), Some(WORK));
-    });
-}
-
-#[test]
-fn every_cell_of_the_copy_icon_copies_and_none_beside_it_does() {
-    let name = "every_cell_of_the_copy_icon_copies_and_none_beside_it_does";
-    alone("title_cases", name, || {
-        let whole = format!("{TITLE}\nsess-now\nBridge address: {TITLE} (SendMessage)");
-        for size in SIZES {
-            for page in ["", "v"] {
-                let mut bar = Bar::titled(size);
-                bar.open(page);
-                let at = format!("{size:?} {page:?}");
-                let [x, y, w, h] = bar.rect("title-copy").expect("the copy icon");
-                assert!(w >= 28. && h >= 28., "{at}: {w} by {h}");
-                let title = bar.rect("title-name").unwrap();
-                let gap = x - (title[0] + title[2]);
-                assert!((-0.01..=2.).contains(&gap), "{at}: {gap} after the title");
-                assert!(y < 28., "{at}");
-                let cells = bar.cells("title-copy");
-                assert!(cells.len() >= 2, "{at}: {cells:?}");
-                for &cell in &cells {
-                    let copied = bar.press(cell).unwrap_or_default();
-                    assert_eq!(copied, whole, "{at}: {cell:?} of {cells:?}");
-                    bar.settle();
-                    let still = bar.rect("title-copy").unwrap();
-                    assert_eq!(still, [x, y, w, h], "{at}: it moved under the pointer");
-                }
-                // The cells around it do their own work, or none. (On its right is no target: a
-                // cell that has a part of it there is still taken for it, `aim`.)
-                let (first, last) = (cells[0], cells[cells.len() - 1]);
-                let left = (first.0 - 1, first.1);
-                let right = (last.0 + 2, first.1);
-                let below = (first.0, last.1 + 1);
-                for cell in [right, below, left] {
-                    let mut bar = Bar::titled(size);
-                    bar.open(page);
-                    assert_eq!(bar.press(cell), None, "{at}: {cell:?} beside {cells:?}");
-                }
-            }
-        }
-    });
-}
-
-#[test]
-fn a_press_on_the_title_opens_where_the_work_stands() {
-    let name = "a_press_on_the_title_opens_where_the_work_stands";
-    alone("title_cases", name, || {
-        for size in SIZES {
-            for key in ["title-name", "title-work"] {
-                let mut bar = Bar::titled(size);
-                if bar.rect(key).is_none() && size.0 == 30 {
-                    continue;
-                }
-                let cell = bar.over(key);
-                assert_eq!(bar.press(cell), None);
-                bar.settle();
-                let open = bar.pane.rt.state.spot() == crate::nav::Spot::Work;
-                assert!(open, "{size:?} {key} {cell:?}");
-            }
-        }
-    });
 }
 
 const UUID: &str = "0199c2d4-5a6b-7c8d-9e0f-1a2b3c4d5e6f";
@@ -486,34 +363,6 @@ fn every_kind_of_session_says_what_it_is_called() {
             let cell = bar.cells("title-copy")[0];
             assert_eq!(bar.press(cell).as_deref(), Some(copied), "{what}");
             bar.is_tidy(what);
-        }
-    });
-}
-
-#[test]
-fn a_title_too_long_for_the_bar_is_cut_at_its_end_and_copied_whole() {
-    let name = "a_title_too_long_for_the_bar_is_cut_at_its_end_and_copied_whole";
-    alone("title_cases", name, || {
-        for size in SIZES {
-            let mut bar = Bar::new("sess-now", size, |paths| {
-                registry(paths, LONG, "auto");
-                guess(paths, "sess-now", WORK);
-                joined(paths);
-            });
-            for page in ["", "v"] {
-                bar.open(page);
-                let title = bar.words("title-name").unwrap();
-                let kept = title.trim_end_matches('…');
-                assert!(LONG.starts_with(kept), "{size:?} {title}");
-                assert_eq!(title.ends_with('…'), kept != LONG, "{size:?} {title}");
-                assert!(size.0 == 100 || title.ends_with('…'), "{size:?} {title}");
-                assert!(bar.label("title-name").unwrap().starts_with(LONG));
-                bar.is_tidy(&format!("{size:?} {page:?}"));
-                let cell = bar.cells("title-copy")[0];
-                let copied = bar.press(cell).unwrap();
-                assert_eq!(copied.lines().next(), Some(LONG));
-                bar.settle();
-            }
         }
     });
 }

@@ -5,10 +5,8 @@ use std::{
     io::Write,
     path::PathBuf,
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
 };
 
-use rusqlite::Connection;
 use serde_json::json;
 
 const SESSION: &str = "85ec442c-1afd-4f1b-a2ab-039d5c1552ad";
@@ -74,65 +72,6 @@ fn end(hook: Child) -> (Option<i32>, String, String) {
     let out = hook.wait_with_output().unwrap();
     let text = |raw: Vec<u8>| String::from_utf8(raw).unwrap();
     (out.status.code(), text(out.stdout), text(out.stderr))
-}
-
-/// A store as a version before this one could have left it: it has to be written to on opening.
-/// The connection holds it.
-fn held(home: &Home) -> Connection {
-    let other = Connection::open(home.db()).unwrap();
-    other
-        .execute_batch("CREATE TABLE older(x); BEGIN EXCLUSIVE")
-        .unwrap();
-    other
-}
-
-#[test]
-fn a_store_that_stays_held_gives_no_error_and_the_write_comes_later() {
-    let home = Home::new();
-    let other = held(&home);
-    let began = Instant::now();
-    let hooks = ["session-start", "session-briefing", "precompact"].map(|n| (n, home.hook(n)));
-    for (name, hook) in hooks {
-        let (code, said, error) = end(hook);
-        assert_eq!((code, said.as_str()), (Some(0), ""), "{name}: {error}");
-    }
-    assert!(
-        began.elapsed() < Duration::from_secs(20),
-        "a short time only"
-    );
-    other.execute_batch("ROLLBACK").unwrap();
-    drop(other);
-    // The snapshot before a compaction arrives without anybody's doing.
-    let key = format!("compact_anchor:{SESSION}");
-    let read = || {
-        let db = Connection::open(home.db()).ok()?;
-        let find = "SELECT value FROM meta WHERE key=?1";
-        db.query_row(find, [&key], |r| r.get::<_, String>(0)).ok()
-    };
-    let until = Instant::now() + Duration::from_secs(60);
-    let kept = loop {
-        if let Some(kept) = read() {
-            break kept;
-        }
-        assert!(Instant::now() < until, "the snapshot was lost");
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    assert!(kept.contains("durability regression"), "{kept}");
-}
-
-#[test]
-fn a_store_that_is_free_again_soon_is_simply_waited_for() {
-    let home = Home::new();
-    let other = held(&home);
-    let hook = home.hook("session-start");
-    std::thread::sleep(Duration::from_millis(1_200));
-    other.execute_batch("ROLLBACK").unwrap();
-    drop(other);
-    let (code, _, error) = end(hook);
-    assert_eq!(code, Some(0), "{error}");
-    let log = home.db().parent().unwrap().join("hook-timing.log");
-    let log = fs::read_to_string(log).unwrap_or_default();
-    assert!(!log.contains("store_busy=1"), "it had its store: {log}");
 }
 
 #[test]

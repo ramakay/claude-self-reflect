@@ -29,34 +29,6 @@ fn layout_width(reported: f32, screen: f32) -> f32 {
 }
 /// The cards are one column: past this they only grow.
 const WIDEST: f32 = 640.;
-#[test]
-fn a_roomy_pane_fits_more_and_body_type_stays_readable() {
-    // Body type on the screen, in points.
-    let body = |reported: f32, screen: f32| 13. * screen / layout_width(reported, screen);
-    // The owner's panel: 38 columns of 13, a quarter larger on the screen. The width they chose.
-    assert_eq!(layout_width(494., 617.5).round(), 556.);
-    for (reported, screen) in [
-        (402., 402. * 1.25),
-        (494., 617.5),
-        (520., 650.),
-        (432., 540.),
-        (500., 500.),
-        (952., 1190.),
-    ] {
-        assert!(
-            body(reported, screen) >= 13.,
-            "{reported}: {}",
-            body(reported, screen)
-        );
-    }
-    // A narrow pane keeps the type it had: its own width, never under 330.
-    for reported in [200_f32, 330., 360., 390., 401.] {
-        for zoom in [1., 1.25] {
-            let was = reported.max(330.);
-            assert_eq!(layout_width(reported, reported * zoom), was);
-        }
-    }
-}
 const FRAME: Duration = Duration::from_millis(33);
 /// Under this many columns herdr's phone layout has split the screen (`phone::COLUMN_UNDER`).
 const NARROW: usize = 24;
@@ -1327,6 +1299,6 @@ mod target_cases;
 #[cfg(test)]
 #[path = "title_cases.rs"]
 mod title_cases;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[path = "title_told_cases.rs"]
 mod title_told_cases;

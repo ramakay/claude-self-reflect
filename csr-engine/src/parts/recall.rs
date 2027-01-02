@@ -443,7 +443,3 @@ fn note(
         rows.map(|(rank, (row, wording))| (stage, wording, group, rank, row.id, row.score)),
     );
 }
-
-#[cfg(test)]
-#[path = "recall_tests.rs"]
-mod tests;

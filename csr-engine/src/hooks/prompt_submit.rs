@@ -1953,7 +1953,3 @@ pub fn symbol_overlap(
 #[cfg(test)]
 #[path = "prompt_submit_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "prompt_submit_h_tests.rs"]
-mod machine_veto_tests;

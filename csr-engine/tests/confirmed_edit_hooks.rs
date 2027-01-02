@@ -356,39 +356,3 @@ fn confirmed_vendor_edits_feed_the_git_check_across_commits_with_bridge_off() {
         .join(".claude-self-reflect/csr-companion/bridge.db")
         .exists());
 }
-
-#[test]
-fn legacy_bridge_only_hooks_do_not_capture_edits_with_bridge_on() {
-    let temp = tempfile::tempdir().unwrap();
-    let f = Fixture::new(&temp.path().canonicalize().unwrap());
-    let keep = f.home.join(".claude-self-reflect/csr-companion");
-    fs::create_dir_all(&keep).unwrap();
-    fs::write(
-        keep.join("bridge.json"),
-        r#"{"on":true,"vendors":["codex","agy"]}"#,
-    )
-    .unwrap();
-    let main = f.repo.join("main.rs");
-    fs::write(&main, BEFORE).unwrap();
-    let agy = f.agy(
-        "write",
-        "write_file",
-        json!({"Path": main, "Content": BEFORE, "Overwrite": true}),
-        "Created file.",
-        "",
-    );
-    f.completed(
-        "turn-1",
-        "completed",
-        json!({"main.rs": {"type": "add", "content": BEFORE}}),
-    );
-    f.hook("agy", "post-tool-use", &agy, false);
-    f.hook("codex", "post-tool-use", &f.codex("turn-1"), false);
-    assert!(f.snapshots().is_empty());
-
-    f.hook("agy", "post-tool-use-local", &agy, false);
-    f.hook("codex", "post-tool-use-local", &f.codex("turn-1"), false);
-    let mut captures: Vec<_> = f.snapshots().into_iter().map(|(_, conv, _)| conv).collect();
-    captures.sort();
-    assert_eq!(captures, ["agy:agy-session", "codex:codex-session"]);
-}

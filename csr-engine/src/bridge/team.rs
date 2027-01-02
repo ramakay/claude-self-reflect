@@ -389,22 +389,6 @@ std::thread_local! {
     static TRANSCRIPT_BYTES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-pub(crate) fn reset_transcript_counters() {
-    TRANSCRIPT_DIR_WALKS.with(|c| c.set(0));
-    TRANSCRIPT_FILE_READS.with(|c| c.set(0));
-    TRANSCRIPT_BYTES_READ.with(|c| c.set(0));
-}
-
-#[cfg(test)]
-pub(crate) fn transcript_counters() -> (usize, usize, usize) {
-    (
-        TRANSCRIPT_DIR_WALKS.with(|c| c.get()),
-        TRANSCRIPT_FILE_READS.with(|c| c.get()),
-        TRANSCRIPT_BYTES_READ.with(|c| c.get()),
-    )
-}
-
 fn transcript_titles_cache() -> &'static Mutex<TranscriptTitlesCache> {
     static CACHE: OnceLock<Mutex<TranscriptTitlesCache>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
@@ -596,14 +580,6 @@ fn claude_transcript_titles_inner(
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, entry);
     titles
-}
-
-#[cfg(test)]
-pub(crate) fn claude_transcript_titles(
-    keep: &Path,
-    session: &str,
-) -> (Option<String>, Option<String>) {
-    claude_transcript_titles_inner(keep, session, true)
 }
 
 fn name_of_in_keep_inner(

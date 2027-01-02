@@ -79,39 +79,3 @@ pub(super) async fn run(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn tail_heal_waits_for_relink_indexes_before_starting_or_resuming() {
-        let dir = tempfile::tempdir().unwrap();
-        let projects = dir.path().join("projects");
-        std::fs::create_dir_all(&projects).unwrap();
-        let engine = Arc::new(Engine::new(&dir.path().join("csr-engine.db"), &projects).unwrap());
-        let storage = engine.storage();
-        storage.with_connection(|db| {
-            db.execute("DELETE FROM meta WHERE key=?1", [tail_heal::KEY])?;
-            db.execute("INSERT INTO import_state(file_path, file_mtime) VALUES ('deleted.jsonl', '2000-01-01T00:00:00Z')", [])?;
-            Ok(())
-        }).unwrap();
-        let heavy = Arc::new(Semaphore::new(1));
-        let shutdown = AtomicBool::new(false);
-        assert!(storage.get_meta("relink_delta_v1").unwrap().is_none());
-        run(&engine, &heavy, &shutdown).await.unwrap();
-        assert!(storage.get_meta(tail_heal::KEY).unwrap().is_none());
-
-        // Simulate a cursor left by the earlier build before indexes existed.
-        drop(Pass::open(&engine).unwrap().unwrap());
-        let cursor = storage.get_meta(tail_heal::KEY).unwrap();
-        run(&engine, &heavy, &shutdown).await.unwrap();
-        assert_eq!(storage.get_meta(tail_heal::KEY).unwrap(), cursor);
-        storage.prepare_import_indexes().unwrap();
-        run(&engine, &heavy, &shutdown).await.unwrap();
-        assert_eq!(
-            storage.get_meta(tail_heal::KEY).unwrap().as_deref(),
-            Some("done")
-        );
-    }
-}

@@ -145,7 +145,3 @@ fn schema_names(conn: &Connection, what: &str) -> Vec<String> {
         .filter(shaped)
         .collect()
 }
-
-#[cfg(test)]
-#[path = "recheck_tests.rs"]
-mod tests;

@@ -22,8 +22,6 @@ use crate::temporal;
 #[path = "session_start_render.rs"]
 mod render;
 use render::render_to;
-#[cfg(test)]
-use render::{focus_text_from_output_line, is_session_framing_line, nothing_rendered_note};
 
 /// Regex for stripping XML-like tags from preview text (e.g. <local-command-caveat>).
 /// Capped at 50 chars to prevent ReDoS on malformed input (codex R-10).
@@ -1978,7 +1976,3 @@ fn story_is_csr_text(content: &str) -> bool {
 #[cfg(test)]
 #[path = "session_start_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "start_block_probe.rs"]
-mod start_block_probe;

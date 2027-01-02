@@ -90,21 +90,3 @@ pub(super) fn merge(
     front.append(order);
     *order = front;
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn need_three_copies_in_first_five() {
-        let q="Remember the previous investigation into unreliable library scans and the queue of updates that were scheduled after indexing finished but before the acknowledgements had been synced from the other computers last month?";
-        let reply =
-            format!("user: {q}\nassistant: We delayed updates until after synchronization.");
-        let echo = format!("user: {q}\nassistant: I'll check.");
-        let kw = format!("[keyword] {echo}");
-        let c = echo.as_str();
-        let r = reply.as_str();
-        assert!(saturated(q, [c, r, c, r, kw.as_str()].into_iter()));
-        assert!(!saturated(q, [r, r, c, r, c, c].into_iter()));
-        assert!(!saturated(q, [r, r, r, r, r].into_iter()));
-    }
-}

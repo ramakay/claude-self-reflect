@@ -76,9 +76,6 @@ mod verify;
 pub(crate) mod wake_setting;
 pub mod wake_wait;
 
-#[cfg(test)]
-mod late_edit_tests;
-
 /// Explicitly unlock at the end of the operation. A helper forked by another
 /// thread can still hold a duplicate of this open file description until exec.
 /// Closing the file alone would leave the lock to that copy, and a caller that

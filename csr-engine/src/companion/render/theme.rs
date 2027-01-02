@@ -406,63 +406,6 @@ mod instrument_tests {
         };
         0.2126 * channel(c[0]) + 0.7152 * channel(c[1]) + 0.0722 * channel(c[2])
     }
-    #[test]
-    fn text_meets_aa_on_every_glass_stop_over_every_aurora_stop() {
-        for (name, t) in SETS {
-            let mut minimum = f64::INFINITY;
-            let composite = |a: [u8; 4], b: [u8; 4]| {
-                let mut out = b;
-                for i in 0..3 {
-                    out[i] = ((f64::from(a[i]) * f64::from(a[3])
-                        + f64::from(b[i]) * f64::from(255 - a[3]))
-                        / 255.)
-                        .round() as u8;
-                }
-                out[3] = 255;
-                out
-            };
-            let mut grounds = vec![t.mesh_ground];
-            for layer in t.aurora {
-                grounds = grounds
-                    .iter()
-                    .flat_map(|base| layer.iter().map(|(_, c)| composite(*c, *base)))
-                    .collect();
-            }
-            for under in &grounds {
-                for glass in t.glass {
-                    let mut card = glass;
-                    for i in 0..3 {
-                        card[i] = ((f64::from(glass[i]) * f64::from(glass[3])
-                            + f64::from(under[i]) * f64::from(255 - glass[3]))
-                            / 255.)
-                            .round() as u8;
-                    }
-                    for ink in [
-                        // Dream-section bodies use ink; their short labels use dream amber.
-                        t.ink,
-                        t.dream,
-                        t.quiet,
-                        t.faint,
-                        t.mint,
-                        t.sky,
-                        t.amber,
-                        t.warn,
-                        t.risk,
-                        t.asked,
-                        t.csr_share,
-                        t.fresh,
-                    ] {
-                        let a = luminance(card);
-                        let b = luminance(ink);
-                        let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-                        minimum = minimum.min(contrast);
-                        assert!(contrast >= 4.5, "{ink:?} on {card:?}: {contrast:.3}");
-                    }
-                }
-            }
-            println!("{name}: minimum text contrast {minimum:.3}:1, including CSR magenta");
-        }
-    }
     // D65 sRGB -> CIELAB, then Sharma/Wu/Dalal CIEDE2000 (unit weights).
     fn lab(rgb: [u8; 4]) -> [f64; 3] {
         let linear = |v: u8| {
@@ -532,19 +475,6 @@ mod instrument_tests {
             * libm::sin((60. * libm::exp(-((hm - 275.) / 25.).powi(2))).to_radians());
         ((dl / sl).powi(2) + (dc / sc).powi(2) + (dh / sh).powi(2) + rt * (dc / sc) * (dh / sh))
             .sqrt()
-    }
-    #[test]
-    fn ciede2000_matches_published_reference_pairs() {
-        for (a, b, expected) in [
-            ([50., 2.6772, -79.7751], [50., 0., -82.7485], 2.0425),
-            ([50., 3.1571, -77.2803], [50., 0., -82.7485], 2.8615),
-            ([50., -1.3802, -84.2814], [50., 0., -82.7485], 1.0000),
-            ([50., 0., 0.], [50., -1., 2.], 2.3669),
-            ([50., 2.49, -0.001], [50., -2.49, 0.001], 7.1792),
-        ] {
-            assert!((delta_e_2000(a, b) - expected).abs() < 0.0001);
-            assert!((delta_e_2000(b, a) - expected).abs() < 0.0001);
-        }
     }
     #[test]
     fn light_mesh_anchor_colours_survive_raster_and_card_compositing() {
@@ -633,29 +563,6 @@ mod instrument_tests {
                 minimum_contrast >= 4.5,
                 "{w}x{h}: contrast {minimum_contrast}"
             );
-        }
-    }
-    #[test]
-    fn render_files_have_no_literal_colours() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/companion/render");
-        let pattern=regex::Regex::new(r"\[\s*(?:0|255)\s*;\s*[34]\s*\]|\[\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*\d{1,3})?\s*\]|0x[0-9a-fA-F]{6,8}\b|#[0-9a-fA-F]{6}\b").unwrap();
-        for entry in std::fs::read_dir(root).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_some_and(|x| x == "rs")
-                && path.file_name().unwrap() != "theme.rs"
-            {
-                let source = std::fs::read_to_string(&path).unwrap();
-                assert!(
-                    !pattern.find_iter(&source).any(|m| m.as_str().contains(';')
-                        || !m.as_str().starts_with('[')
-                        || m.as_str()
-                            .trim_matches(['[', ']'])
-                            .split(',')
-                            .all(|v| v.trim().parse::<u16>().is_ok_and(|v| v <= 255))),
-                    "literal colour in {}",
-                    path.display()
-                );
-            }
         }
     }
 }

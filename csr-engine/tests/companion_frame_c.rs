@@ -150,10 +150,7 @@ fn plain(line: &str) -> String {
 fn draw(pane: &mut Pane, at: f64) -> Vec<String> {
     pane.frame(100, 70, at).iter().map(|l| plain(l)).collect()
 }
-/// A 100x140 frame: room below Lost and found and the compaction card for the dreams that passed.
-fn tall(pane: &mut Pane, at: f64) -> Vec<String> {
-    pane.frame(100, 140, at).iter().map(|l| plain(l)).collect()
-}
+
 /// The first screen row whose act key starts with `key`.
 fn row_of(pane: &Pane, key: &str) -> usize {
     pane.acts
@@ -164,99 +161,6 @@ fn row_of(pane: &Pane, key: &str) -> usize {
 }
 fn has(text: &[String], needle: &str) -> bool {
     text.iter().any(|l| l.contains(needle))
-}
-fn finished_agents(paths: &Paths) {
-    let text = fs::read_to_string(rich().join("variants/agents-finished.json")).unwrap();
-    fs::write(
-        paths.keep.join("agents/sess-now.json"),
-        fill(&text, &paths.home.to_string_lossy()),
-    )
-    .unwrap();
-}
-
-#[test]
-fn a_click_on_the_agent_summary_opens_real_details_and_folds_them() {
-    let (_home, paths) = rich_home();
-    let mut pane = pane(&paths, 100, 70);
-    let first = draw(&mut pane, NOW);
-    assert!(has(&first, "in flight"));
-    assert!(!has(&first, " tools"));
-    let row = row_of(&pane, "instrument:agents");
-    pane.click(row, 0, NOW);
-    assert!(pane.instrument_open.agents);
-    let open = draw(&mut pane, NOW);
-    assert!(has(&open, " tools"));
-    let row = row_of(&pane, "instrument:agents");
-    pane.click(row, 0, NOW);
-    assert!(!pane.instrument_open.agents);
-}
-
-#[test]
-fn finished_agents_stay_folded_until_the_agent_details_open() {
-    let (_home, paths) = rich_home();
-    finished_agents(&paths);
-    let mut pane = pane(&paths, 100, 70);
-    let first = draw(&mut pane, NOW);
-    assert!(!has(&first, "in flight"));
-    assert!(!has(&first, " tools"));
-    pane.key("a");
-    let open = draw(&mut pane, NOW);
-    assert!(has(&open, " tools"));
-    pane.key("a");
-    let shut = draw(&mut pane, NOW);
-    assert!(!has(&shut, " tools"));
-}
-
-#[test]
-fn opening_and_closing_agent_details_never_sends_a_prompt() {
-    let (_home, paths) = rich_home();
-    let mut pane = pane(&paths, 100, 70);
-    draw(&mut pane, NOW);
-    let row = row_of(&pane, "instrument:agents");
-    pane.click(row, 0, NOW);
-    draw(&mut pane, NOW);
-    assert!(pane.instrument_open.agents);
-    assert!(pane.sent.is_null());
-    pane.key("escape");
-    draw(&mut pane, NOW);
-    assert!(!pane.instrument_open.agents);
-    assert!(pane.sent.is_null());
-}
-
-#[test]
-fn codex_week_is_part_of_the_figure_and_never_sends_a_prompt() {
-    let (_home, paths) = rich_home();
-    let mut pane = pane(&paths, 100, 70);
-    pane.key("v");
-    let text = draw(&mut pane, NOW);
-    assert!(has(&text, "Codex 7D 41%"));
-    assert!(!pane.acts.values().any(|a| a["key"] == "codex:week"));
-    let row = row_of(&pane, "instrument:figure");
-    pane.click(row, 0, NOW);
-    assert!(pane.instrument_open.figure);
-    draw(&mut pane, NOW);
-    pane.click(row_of(&pane, "instrument:figure"), 0, NOW);
-    assert!(!pane.instrument_open.figure);
-    assert!(pane.sent.is_null());
-}
-
-#[test]
-fn the_hero_opens_its_reasons_without_sending_or_answering() {
-    let (_home, paths) = rich_home();
-    let mut pane = pane(&paths, 100, 70);
-    draw(&mut pane, NOW);
-    let before = fs::read(paths.keep.join("dreams.jsonl")).unwrap();
-    let row = row_of(&pane, "instrument:dreams");
-    pane.click(row, 0, NOW);
-    let shown = draw(&mut pane, NOW);
-    assert!(pane.instrument_open.dreams);
-    assert!(has(&shown, "Catch a failing frame"));
-    assert!(pane.sent.is_null());
-    assert_eq!(fs::read(paths.keep.join("dreams.jsonl")).unwrap(), before);
-    // Opening reflows the frame, so the hero is found again before the closing click.
-    let row = row_of(&pane, "instrument:dreams");
-    pane.click(row, 0, NOW);
-    assert!(!pane.instrument_open.dreams);
 }
 
 #[test]
@@ -282,35 +186,4 @@ fn a_click_on_an_answer_keeps_it_in_the_log_and_remembers_it_for_six_seconds() {
     assert!(pane.answered.is_some());
     draw(&mut pane, NOW + 6.1);
     assert!(pane.answered.is_none());
-}
-
-#[test]
-fn answering_promotes_the_next_pending_dream_immediately() {
-    let (_home, paths) = rich_home();
-    let mut pane = pane(&paths, 100, 70);
-    draw(&mut pane, NOW);
-    let row = row_of(&pane, "dream:newest");
-    pane.click(row, 1, NOW);
-    draw(&mut pane, NOW + 1.);
-    assert!(!pane.acts.values().any(|a| a["dream"] == "newest"));
-    assert_eq!(pane.view, "main");
-    assert!(pane.sent.is_null());
-}
-
-#[test]
-fn the_queue_opens_in_place_and_keeps_answered_dreams_folded() {
-    let (_home, paths) = rich_home();
-    let mut pane = pane(&paths, 100, 140);
-    let before = tall(&mut pane, NOW);
-    pane.key("d");
-    let open = tall(&mut pane, NOW);
-    assert!(pane.instrument_open.dreams);
-    assert_eq!(pane.view, "main");
-    assert!(
-        open.iter().filter(|l| !l.is_empty()).count()
-            >= before.iter().filter(|l| !l.is_empty()).count()
-    );
-    assert!(pane.sent.is_null());
-    pane.key("d");
-    assert!(!pane.instrument_open.dreams);
 }

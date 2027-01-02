@@ -1265,30 +1265,6 @@ fn is_headless_scratchpad_namespace(project_name: &str) -> bool {
     project_name.contains("-scratchpad-")
 }
 
-/// Project namespaces in the same family as `project` (per
-/// `cross_project::same_project_family_at_root`), plus `project` itself,
-/// resolved against `projects_root`. Hermetic seam for tests only — the
-/// production entry point is `recent_work_family_projects`, which goes
-/// through the crate's cached `same_project_family` instead of this
-/// uncached, explicit-root variant (see that function's doc comment).
-/// Mirrors the pattern in `storage::codegraph::family_projects`.
-#[cfg(test)]
-fn recent_work_family_projects_at_root(
-    conn: &Connection,
-    project: &str,
-    projects_root: &Path,
-) -> Result<Vec<String>> {
-    let mut projects = list_project_names(conn, "", i64::MAX as usize)?;
-    projects.retain(|candidate| {
-        crate::search::cross_project::same_project_family_at_root(project, candidate, projects_root)
-            && !is_headless_scratchpad_namespace(candidate)
-    });
-    if !projects.iter().any(|p| p == project) {
-        projects.push(project.to_string());
-    }
-    Ok(projects)
-}
-
 /// `home`-parameterized double of `recent_work_family_projects`. Uses the
 /// cached-`is_dir`, explicit-root `same_project_family_at_cached_root` (same
 /// process-lifetime memo, same performance characteristics as the crate's

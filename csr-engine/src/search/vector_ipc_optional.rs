@@ -49,26 +49,3 @@ impl SearchEngine {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_failed_optional_lookup_is_an_error_and_leaves_the_daemon_state_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let proxy = Arc::new(VectorProxy::new(
-            VectorClient::for_database(&dir.path().join("csr-engine.db")).unwrap(),
-            Arc::new(Storage::open_memory().unwrap()),
-        ));
-        let engine = SearchEngine::proxied(Arc::clone(&proxy));
-        let started = Instant::now();
-        let deadline = started + Duration::from_millis(80);
-        assert!(engine
-            .search_chunks_once(&[0.0; 4], 400, 0.0, deadline)
-            .is_err());
-        assert!(started.elapsed() < Duration::from_secs(1));
-        assert_eq!(proxy.failures(), 0);
-        assert_eq!(proxy.path(), PATH_UNKNOWN);
-    }
-}

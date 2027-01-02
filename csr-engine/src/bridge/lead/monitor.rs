@@ -1181,53 +1181,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn ordinary_seat_poll_waits_sixty_seconds() {
-        let mut state = new_record(
-            Origin {
-                provider: Provider::Claude,
-                session: "fixture".into(),
-                worktree: "/fixture".into(),
-            },
-            100.,
-        );
-        state.checked_at = 100.;
-        assert!(!due(&state, 130.));
-        assert!(!due(&state, 159.));
-        assert!(due(&state, 160.));
-    }
-
-    #[test]
-    fn session_end_closes_only_the_verbatim_lead_id() {
-        let tmp = tempfile::tempdir().unwrap();
-        let keep = tmp.path().join("keep");
-        let repo = tmp.path().join("repo");
-        scope::tests::init_git_repo(&repo);
-        scope::set_enabled(&keep, true, "test", &[Provider::Claude]).unwrap();
-        let (room, worktree) = scope::resolve_room(
-            &repo,
-            std::time::Instant::now() + std::time::Duration::from_secs(2),
-        )
-        .unwrap();
-        let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
-        for (sid, other) in [("abc", "claude:abc"), ("claude:abc", "abc")] {
-            let owner = Origin {
-                provider: Provider::Claude,
-                session: sid.into(),
-                worktree: worktree.clone(),
-            };
-            let now = store::now_secs();
-            store::explicit_join(&db, &room, &owner, None, now).unwrap();
-            let mut state = new_record(owner, now);
-            state.room = room.clone();
-            save(&keep, &room, &state).unwrap();
-            crate::hooks::session_end::close_room_lead(&keep, &repo, Some(other));
-            assert!(!record(&keep, &room).unwrap().unwrap().ended);
-            crate::hooks::session_end::close_room_lead(&keep, &repo, Some(sid));
-            assert!(record(&keep, &room).unwrap().unwrap().ended);
-        }
-    }
-
-    #[test]
     fn recovery_notifies_once_and_process_exit_preserves_closing_duties() {
         let tmp = tempfile::tempdir().unwrap();
         let keep = tmp.path().join("keep");

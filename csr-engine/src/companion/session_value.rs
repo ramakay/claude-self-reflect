@@ -286,7 +286,3 @@ impl SessionValue {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "session_value_tests.rs"]
-mod tests;

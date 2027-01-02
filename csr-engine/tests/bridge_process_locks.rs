@@ -1,8 +1,5 @@
 //! Use a second process because F_GETLK omits locks belonging to its caller.
-use csr_engine::bridge::store::BridgeStore;
 use std::os::fd::AsRawFd;
-use std::path::Path;
-use std::process::Command;
 
 const PROBE: &str = "CSR_TEST_BRIDGE_QUERY_POSIX_LOCK";
 
@@ -24,26 +21,4 @@ fn child_observes_sqlite_reader_lock() {
         0
     );
     assert_ne!(i64::from(lock.l_type), i64::from(libc::F_UNLCK));
-}
-
-fn assert_parent_lock(path: &Path) {
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "child_observes_sqlite_reader_lock"])
-        .env(PROBE, path)
-        .status()
-        .unwrap();
-    assert!(status.success());
-}
-
-#[test]
-fn second_store_open_preserves_first_connections_posix_lock() {
-    let keep = tempfile::tempdir().unwrap();
-    let path = keep.path().join("bridge.db");
-    let first = BridgeStore::open(&path).unwrap();
-    assert_parent_lock(&path);
-    let second = BridgeStore::open(&path).unwrap();
-    assert_parent_lock(&path);
-    drop(second);
-    assert_parent_lock(&path);
-    drop(first);
 }

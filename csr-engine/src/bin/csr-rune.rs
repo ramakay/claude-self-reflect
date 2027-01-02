@@ -14,7 +14,7 @@ mod native_cases;
 #[path = "../../tests/support/window_input.rs"]
 mod window_input;
 #[cfg(test)]
-use window_input::{input, interrupt};
+use window_input::input;
 #[path = "rune_ui/story.rs"]
 pub(crate) mod story;
 #[path = "rune_ui/theme.rs"]

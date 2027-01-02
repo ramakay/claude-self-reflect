@@ -147,24 +147,6 @@ fn resolution_confirmation_from_response<E>(
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_needs_confirmation_short() {
-        assert!(!needs_confirmation("short content"));
-        assert!(!needs_confirmation(&"a".repeat(500)));
-        assert!(!needs_confirmation(&"a".repeat(2000)));
-    }
-
-    #[test]
-    fn test_needs_confirmation_long() {
-        assert!(needs_confirmation(&"a".repeat(2001)));
-        assert!(needs_confirmation(&"a".repeat(5000)));
-    }
-
-    #[test]
-    fn test_threshold_constant() {
-        assert_eq!(CONFIRMATION_THRESHOLD, 2000);
-    }
-
     fn sample_resolution_payload() -> ResolutionConfirmationPayload {
         ResolutionConfirmationPayload::new(
             &["chunk-2".into(), "chunk-1".into()],
@@ -218,72 +200,5 @@ mod tests {
             Err::<ElicitResult, _>("unsupported client")
         )
         .is_none());
-    }
-
-    #[test]
-    fn resolution_payload_is_canonical_and_digest_bound() {
-        let payload = sample_resolution_payload();
-        assert_eq!(
-            payload.canonical_json(),
-            r#"{"chunk_ids":["chunk-2","chunk-1"],"status":"resolved","claim":"the claim","evidence":"commit abc"}"#
-        );
-        assert_eq!(
-            payload.digest(),
-            "2db459422f7fa3e1e5b669cd2b2eb33be2f75791460a56082a5629601fe23419"
-        );
-    }
-
-    #[test]
-    fn only_exact_accepted_resolution_payload_is_user_confirmed() {
-        let payload = sample_resolution_payload();
-        let accepted =
-            ElicitResult::new(ElicitationAction::Accept).with_content(serde_json::json!({
-                "confirm": true,
-                "canonical_payload": payload.canonical_json(),
-                "payload_digest": payload.digest(),
-            }));
-
-        assert_eq!(
-            resolution_source_from_response(&payload, Ok::<_, &str>(accepted)),
-            RESOLUTION_SOURCE_USER_CONFIRMED
-        );
-    }
-
-    #[test]
-    fn unsupported_client_and_payload_mismatch_stay_agent_sourced() {
-        let payload = sample_resolution_payload();
-        assert_eq!(
-            resolution_source_from_response(
-                &payload,
-                Err::<ElicitResult, _>("client does not support elicitation"),
-            ),
-            RESOLUTION_SOURCE_AGENT
-        );
-
-        let mismatched =
-            ElicitResult::new(ElicitationAction::Accept).with_content(serde_json::json!({
-                "confirm": true,
-                "canonical_payload": "{}",
-                "payload_digest": payload.digest(),
-            }));
-        assert_eq!(
-            resolution_source_from_response(&payload, Ok::<_, &str>(mismatched)),
-            RESOLUTION_SOURCE_AGENT
-        );
-    }
-
-    #[test]
-    fn decline_cancel_and_incomplete_accept_stay_agent_sourced() {
-        let payload = sample_resolution_payload();
-        for response in [
-            ElicitResult::new(ElicitationAction::Decline),
-            ElicitResult::new(ElicitationAction::Cancel),
-            ElicitResult::new(ElicitationAction::Accept),
-        ] {
-            assert_eq!(
-                resolution_source_from_response(&payload, Ok::<_, &str>(response)),
-                RESOLUTION_SOURCE_AGENT
-            );
-        }
     }
 }

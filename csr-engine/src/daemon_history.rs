@@ -243,7 +243,3 @@ pub fn summarize(events: &[Event], now: DateTime<Utc>) -> StartHistory {
 pub fn summary_in(home: &Path, now: DateTime<Utc>) -> Option<StartHistory> {
     read(&path_in(home)).map(|events| summarize(&events, now))
 }
-
-#[cfg(test)]
-#[path = "daemon_history_tests.rs"]
-mod tests;

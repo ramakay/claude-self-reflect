@@ -179,7 +179,3 @@ pub fn remove(keep: &Path, folder: &Path) -> Result<Option<PathBuf>> {
     write_list(keep, &folders)?;
     Ok(Some(gone))
 }
-
-#[cfg(test)]
-#[path = "folder_rooms_tests.rs"]
-mod tests;

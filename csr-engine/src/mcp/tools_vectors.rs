@@ -2,10 +2,6 @@ use super::*;
 use crate::mcp::multiquery::interleave;
 use crate::search::SearchResult;
 
-#[cfg(all(test, unix))]
-#[path = "tools_vectors_tests.rs"]
-mod tests;
-
 pub(super) struct Candidates {
     pub variant_pages: Vec<Vec<String>>,
     pub chunks: Vec<SearchResult>,

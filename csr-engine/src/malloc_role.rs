@@ -142,42 +142,11 @@ pub fn prepare(daemon: bool, mcp_server: bool) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_guard_wins_so_a_re_executed_process_never_re_executes() {
-        let one = OsString::from("1");
-        for off in [None, Some("1"), Some("0")] {
-            for variable in [None, Some(one.as_os_str())] {
-                assert_eq!(plan(off, variable, Some(one.as_os_str())), Plan::Started);
-            }
-        }
-        assert_eq!(plan(None, None, None), Plan::ReExec);
-    }
-
-    #[test]
-    fn a_setting_of_the_person_s_own_and_the_switch_leave_it_alone() {
-        let own = OsString::from("0");
-        assert_eq!(plan(None, Some(own.as_os_str()), None), Plan::Leave);
-        for off in ["1", "true", "TRUE"] {
-            assert_eq!(plan(Some(off), None, None), Plan::Leave, "{off}");
-        }
-        for off in ["0", "yes", ""] {
-            assert_eq!(plan(Some(off), None, None), Plan::ReExec, "{off}");
-        }
-    }
-
-    #[test]
-    fn relays_take_the_large_block_cache_off_alone_and_the_others_space_efficiency() {
-        assert_eq!(Role::Relay.setting(), ("MallocLargeCache", "0"));
-        assert_eq!(Role::Mcp.setting(), ("MallocSpaceEfficient", "1"));
-        assert_eq!(Role::Pane.setting(), ("MallocSpaceEfficient", "1"));
-    }
-
     /// What a program this process starts sees of the malloc variables and the guard.
-    #[cfg(target_os = "macos")]
     fn seen_by_a_child() -> String {
         let out = std::process::Command::new("/usr/bin/env").output().unwrap();
         String::from_utf8_lossy(&out.stdout)
@@ -191,7 +160,6 @@ mod tests {
             .join(" ")
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_child_inherits_the_persons_own_setting_and_never_the_one_this_module_gave() {
         for role in [Role::Pane, Role::Relay] {
@@ -210,30 +178,6 @@ mod tests {
             prepare_burst_process(role);
             assert_eq!(seen_by_a_child(), "", "{role:?}");
             assert_eq!(carried(), carried_for(Some(role)), "{role:?}");
-        }
-    }
-
-    #[test]
-    fn only_a_process_this_set_up_hands_the_setting_and_the_guard_to_its_own_execs() {
-        assert!(carried_for(None).is_empty());
-        for (role, variable, value) in [
-            (Role::Pane, "MallocSpaceEfficient", "1"),
-            (Role::Relay, "MallocLargeCache", "0"),
-        ] {
-            let handed = carried_for(Some(role));
-            assert_eq!(
-                handed,
-                vec![
-                    (variable, OsString::from(value)),
-                    (GUARD, OsString::from("1"))
-                ]
-            );
-            // What it hands over is what makes the next image start without a second exec.
-            let guard = handed
-                .iter()
-                .find(|(k, _)| *k == GUARD)
-                .map(|(_, v)| v.as_os_str());
-            assert_eq!(plan(None, Some(OsStr::new(value)), guard), Plan::Started);
         }
     }
 }

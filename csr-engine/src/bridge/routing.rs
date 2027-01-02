@@ -1295,7 +1295,3 @@ pub(crate) fn preview(
     }
     .routing(None, false)
 }
-
-#[cfg(test)]
-#[path = "routing_tests.rs"]
-mod tests;

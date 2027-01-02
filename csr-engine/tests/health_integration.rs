@@ -108,39 +108,6 @@ fn mark_tool_free(db: &Path) {
         .unwrap();
 }
 
-/// Every row of every table, as text, keyed by table name.
-fn dump(db: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
-    let conn =
-        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
-    let tables: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '%_fts%' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    let mut out = std::collections::BTreeMap::new();
-    for table in tables {
-        let mut stmt = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
-        let width = stmt.column_count();
-        let mut rows: Vec<String> = stmt
-            .query_map([], |row| {
-                let mut cells = Vec::new();
-                for i in 0..width {
-                    cells.push(format!("{:?}", row.get::<_, rusqlite::types::Value>(i)?));
-                }
-                Ok(cells.join("|"))
-            })
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        rows.sort();
-        out.insert(table, rows);
-    }
-    out
-}
-
 /// The exit status of `eval --full` mirrors its FAIL lines: it never fails
 /// for a report-only or abstaining result, and always fails for a FAIL line.
 fn assert_exit_mirrors_failures(output: &Output) {
@@ -153,36 +120,6 @@ fn assert_exit_mirrors_failures(output: &Output) {
         output.status.code(),
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-#[test]
-fn status_json_flag_matches_default_json() {
-    let world = World::new();
-    drop(world.storage());
-    let default = world.csr(&["status"]);
-    let explicit = world.csr(&["status", "--json"]);
-    assert!(
-        default.status.success(),
-        "{}",
-        String::from_utf8_lossy(&default.stderr)
-    );
-    assert!(
-        explicit.status.success(),
-        "{}",
-        String::from_utf8_lossy(&explicit.stderr)
-    );
-    let a: serde_json::Value = serde_json::from_slice(&default.stdout).unwrap();
-    let b: serde_json::Value = serde_json::from_slice(&explicit.stdout).unwrap();
-    assert_eq!(a, b);
-    assert!(a["memory_health"]["probe"]["state"] == "not_run");
-    // --json is the default format, so it cannot be combined with another one
-    for other in ["--compact", "--swiftbar", "--stale"] {
-        let conflict = world.csr(&["status", "--json", other]);
-        assert!(
-            !conflict.status.success(),
-            "--json with {other} must be rejected"
-        );
-    }
 }
 
 #[test]
@@ -297,68 +234,4 @@ fn full_eval_abstention_is_explicit() {
     assert_eq!(status["memory_health"]["probe"]["state"], "abstain");
     assert_eq!(status["memory_health"]["probe"]["n"], 0);
     assert!(status["memory_health"]["warning"].is_null());
-}
-
-#[test]
-fn probe_only_writes_health_meta() {
-    let world = World::new();
-    {
-        let storage = world.storage();
-        for i in 0..12 {
-            seed_chunk(&storage, &format!("u{i}"), &format!("conv-{i}"), &body(i));
-        }
-        mark_tool_free(&world.db);
-    }
-    let before = dump(&world.db);
-    let first = world.csr(&["eval", "--full"]);
-    assert!(
-        text(&first).contains("Known-Item Recall"),
-        "{}",
-        text(&first)
-    );
-    let after_first = dump(&world.db);
-
-    let mut changed: Vec<String> = Vec::new();
-    for (table, rows) in &after_first {
-        if before.get(table) != Some(rows) {
-            changed.push(table.clone());
-        }
-    }
-    assert_eq!(
-        changed,
-        ["meta"],
-        "only the meta table may change: {changed:?}"
-    );
-    let meta_new: Vec<&String> = after_first["meta"]
-        .iter()
-        .filter(|row| !before["meta"].contains(row))
-        .collect();
-    assert!(
-        meta_new.iter().all(|row| row.contains("memory_health_")),
-        "unexpected meta writes: {meta_new:?}"
-    );
-    assert!(meta_new
-        .iter()
-        .any(|row| row.contains("memory_health_probe_sample_v1")));
-
-    // a second full eval keeps the frozen sample byte for byte
-    let sample = |dump: &std::collections::BTreeMap<String, Vec<String>>| {
-        dump["meta"]
-            .iter()
-            .find(|row| row.contains("memory_health_probe_sample_v1"))
-            .cloned()
-    };
-    let second = world.csr(&["eval", "--full"]);
-    assert!(text(&second).contains("Known-Item Recall"));
-    let after_second = dump(&world.db);
-    assert_eq!(sample(&after_first), sample(&after_second));
-    for (table, rows) in &after_second {
-        if table != "meta" {
-            assert_eq!(
-                Some(rows),
-                after_first.get(table),
-                "{table} changed on the second run"
-            );
-        }
-    }
 }

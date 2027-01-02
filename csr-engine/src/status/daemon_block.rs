@@ -43,14 +43,6 @@ pub(super) fn gather_daemon_for_db(
     daemon
 }
 
-/// The daemon's state under `home`. The lock path is home-based because the
-/// daemon takes it there whatever `--db-path` it serves. `full` reads the run
-/// record and the start history too; the compact statusline passes `false`.
-#[cfg(test)]
-pub(super) fn gather_daemon(home: Option<&Path>, full: bool) -> DaemonStatus {
-    gather_daemon_at(home, full, Utc::now())
-}
-
 pub(super) fn gather_daemon_at(
     home: Option<&Path>,
     full: bool,

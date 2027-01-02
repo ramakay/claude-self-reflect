@@ -121,7 +121,6 @@ impl Outside for Panes {
 pub struct Gear {
     pub seams: Seams,
     pub machine: Arc<Computer>,
-    pub panes: Arc<Panes>,
 }
 
 pub fn gear() -> Gear {
@@ -131,13 +130,9 @@ pub fn gear() -> Gear {
     let seams = Seams {
         compact,
         machine: machine.clone() as Arc<dyn guard::Machine>,
-        pane: panes.clone(),
+        pane: panes,
     };
-    Gear {
-        seams,
-        machine,
-        panes,
-    }
+    Gear { seams, machine }
 }
 
 /// What a band tree shows: its text, the labels of its buttons, and the keys they press with.
@@ -145,16 +140,11 @@ pub fn gear() -> Gear {
 pub struct Drawn {
     pub texts: Vec<String>,
     pub buttons: Vec<(String, String)>,
-    /// Whether the band drew anything at all (none: it left `beneath` as it was).
-    pub drew: bool,
 }
 
 impl Drawn {
     pub fn of(tree: Option<&Value>) -> Self {
-        let mut drawn = Drawn {
-            drew: tree.is_some(),
-            ..Drawn::default()
-        };
+        let mut drawn = Drawn::default();
         if let Some(tree) = tree {
             drawn.walk(tree);
         }
@@ -185,11 +175,6 @@ impl Drawn {
     pub fn has(&self, pattern: &str) -> bool {
         let re = regex::Regex::new(pattern).unwrap();
         self.texts.iter().any(|text| re.is_match(text))
-    }
-
-    /// Whether some text is exactly `text`.
-    pub fn says(&self, text: &str) -> bool {
-        self.texts.iter().any(|shown| shown == text)
     }
 
     pub fn has_button(&self, label: &str) -> bool {

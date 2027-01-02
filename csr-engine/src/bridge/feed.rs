@@ -1326,7 +1326,3 @@ pub fn run_cli(
     println!("{out}");
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "feed_tests.rs"]
-mod tests;

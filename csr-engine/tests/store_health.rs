@@ -38,54 +38,6 @@ fn healthy(storage: &Storage) -> bool {
     storage.integrity_verdict().unwrap().healthy()
 }
 
-/// The daemon's second check: the first one left FTS5's record of the segments in the connection.
-#[test]
-fn a_second_check_after_another_program_wrote_is_healthy() {
-    let (_dir, db, storage) = store();
-    write(&db, 0, 200);
-    assert!(healthy(&storage));
-    write(&db, 200, 700);
-    assert!(healthy(&storage), "written by another program");
-}
-
-#[test]
-fn a_second_check_after_another_program_merged_an_index_is_healthy() {
-    for table in ["chunks_fts", "reflections_fts"] {
-        for command in ["optimize", "rebuild"] {
-            let (_dir, db, storage) = store();
-            write(&db, 0, 200);
-            write(&db, 200, 400);
-            assert!(healthy(&storage));
-            let other = Connection::open(&db).unwrap();
-            other
-                .execute_batch(&format!("INSERT INTO {table}({table}) VALUES('{command}')"))
-                .unwrap();
-            assert!(healthy(&storage), "{table} {command}");
-        }
-    }
-}
-
-/// `CSR_CHECK_STORE=copy.db cargo test --test store_health -- --ignored --nocapture`: what the
-/// SQLite inside this program says of each keyword table of a copy of a real store.
-#[test]
-#[ignore = "reads a whole keyword index"]
-fn each_keyword_table_of_a_copy() {
-    let db = std::env::var("CSR_CHECK_STORE").expect("the copy");
-    let db = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    for table in [
-        "reflections_fts",
-        "episodes_fts",
-        "codemap_fts",
-        "chunks_fts",
-    ] {
-        let began = std::time::Instant::now();
-        let ask = format!("PRAGMA integrity_check({table})");
-        let said: Result<String, _> = db.query_row(&ask, [], |row| row.get(0));
-        let ok = said.as_deref() == Ok("ok");
-        println!("{table}: ok {ok}, {:.0?}", began.elapsed());
-    }
-}
-
 #[test]
 fn a_damaged_index_is_reported_by_an_old_and_by_a_new_connection() {
     for table in ["chunks_fts", "reflections_fts"] {

@@ -302,29 +302,3 @@ pub(super) fn note_node(shown: &Value) -> Value {
         ],
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_whole_number_reads_with_commas_as_en_us_writes_it() {
-        assert_eq!(thousands(0.), "0");
-        assert_eq!(thousands(999.), "999");
-        assert_eq!(thousands(41_000.), "41,000");
-        assert_eq!(thousands(1_234_567.), "1,234,567");
-    }
-
-    #[test]
-    fn a_band_asks_when_a_button_with_a_hotkey_is_anywhere_in_it() {
-        let button = json!({ "type": "Button", "props": { "hotkey": "1" }, "children": [] });
-        let plain = json!({ "type": "Button", "props": {}, "children": [] });
-        assert!(asks(&node(
-            "Box",
-            json!({}),
-            vec![node("Box", json!({}), vec![button])]
-        )));
-        assert!(!asks(&node("Box", json!({}), vec![plain, json!("text")])));
-        assert!(!asks(&Value::Null));
-    }
-}

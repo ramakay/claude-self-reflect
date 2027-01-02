@@ -287,12 +287,6 @@ impl Mirror<'_> {
 mod tests {
     use super::*;
 
-    fn staged(data: &Path, text: &[u8]) -> tempfile::NamedTempFile {
-        let mut frame = agent_temp(data).unwrap();
-        frame.write_all(&compress_frame(text).unwrap()).unwrap();
-        frame
-    }
-
     #[test]
     fn reader_opened_during_a_partial_append_sees_the_previous_frame() {
         let data = tempfile::tempdir().unwrap();
@@ -345,57 +339,5 @@ mod tests {
         assert_eq!(text, before);
         recover(&path, Some(&restored)).unwrap();
         assert_eq!(fs::read(&path).unwrap(), packed);
-    }
-
-    #[test]
-    fn an_open_prefix_cannot_append_to_a_replaced_inode() {
-        let data = tempfile::tempdir().unwrap();
-        let db = Storage::open(&data.path().join("test.db")).unwrap();
-        let mirror = Mirror::new(&db, data.path(), &data.path().join("projects"));
-        let rel = "agent-codex/test.jsonl";
-        let before = b"before\n";
-        let hash = blake3::hash(before).to_hex();
-        mirror
-            .install_agent(
-                rel,
-                staged(data.path(), before),
-                before.len() as u64,
-                hash.to_string(),
-            )
-            .unwrap();
-        let path = mirror.zst_path(rel);
-        let old = File::open(&path).unwrap();
-        let length = old.metadata().unwrap().len();
-        let replacement = b"replacement\n";
-        mirror
-            .install_agent(
-                rel,
-                staged(data.path(), replacement),
-                replacement.len() as u64,
-                blake3::hash(replacement).to_hex().to_string(),
-            )
-            .unwrap();
-        let prefix = AgentPrefix {
-            file: &old,
-            compressed: length,
-            uncompressed: before.len() as u64,
-            hash: hash.as_str(),
-            append: true,
-        };
-        assert!(mirror
-            .install_agent_update(
-                rel,
-                staged(data.path(), b"tail\n"),
-                0,
-                String::new(),
-                Some(prefix)
-            )
-            .is_err());
-        let mut text = Vec::new();
-        open_transcript(&path)
-            .unwrap()
-            .read_to_end(&mut text)
-            .unwrap();
-        assert_eq!(text, replacement);
     }
 }

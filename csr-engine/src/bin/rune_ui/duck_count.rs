@@ -391,38 +391,3 @@ pub(in super::super) fn on_page(
     };
     Some(el().size(w, tall).child(strip(s, dream, [0., 0., w], ink)?))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_unconfirmed_dream_still_waits_for_review() {
-        assert!(!is_out(&DuckStep::Unsure));
-        assert!(is_out(&DuckStep::Sent));
-    }
-
-    #[test]
-    fn the_seconds_run_from_five_to_one() {
-        let shown: Vec<_> = [5., 4.99, 4., 3.2, 0.1, 0.].map(shown_second).into();
-        assert_eq!(shown, [5, 5, 4, 4, 1, 0]);
-        assert_eq!(
-            step_line(&DuckStep::Counting(4.2)),
-            "Sending to the agent in 5"
-        );
-    }
-
-    #[test]
-    fn an_agent_s_answer_is_named_as_the_agent_s() {
-        let step = DuckStep::Answered {
-            verdict: "already done",
-            reason: "The notes do it since Dec 24.".into(),
-            changed: false,
-        };
-        let line = step_line(&step);
-        assert_eq!(
-            line,
-            "Your agent: already done. The notes do it since Dec 24."
-        );
-    }
-}

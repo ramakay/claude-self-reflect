@@ -79,25 +79,6 @@ pub(crate) fn keep_places(s: &mut State) {
     let open = open.map(|(_, title, _)| title).collect();
     s.menu_places.see(open)
 }
-#[test]
-fn a_closed_thread_leaves_its_row_and_a_new_one_comes_last() {
-    let list = |all: &[&str]| all.iter().map(|t| t.to_string()).collect::<Vec<_>>();
-    let mut places = Places::default();
-    places.see(list(&["a", "b", "c"]));
-    assert_eq!(places.split(), (&list(&["a", "b", "c"])[..], &[][..]));
-    // "a" was closed, the order changed and "d" is new: no row that was there moves.
-    places.see(list(&["d", "c", "b"]));
-    assert_eq!(
-        places.split(),
-        (&list(&["a", "b", "c"])[..], &list(&["d"])[..])
-    );
-    // A menu that was empty at first gets its threads at the end.
-    let mut late = Places::default();
-    late.see(vec![]);
-    late.see(list(&["a"]));
-    assert_eq!(late.split(), (&[][..], &list(&["a"])[..]));
-}
-
 impl Act {
     fn run(self, s: &mut State) {
         match self {

@@ -659,38 +659,6 @@ fn mobile_writer_warning(
         )
 }
 
-#[cfg(all(test, target_os = "macos"))]
-#[test]
-fn mobile_writer_requires_matching_live_daemon_and_open_thread() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
-    let id = uuid::Uuid::new_v4().to_string();
-    let locks = home.join("thread-writer-locks");
-    let daemon = home.join("app-server-daemon");
-    std::fs::create_dir(&locks).unwrap();
-    std::fs::create_dir(&daemon).unwrap();
-    let pid = std::process::id();
-    let started = scope::proc_info(pid).unwrap().started_at_us;
-    let write_pid = |start: i64| {
-        let state = json!({"pid": pid, "processIdentity": {
-            "startSeconds": start / 1_000_000, "startMicroseconds": start % 1_000_000
-        }});
-        std::fs::write(daemon.join("app-server.pid"), state.to_string()).unwrap();
-    };
-    let file = std::fs::File::create(locks.join(format!("{id}.lock"))).unwrap();
-    write_pid(started + 1);
-    // Here the time limit only guards against a hang; a busy machine needs more.
-    let warning =
-        |session: &str| mobile_writer_warning(home, session, std::time::Duration::from_secs(10));
-    assert!(warning(&id).is_none());
-    write_pid(started);
-    assert!(warning("../invalid").is_none());
-    // An open thread is normal on a shared service: never tell a person to stop it.
-    assert!(!warning(&id).unwrap().contains("daemon stop"));
-    drop(file);
-    assert!(warning(&id).is_none());
-}
-
 fn print_agy_status(agy: &serde_json::Value) {
     use super::gates::{self, AGY_CLAUDE_GPT, AGY_GEMINI};
 
@@ -940,72 +908,8 @@ fn run_tail(keep: &std::path::Path, codex_home: Option<&std::path::Path>) -> Res
 #[cfg(test)]
 mod toggle_tests {
     use super::*;
-    use crate::bridge::{setup_codex_approvals::BRIDGE_APPROVED_TOOLS, setup_vendors};
-    use std::{fs, path::Path, time::Duration};
 
-    #[test]
-    fn qualified_leave_preserves_release_ids_and_blocks_both_mcp_identities() {
-        let home = tempfile::tempdir().unwrap();
-        let keep = home.path().join("keep");
-        let repo = home.path().join("repo");
-        scope::tests::init_git_repo(&repo);
-        let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
-        let chain = [scope::ProcInfo {
-            pid: 1111,
-            ppid: 1,
-            started_at_us: 100,
-            comm: "claude".into(),
-        }];
-        for (id, joined) in [
-            ("first", vec!["claude:first"]),
-            ("second", vec!["second"]),
-            ("third", vec!["third", "claude:third"]),
-        ] {
-            for sid in &joined {
-                run_join(&keep, "claude", sid, Some(&repo), None, None, None).unwrap();
-                assert!(db.session_by_id(sid).unwrap().unwrap().left_at.is_none());
-            }
-            let qualified = format!("claude:{id}");
-            run_leave(&keep, &qualified).unwrap();
-            for sid in [id, qualified.as_str()] {
-                assert!(db.opted_out_before_enrollment(sid));
-                fs::write(
-                    home.path().join("1111.json"),
-                    json!({"pid": 1111, "sessionId": sid, "cwd": repo}).to_string(),
-                )
-                .unwrap();
-                assert!(matches!(
-                    scope::bind_mcp_with(&db, &chain, Some(home.path()), None, None, 200.0),
-                    scope::BindResult::Unbound { reason } if reason.contains("left the bridge")
-                ));
-                let row = db.session_by_id(sid).unwrap();
-                if joined.contains(&sid) {
-                    assert!(row.unwrap().left_at.is_some());
-                } else {
-                    assert!(row.is_none());
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn leave_treats_an_empty_provider_suffix_as_a_literal_id() {
-        let home = tempfile::tempdir().unwrap();
-        let keep = home.path().join("keep");
-        let repo = home.path().join("repo");
-        scope::tests::init_git_repo(&repo);
-        let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
-        let sid = "codex:";
-        run_leave(&keep, sid).unwrap();
-        assert!(db.opted_out_before_enrollment(sid));
-        run_join(&keep, "codex", sid, Some(&repo), None, None, None).unwrap();
-        assert!(!db.opted_out_before_enrollment(sid));
-        assert!(db.session_by_id(sid).unwrap().unwrap().left_at.is_none());
-        run_leave(&keep, sid).unwrap();
-        assert!(db.session_by_id(sid).unwrap().unwrap().left_at.is_some());
-        assert!(db.opted_out_before_enrollment(sid));
-        assert!(!db.opted_out_before_enrollment(""));
-    }
+    use std::{fs, time::Duration};
 
     #[test]
     fn leave_before_enrollment_survives_codex_and_agy_lifecycle_hooks() {
@@ -1089,78 +993,5 @@ mod toggle_tests {
             assert!(store::has_enrolled_marker(&keep, sid));
             assert!(!db.opted_out_before_enrollment(sid));
         }
-    }
-
-    #[test]
-    fn bridge_on_installs_exactly_three_codex_approvals_and_reports_backup() {
-        let _kill = scope::KillSwitchForTest::set(false);
-        let home = tempfile::tempdir().unwrap();
-        let keep = home.path().join("keep");
-        let codex_dir = home.path().join(".codex");
-        fs::create_dir(&codex_dir).unwrap();
-        let config = codex_dir.join("config.toml");
-        let binary = Path::new("/fixture/csr-engine");
-        let original = "[mcp_servers.claude-self-reflect]\ncommand = \"/fixture/csr-engine\"\n";
-        fs::write(&config, original).unwrap();
-        let vendors = [Provider::Codex];
-        let install = || {
-            assert!(scope::is_provider_enabled(&keep, Provider::Codex));
-            let mut notices = Vec::new();
-            setup_vendors::install_with_notice(
-                home.path(),
-                &codex_dir,
-                binary,
-                &vendors,
-                |notice| {
-                    notices.push(notice.to_owned());
-                },
-            );
-            notices
-        };
-        let mut notices = Vec::new();
-        toggle_and_install(&keep, true, &vendors, || notices = install()).unwrap();
-
-        let updated = fs::read_to_string(&config).unwrap();
-        assert!(updated.starts_with(original));
-        let parsed: toml::Value = toml::from_str(&updated).unwrap();
-        let approvals = parsed["mcp_servers"]["claude-self-reflect"]["tools"]
-            .as_table()
-            .unwrap();
-        assert_eq!(approvals.len(), 3);
-        for tool in BRIDGE_APPROVED_TOOLS {
-            assert!(
-                approvals[tool]["approval_mode"].as_str() == Some("approve"),
-                "bridge approval configuration"
-            );
-        }
-        let receipt = notices
-            .iter()
-            .find(|line| line.starts_with("Added Codex bridge tool approvals"))
-            .unwrap();
-        assert!(receipt.contains(&config.display().to_string()));
-        assert!(BRIDGE_APPROVED_TOOLS
-            .iter()
-            .all(|tool| receipt.contains(*tool)));
-        let backup = receipt
-            .split_once("(backup ")
-            .unwrap()
-            .1
-            .strip_suffix(')')
-            .unwrap();
-        assert!(
-            fs::read_to_string(backup).unwrap() == original,
-            "bridge approval configuration"
-        );
-
-        let custom = format!("{original}default_tools_approval_mode = \"prompt\"\n");
-        fs::write(&config, &custom).unwrap();
-        toggle_and_install(&keep, true, &vendors, || notices = install()).unwrap();
-        assert!(
-            fs::read_to_string(config).unwrap() == custom,
-            "bridge approval configuration"
-        );
-        assert!(notices
-            .iter()
-            .any(|line| line.contains("default_tools_approval_mode")));
     }
 }

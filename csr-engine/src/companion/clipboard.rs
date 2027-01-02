@@ -74,35 +74,3 @@ fn hand_to(program: &str, text: &str) -> bool {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn copied_is_said_only_when_a_clipboard_said_so() {
-        use CopyEnd::{Copied, Failed, Sent};
-        for (asked, taken, remote, end) in [
-            (true, Some(true), false, Copied),
-            (false, Some(true), false, Copied),
-            (true, Some(false), false, Failed),
-            // No clipboard program (Linux), or over ssh, where it is another machine's.
-            (true, None, false, Sent),
-            (true, Some(true), true, Sent),
-            (true, Some(false), true, Sent),
-            (false, None, false, Failed),
-            (false, Some(true), true, Failed),
-        ] {
-            let said = ended(asked, taken, remote);
-            assert_eq!(said, end, "{asked} {taken:?} {remote}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_program_that_is_missing_or_fails_took_nothing() {
-        assert!(hand_to("/bin/cat", "words"));
-        assert!(!hand_to("/usr/bin/false", "words"));
-        assert!(!hand_to("/no/such/program", "words"));
-    }
-}

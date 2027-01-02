@@ -736,7 +736,3 @@ fn sweep_unfinished(dir: &Path) {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "edit_spool_tests.rs"]
-mod tests;

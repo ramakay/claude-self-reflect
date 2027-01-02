@@ -138,6 +138,17 @@ jobs:
       - name: Build nextest archive
         run: cargo nextest archive --manifest-path csr-engine/Cargo.toml --locked --cargo-profile gate --archive-file "$RUNNER_TEMP/csr-tests.tar.zst"
 
+      - name: Check engine test count including ignored tests
+        run: |
+          cargo nextest list --manifest-path csr-engine/Cargo.toml --locked --cargo-profile gate \
+            --message-format json > "$RUNNER_TEMP/engine-tests.json"
+          count=$(jq -er '."test-count" | numbers' "$RUNNER_TEMP/engine-tests.json")
+          echo "Engine tests including ignored cases: $count"
+          if (( count < 1 || count >= 1000 )); then
+            echo "::error::Expected 1 to 999 engine tests on this platform, found $count."
+            exit 1
+          fi
+
       - name: Run doctests
         run: cargo test --manifest-path csr-engine/Cargo.toml --locked --profile gate --doc
 

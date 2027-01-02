@@ -456,7 +456,3 @@ pub(super) fn process_report(
     });
     lines
 }
-
-#[cfg(test)]
-#[path = "uninstall_residue_tests.rs"]
-mod tests;

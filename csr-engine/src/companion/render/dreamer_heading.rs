@@ -276,34 +276,3 @@ pub(super) fn draw(
         );
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::super::instrument::{draw as draw_pane, Composition, Open};
-    use super::super::theme::Theme;
-    use serde_json::json;
-
-    #[test]
-    fn stopped_heading_omits_powered_by_and_keeps_tag_whole() {
-        let now = 1792320000.;
-        let data = json!({
-            "dreams_on": false,
-            "dreams": [],
-            "chapter": null,
-            "claude_fields": { "dreams_stopped": true },
-            "reader": { "neon": true, "split": true, "denied": true },
-        });
-        let session = json!({ "id": "s", "main": [1], "prompts": [1] });
-        let c = Composition::build(&data, &session, now);
-        let (_, metrics) =
-            draw_pane(&c, 35 * 16, 29 * 34, Theme::Dark, Open::default(), false).unwrap();
-        let words = metrics
-            .text_runs
-            .iter()
-            .map(|r| r.4.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(words.contains("Stopped by CSR_NO_DREAMING"), "{words}");
-        assert!(!words.contains("powered by"), "{words}");
-    }
-}

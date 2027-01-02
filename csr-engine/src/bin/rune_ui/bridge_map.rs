@@ -1155,7 +1155,3 @@ impl State {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "bridge_map_tests.rs"]
-mod tests;

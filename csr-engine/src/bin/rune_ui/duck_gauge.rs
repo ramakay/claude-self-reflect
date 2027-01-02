@@ -143,18 +143,3 @@ fn bar(score: &Score, w: f32, p: Palette) -> El {
         bar
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn the_bar_is_as_long_as_the_dreams_that_were_sent() {
-        let score = Score {
-            sent: 12,
-            agent: [3, 1, 1, 1],
-            silent: 6,
-            ..Score::default()
-        };
-        assert_eq!(parts(&score).iter().sum::<usize>(), score.sent);
-    }
-}

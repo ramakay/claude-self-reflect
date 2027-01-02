@@ -169,7 +169,3 @@ pub(in crate::bridge) fn local_writer_is_open_at(
 ) -> bool {
     false
 }
-
-#[cfg(test)]
-#[path = "codex_writer_tests.rs"]
-mod tests;

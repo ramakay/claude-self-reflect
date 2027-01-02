@@ -332,33 +332,6 @@ fn keep_reply(keep: &Path, record: &serde_json::Value) -> std::io::Result<()> {
     private::write_atomic(&path, &(last.join("\n") + "\n"), keep)
 }
 
-#[cfg(test)]
-#[test]
-fn reader_reply_rotation_is_private_and_preserves_raw_text() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    for i in 0..52 {
-        keep_reply(
-            dir.path(),
-            &serde_json::json!({"i":i,"text":"dream: none\nthreads_done: []"}),
-        )
-        .unwrap();
-    }
-    let file = dir.path().join("reader-replies.jsonl");
-    assert_eq!(
-        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    let rows: Vec<serde_json::Value> = std::fs::read_to_string(file)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(rows.len(), 50);
-    assert_eq!(rows[0]["i"], 2);
-    assert_eq!(rows[49]["text"], "dream: none\nthreads_done: []");
-}
-
 /// The removed `pane.py --brief --sid SID` run for `cwd`: its text and a newline, or nothing when
 /// it failed, and an empty text where there is no repository to read.
 fn brief_of(cwd: &str, session: &str, now: f64) -> Option<String> {

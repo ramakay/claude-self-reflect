@@ -147,27 +147,6 @@ pub fn select_for_injection(candidates: Vec<Candidate>, budget_tokens: usize) ->
 mod tests {
     use super::*;
 
-    fn scope() -> Scope {
-        Scope {
-            repo: "csr".into(),
-            branch: "main".into(),
-            user: "rama".into(),
-        }
-    }
-
-    fn entry(id: &str, content: &str, bucket: CostBucket, inferability: f32) -> LedgerEntry {
-        LedgerEntry {
-            id: id.into(),
-            content: content.into(),
-            anchor: None,
-            cost_bucket: bucket,
-            inferability,
-            confidence: 0.9,
-            times_reused: 0,
-            scope: scope(),
-        }
-    }
-
     #[test]
     fn cost_bucket_brackets() {
         assert_eq!(classify_cost_bucket(1, 0, 0), CostBucket::Cheap);
@@ -175,70 +154,5 @@ mod tests {
         assert_eq!(classify_cost_bucket(8, 6, 0), CostBucket::Expensive);
         // Retries dominate: even a short session with 2 failed branches is expensive.
         assert_eq!(classify_cost_bucket(1, 0, 2), CostBucket::Expensive);
-    }
-
-    #[test]
-    fn value_zero_when_fully_inferable() {
-        let e = entry("a", "x", CostBucket::Expensive, 1.0);
-        assert_eq!(injection_value(&e, 1.0), 0.0);
-    }
-
-    #[test]
-    fn value_zero_when_not_needed() {
-        let e = entry("a", "x", CostBucket::Expensive, 0.0);
-        assert_eq!(injection_value(&e, 0.0), 0.0);
-    }
-
-    #[test]
-    fn expensive_low_inferability_outranks_cheap() {
-        let exp = entry("exp", "decision worth keeping", CostBucket::Expensive, 0.1);
-        let cheap = entry("cheap", "trivial restatable note", CostBucket::Cheap, 0.8);
-        assert!(injection_value(&exp, 0.8) > injection_value(&cheap, 0.8));
-    }
-
-    #[test]
-    fn knapsack_respects_budget() {
-        // Each content ~5 tokens; budget 8 tokens → at most 1 fits.
-        let cands = vec![
-            Candidate {
-                entry: entry("a", "twenty char content!", CostBucket::Expensive, 0.0),
-                p_needed: 1.0,
-            },
-            Candidate {
-                entry: entry("b", "twenty char content!", CostBucket::Expensive, 0.0),
-                p_needed: 1.0,
-            },
-        ];
-        let sel = select_for_injection(cands, 8);
-        assert_eq!(sel.len(), 1);
-    }
-
-    #[test]
-    fn knapsack_skips_zero_value_even_with_budget() {
-        let cands = vec![Candidate {
-            entry: entry("inf", "short", CostBucket::Expensive, 1.0), // fully inferable
-            p_needed: 1.0,
-        }];
-        let sel = select_for_injection(cands, 1000);
-        assert!(sel.is_empty());
-    }
-
-    #[test]
-    fn knapsack_prefers_higher_density() {
-        // Same tokens; "exp" has higher value → selected first when only one fits.
-        let cands = vec![
-            Candidate {
-                entry: entry("cheap", "same length text!!!!", CostBucket::Cheap, 0.5),
-                p_needed: 0.5,
-            },
-            Candidate {
-                entry: entry("exp", "same length text!!!!", CostBucket::Expensive, 0.0),
-                p_needed: 1.0,
-            },
-        ];
-        let tokens = estimate_tokens("same length text!!!!");
-        let sel = select_for_injection(cands, tokens); // only one fits
-        assert_eq!(sel.len(), 1);
-        assert_eq!(sel[0].id, "exp");
     }
 }

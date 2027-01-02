@@ -1849,13 +1849,4 @@ fn parse_json_names(json: &str) -> Vec<String> {
 mod insights;
 
 #[cfg(test)]
-mod quick_check_tests;
-
-#[cfg(test)]
-mod code_map_tests;
-
-#[cfg(test)]
-mod score_timeline_tests;
-
-#[cfg(test)]
 mod tests;

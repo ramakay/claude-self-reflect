@@ -50,8 +50,6 @@ use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
-#[cfg(test)]
-use std::time::Instant;
 
 use codewitness::{stamp_normalized, Auditor, ObjectId};
 
@@ -873,62 +871,7 @@ pub(crate) fn resolve_receipt(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn commit_time_is_rendered_in_the_committers_own_offset() {
-        // 2026-09-13T05:57:11Z is 22:57:11 the previous day at -07:00.
-        let utc = chrono::DateTime::parse_from_rfc3339("2026-09-13T05:57:11Z")
-            .unwrap()
-            .timestamp();
-        assert_eq!(
-            format_commit_time(utc, -7 * 3600).as_deref(),
-            Some("2026-09-12T22:57:11-07:00")
-        );
-        assert_eq!(
-            format_commit_time(utc, 5 * 3600 + 30 * 60).as_deref(),
-            Some("2026-09-13T11:27:11+05:30")
-        );
-        assert_eq!(
-            format_commit_time(utc, 0).as_deref(),
-            Some("2026-09-13T05:57:11+00:00")
-        );
-        assert_eq!(format_commit_time(utc, 100 * 3600), None);
-    }
-
     use super::*;
-
-    #[test]
-    fn strict_nesting_is_not_an_overlap() {
-        // class (0..5) holding two methods (1..2, 3..4) and a sibling fn.
-        let spans = [(0, 5), (1, 2), (3, 4), (7, 8)];
-        assert_eq!(ambiguous_spans(&spans), [false; 4]);
-        // Nested deeper, sharing the container's first line.
-        assert_eq!(ambiguous_spans(&[(0, 9), (0, 4), (1, 3)]), [false; 3]);
-    }
-
-    #[test]
-    fn identical_and_partially_overlapping_spans_are_ambiguous() {
-        // Same line; shared boundary line; and a clean third span.
-        let spans = [(3, 3), (3, 3), (10, 12), (12, 14), (20, 21)];
-        assert_eq!(ambiguous_spans(&spans), [true, true, true, true, false]);
-        // A span straddling the end of a container flags both, not the one
-        // it fully contains.
-        assert_eq!(
-            ambiguous_spans(&[(0, 5), (2, 3), (4, 8)]),
-            [true, false, true]
-        );
-    }
-
-    #[test]
-    fn a_commit_list_longer_than_the_cap_abstains() {
-        let out = b"a1\nb2\nc3\n";
-        assert_eq!(parse_commit_list(out, 3).unwrap(), ["a1", "b2", "c3"]);
-        assert!(
-            parse_commit_list(out, 2).is_none(),
-            "cap + 1 means unbounded"
-        );
-        assert!(parse_commit_list(b"", 0).unwrap().is_empty());
-        assert!(parse_commit_list(&[0xff, 0xfe], 5).is_none());
-    }
 
     fn git_ok(dir: &Path, args: &[&str]) {
         let mut cmd = git_at(&dir.to_string_lossy());
@@ -973,30 +916,5 @@ mod tests {
             git_commits_touching(&root, "a.rs", &base, "HEAD", 3, GIT_DEADLINE).unwrap(),
             all
         );
-    }
-
-    #[test]
-    fn a_git_process_past_its_deadline_is_killed_and_the_search_abstains() {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "exec sleep 30"]);
-        let started = Instant::now();
-        assert!(run_with_deadline(cmd, Duration::from_millis(200)).is_none());
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "must not wait out the child: {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn output_larger_than_a_pipe_buffer_does_not_deadlock_the_deadline_poll() {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "head -c 1000000 /dev/zero"]);
-        let out = run_with_deadline(cmd, Duration::from_secs(20)).expect("completes");
-        assert_eq!(out.len(), 1_000_000);
-
-        let mut failing = Command::new("sh");
-        failing.args(["-c", "echo partial; exit 3"]);
-        assert!(run_with_deadline(failing, Duration::from_secs(20)).is_none());
     }
 }

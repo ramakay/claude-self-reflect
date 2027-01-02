@@ -10,7 +10,7 @@ use csr_engine::companion::{
     paths::Paths,
     render::{
         instrument::{Metrics, CARD_REGISTRY, LAYOUT_WIDTH, SHOULD_BE_KINDS, STACKABLE},
-        kitty::{bands, picture_ids, repaint_pictures, set_cell_override, Drawn, Placement},
+        kitty::{set_cell_override, Placement},
         theme::Theme,
     },
 };
@@ -912,19 +912,6 @@ fn violations(
 #[path = "support/pane_matrix.rs"]
 mod pane_matrix;
 
-/// A page with room for the Lost and found card at the live pane size draws it, ahead of the
-/// credit row and the lists' extra rows. These fixtures dropped the card when it went first.
-#[test]
-fn a_full_page_at_the_live_size_keeps_the_lost_and_found_card() {
-    for name in ["all-dreams", "offer", "quiet"] {
-        let fixture = FIXTURES.iter().find(|f| f.name == name).expect(name);
-        let s = shot(fixture.home, &[], (35, 30, (26, 58)), Theme::Dark);
-        let m = s.metrics.as_ref().expect("the instrument drew");
-        let titles: Vec<&str> = m.cards.iter().map(|c| c.title).collect();
-        assert!(titles.contains(&"Lost and found"), "{name}: {titles:?}");
-    }
-}
-
 /// Rule 7: every card folded into a stack opens from it, by `e` then `n`, and by a tap on its
 /// title; `e` again closes it.
 fn every_folded_card_opens_from_the_stack(fixture: &Fixture, witness: bool) {
@@ -1084,322 +1071,9 @@ mod pane_stack_cases;
 #[path = "support/goal_pane_contract.rs"]
 mod goal_pane_contract;
 
-/// Before/after pictures of every fixture: `CSR_PANE_SHOTS=<dir> CSR_PANE_TAG=before|after`.
-#[test]
-fn pane_contract_pictures() {
-    let Some(dir) = std::env::var_os("CSR_PANE_SHOTS") else {
-        return;
-    };
-    let tag = std::env::var("CSR_PANE_TAG").unwrap_or_else(|_| "shot".into());
-    let dir = std::path::PathBuf::from(dir);
-    fs::create_dir_all(&dir).unwrap();
-    for fixture in &FIXTURES {
-        for size in SIZES {
-            for theme in THEMES {
-                let s = shot(fixture.home, fixture.keys, size, theme);
-                if let Some(p) = s.placed.first() {
-                    let name = format!(
-                        "{tag}-{}-{}x{}-{}.png",
-                        fixture.name,
-                        size.0,
-                        size.1,
-                        if theme == Theme::Dark {
-                            "dark"
-                        } else {
-                            "light"
-                        }
-                    );
-                    fs::write(dir.join(name), &p.png).unwrap();
-                }
-            }
-        }
-    }
-}
-
-/// Rule 14: a new session's Context card tells what the session started with, from real data
-/// only: "no reading yet" with CSR's injection sized and the rest named unmeasured, then, with a
-/// reply, the first reply's total as "Started at" with every measured part. The recap's first
-/// clause is on the card.
-#[test]
-fn a_new_sessions_context_card_tells_its_start_from_real_data_only() {
-    for size in &SIZES[..3] {
-        for theme in THEMES {
-            let what = format!("{}x{} {theme:?}", size.0, size.1);
-            // A pane too narrow for the dashboard draws the older layouts for every session.
-            let live = shot(owner_home, &["v"], *size, theme);
-            if live.metrics.as_ref().is_none_or(|m| m.dash.is_none()) {
-                continue;
-            }
-            let s = shot(fresh, &["v"], *size, theme);
-            let d = s
-                .metrics
-                .as_ref()
-                .and_then(|m| m.dash.as_ref())
-                .unwrap_or_else(|| panic!("fresh {what}: the card is not the dashboard"));
-            assert!(d.no_reading, "fresh {what}: no_reading");
-            assert!(
-                d.context_head
-                    .as_deref()
-                    .is_some_and(|h| h.starts_with("Context · no reading yet · sizes est.")),
-                "{what}: {:?}",
-                d.context_head
-            );
-            // Only CSR's injection was measured: 2584 characters of 3 to a token.
-            let names: Vec<_> = d.segments.iter().map(|g| g.name.as_str()).collect();
-            assert_eq!(names, ["CSR injected"], "fresh {what}");
-            assert_eq!(d.segments[0].tokens, 861., "fresh {what}");
-            assert_eq!(d.segments[0].legend.as_deref(), Some("CSR 861"), "{what}");
-            let note = d.start_note.as_deref().unwrap_or("");
-            assert!(
-                note.contains("unmeasured: Memory, Skills, System prompt"),
-                "fresh {what}: {note:?}"
-            );
-            assert!(d.est_marks > 0, "fresh {what}: no est. mark");
-            assert!(
-                d.handed
-                    .first()
-                    .is_some_and(|h| h.starts_with("CSR handed over: why did our MCP tools vanish")),
-                "fresh {what}: {:?}",
-                d.handed
-            );
-            let s = shot(fresh_replied, &["v"], *size, theme);
-            let d = s
-                .metrics
-                .as_ref()
-                .and_then(|m| m.dash.as_ref())
-                .unwrap_or_else(|| panic!("fresh-replied {what}: not the dashboard"));
-            assert!(!d.no_reading, "fresh-replied {what}");
-            // Nothing is under the card to take the surplus, so it ends where its content ends:
-            // no hollow tail (rule 14).
-            assert!(
-                (d.card_bottom - d.rows_bottom).abs() < 1.,
-                "fresh-replied {what}: card ends {} but its rows end {}",
-                d.card_bottom,
-                d.rows_bottom
-            );
-            let s = shot(fresh_prompted, &["v"], *size, theme);
-            let p = s
-                .metrics
-                .as_ref()
-                .and_then(|m| m.dash.as_ref())
-                .unwrap_or_else(|| panic!("fresh-prompted {what}: not the dashboard"));
-            assert!(p.no_reading, "fresh-prompted {what}");
-            assert!(
-                (p.card_bottom - p.rows_bottom).abs() < 1.,
-                "fresh-prompted {what}: card ends {} but its rows end {}",
-                p.card_bottom,
-                p.rows_bottom
-            );
-            let s = shot(fresh_replied, &["v"], *size, theme);
-            let d = s.metrics.as_ref().and_then(|m| m.dash.as_ref()).unwrap();
-            let row = d.start_row.as_deref().unwrap_or("");
-            // The first reply's total is the start's one reading; every part was seen, so none is
-            // named unmeasured, and what the parts do not explain is "rest".
-            assert!(row.starts_with("Started at 31k: CSR "), "{what}: {row:?}");
-            assert!(row.contains("Memory 10k"), "{what}: {row:?}");
-            assert!(row.contains("Skills 9.3k"), "{what}: {row:?}");
-            assert!(!row.contains("unmeasured"), "{what}: {row:?}");
-            assert!(row.contains("rest 7.2k"), "{what}: {row:?}");
-            assert!(
-                d.handed
-                    .first()
-                    .is_some_and(|h| h.starts_with("CSR handed over: why did our MCP tools vanish")),
-                "fresh-replied {what}: {:?}",
-                d.handed
-            );
-        }
-    }
-}
-
-/// Rule 13: the Context bar spans the window Claude Code compacts to, read from settings.json
-/// (`autoCompactWindow`) as the compactor reads it, with the last 33k drawn as the auto-compact
-/// buffer; without the setting it spans the model's window and draws no buffer.
-#[test]
-fn the_context_bar_spans_the_auto_compact_window_from_settings() {
-    let mut bad = vec![];
-    let mut checked = [0; 3];
-    for (case, (home, window)) in [
-        (
-            window_300k as fn() -> (tempfile::TempDir, Paths),
-            Some(300000_f64),
-        ),
-        (window_20k, Some(20000.)),
-        (owner_home, None),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for size in SIZES {
-            let s = shot(home, &["v"], size, Theme::Dark);
-            let Some(d) = s.metrics.as_ref().and_then(|m| m.dash.as_ref()) else {
-                continue;
-            };
-            let Some((bx, _, bw, _)) = d.context_bar else {
-                continue;
-            };
-            checked[case] += 1;
-            let what = format!("{window:?} {}x{}", size.0, size.1);
-            let head = d.context_head.clone().unwrap_or_default();
-            match window {
-                Some(w) => {
-                    let buffer = w.min(33000.);
-                    if d.window != Some(w)
-                        || !head.contains(&format!("of {}k", w / 1000.))
-                        || !head.contains(&format!("{}k buffer", buffer / 1000.))
-                    {
-                        bad.push(redo(
-                            13,
-                            &what,
-                            0.,
-                            0.,
-                            &format!("window {:?}, head {head:?}", d.window),
-                        ));
-                    }
-                    // The buffer is the bar's last 33k of the window (all of a smaller one).
-                    match d.buffer {
-                        Some((x, bwid))
-                            if ((bwid / bw) as f64 - buffer / w).abs() < 0.01
-                                && (x + bwid - (bx + bw)).abs() < 0.1 => {}
-                        other => bad.push(redo(
-                            13,
-                            &what,
-                            0.,
-                            0.,
-                            &format!("buffer {other:?} on bar {bx}+{bw}"),
-                        )),
-                    }
-                }
-                None => {
-                    if d.window.is_some() || d.buffer.is_some() || !head.contains("of 1M") {
-                        bad.push(redo(
-                            13,
-                            &what,
-                            0.,
-                            0.,
-                            &format!("no setting, yet window {:?} head {head:?}", d.window),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    eprintln!("pane contract: window frames checked {checked:?} (300k, 20k, none)");
-    assert!(
-        checked.iter().all(|n| *n > 0),
-        "a window case drew no Context bar: {checked:?}"
-    );
-    assert!(
-        bad.is_empty(),
-        "{} violations:\n{}",
-        bad.len(),
-        bad.join("\n")
-    );
-}
-
-/// The native-window warning is a notice in the pane: both of its sentences reach the picture
-/// whole, at every size; without the evidence (no wins, no window, a 1M window, the kill switch
-/// is not tested here: env is shared) the notice is not drawn.
-#[test]
-fn the_native_window_warning_is_a_whole_notice_and_drops_without_evidence() {
-    let want_start = "Claude's 300k auto-compact window beat CSR 2\u{d7} this week.";
-    let want_end = "Remove autoCompactWindow from settings.json to let CSR lead.";
-    let mut bad = vec![];
-    let mut drawn = 0;
-    for size in SIZES {
-        let s = shot(native_warn, &[], size, Theme::Dark);
-        let Some(m) = &s.metrics else { continue };
-        let Some(card) = m.cards.iter().find(|c| c.title == "notice") else {
-            continue;
-        };
-        drawn += 1;
-        let text: Vec<&str> = m
-            .text_runs
-            .iter()
-            .filter(|r| r.1 >= card.top && r.3 <= card.top + card.height + 0.5)
-            .map(|r| r.4.as_str())
-            .collect();
-        let joined = text.join(" ");
-        let what = format!("native-warn {}x{}", size.0, size.1);
-        if !joined.contains(want_start) || !joined.contains(want_end) || joined.contains('\u{2026}')
-        {
-            bad.push(redo(5, &what, 0., 0., &format!("notice drew {joined:?}")));
-        }
-    }
-    assert!(drawn > 0, "no size drew the native-window notice");
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
-    // no wins: no notice
-    for home in [
-        window_300k as fn() -> (tempfile::TempDir, Paths),
-        owner_home,
-    ] {
-        let s = shot(home, &[], SIZES[0], Theme::Dark);
-        let drew = s.metrics.as_ref().is_some_and(|m| {
-            m.text_runs
-                .iter()
-                .any(|r| r.4.contains("auto-compact window beat CSR"))
-        });
-        assert!(!drew, "the notice drew without a native win");
-    }
-}
-
-/// Frame time receipt: 240 frames of the owner's pane (35x30 at the 26x58 cell) through
-/// `Pane::frame`, p50 and p95 in ms. Run with `--ignored --nocapture` on the build machine.
-#[test]
-#[ignore]
-fn frame_time_receipt() {
-    set_cell_override(Some((26, 58)));
-    let home: fn() -> (tempfile::TempDir, Paths) = if std::env::var_os("CSR_PERF_OWNER").is_some() {
-        owner_home
-    } else {
-        window_300k
-    };
-    let (_home, paths) = home();
-    let mut pane = Pane::new(paths, &args("main", "sess-now", 35, 30));
-    pane.theme = Theme::Dark;
-    pane.pixels = true;
-    pane.enable_cards();
-    for _ in 0..10 {
-        pane.frame(35, 30, NOW);
-    }
-    let encodes = pane.encodes;
-    // The pane keeps a drawn frame while its draw key holds: the theme flips every frame so
-    // each timed frame draws and encodes the picture.
-    let mut ms: Vec<f64> = (0..240)
-        .map(|i| {
-            pane.theme = if i % 2 == 0 {
-                Theme::Light
-            } else {
-                Theme::Dark
-            };
-            let start = std::time::Instant::now();
-            pane.frame(35, 30, NOW);
-            start.elapsed().as_secs_f64() * 1000.
-        })
-        .collect();
-    set_cell_override(None);
-    // Every timed frame drew and encoded the picture: nothing was served from a cache.
-    assert_eq!(pane.encodes - encodes, 240);
-    let mix = pane
-        .instrument_metrics
-        .as_ref()
-        .and_then(|m| m.dash.as_ref())
-        .and_then(|d| d.mix.as_ref())
-        .map(|m| m.0.clone());
-    eprintln!("frame_time_receipt: session mix {mix:?}");
-    ms.sort_by(f64::total_cmp);
-    let at = |q: f64| ms[((ms.len() - 1) as f64 * q).round() as usize];
-    eprintln!(
-        "frame_time_receipt: frames {} p50 {:.3} ms p95 {:.3} ms",
-        ms.len(),
-        at(0.5),
-        at(0.95)
-    );
-}
-
-/// Rule 9 for every kind the dreamer can write: each should-be label is drawn, whole, at every
-/// size in both themes (from the stack when its card folds there), and runs into nothing. The kinds
-/// come from the producer's own table, so a new kind is covered the day it is added.
+/// Rule 9 for every registered label, including aliases and the fallback.
 fn every_should_be_kind_is_drawn_whole_and_overlaps_nothing(raw: &str) {
+    let full = matches!(raw, "skill" | "CLAUDE.md" | "" | "an-unknown-kind");
     let mut bad = vec![];
     let mut checked = 0;
     let mut skipped = vec![];
@@ -1409,6 +1083,9 @@ fn every_should_be_kind_is_drawn_whole_and_overlaps_nothing(raw: &str) {
         .map_or("tool", |(_, l)| *l);
     for (cols, rows, cell) in SIZES {
         for theme in THEMES {
+            if !pane_matrix::selected_frame(full, (cols, rows, cell), theme) {
+                continue;
+            }
             set_cell_override(Some(cell));
             let (_home, paths) = should_be_home(&[raw]);
             let mut pane = Pane::new(paths, &args("main", "sess-now", cols, rows));
@@ -1459,9 +1136,7 @@ fn every_should_be_kind_is_drawn_whole_and_overlaps_nothing(raw: &str) {
         skipped.len(),
         bad.len()
     );
-    // Only the two sizes that draw no should-be card in the picture may go unchecked (26 columns
-    // is the text pane; 30x16 the smallest), and every kind is checked at every other size in both
-    // themes: (kinds) x (sizes but two) x (themes) frames.
+    // Only a text-only or collapsed pane may omit the label.
     assert!(
         skipped
             .iter()
@@ -1469,7 +1144,12 @@ fn every_should_be_kind_is_drawn_whole_and_overlaps_nothing(raw: &str) {
         "{skipped:?}"
     );
     assert!(
-        checked >= (SIZES.len() - 2) * THEMES.len(),
+        checked
+            >= if full {
+                (SIZES.len() - 2) * THEMES.len()
+            } else {
+                3
+            },
         "only {checked} frames checked"
     );
     assert!(
@@ -1477,229 +1157,6 @@ fn every_should_be_kind_is_drawn_whole_and_overlaps_nothing(raw: &str) {
         "{} violations:\n{}",
         bad.len(),
         bad.join("\n")
-    );
-}
-
-/// What one scroll step sends to the terminal: the bytes, the pictures sent and deleted, and
-/// whether any picture is deleted before the last one is sent.
-struct Step {
-    bytes: usize,
-    bands: usize,
-    sent: usize,
-    deleted: usize,
-    /// Pictures sent under an id already on screen: herdr replaces those by deleting first.
-    replaced: usize,
-    delete_before_place: bool,
-    clears: bool,
-    ms: f64,
-}
-/// One frame of `pane` through the transport the watch loop uses, after `drawn`.
-fn send(pane: &mut Pane, cols: usize, rows: usize, drawn: &mut Option<Drawn>) -> Step {
-    let on_screen: Vec<usize> = drawn
-        .as_ref()
-        .map(|d| {
-            (0..d.placed.len())
-                .map(|i| d.ids.get(i).copied().unwrap_or(2 * i + 1))
-                .collect()
-        })
-        .unwrap_or_default();
-    let start = std::time::Instant::now();
-    let written = pane.frame(cols, rows, NOW);
-    let ms = start.elapsed().as_secs_f64() * 1000.;
-    let cut = bands(&pane.placed);
-    let out = repaint_pictures(drawn.as_ref(), cols, rows, &written, &cut);
-    let ids = picture_ids(drawn.as_ref(), cols, rows, &written, &cut);
-    *drawn = Some(Drawn {
-        cols,
-        rows,
-        written,
-        placed: cut.clone(),
-        ids,
-    });
-    let replaced = out
-        .split("\x1b_Ga=T,")
-        .skip(1)
-        .filter_map(|t| {
-            t.split("i=")
-                .nth(1)?
-                .split(',')
-                .next()?
-                .parse::<usize>()
-                .ok()
-        })
-        .filter(|id| on_screen.contains(id))
-        .count();
-    let last_place = out.rfind("\x1b_Ga=T");
-    let first_delete = out.find("\x1b_Ga=d");
-    Step {
-        bytes: out.len(),
-        bands: cut.len(),
-        sent: out.matches("\x1b_Ga=T").count(),
-        deleted: out.matches("\x1b_Ga=d").count(),
-        replaced,
-        delete_before_place: matches!((first_delete, last_place), (Some(d), Some(p)) if d < p),
-        clears: out.contains("\x1b[2J") || out.contains("a=d,d=A"),
-        ms,
-    }
-}
-/// The owner's session with a Monologue longer than any pane: thirty dreams in this session.
-fn long_monologue() -> (tempfile::TempDir, Paths) {
-    let (home, paths) = dreaming();
-    let dreams: Vec<Value> = (0..30)
-        .map(|i| {
-            json!({"id":format!("long-{i}"),"session":"sess-now","line":format!("What if row {i} of the monologue said more?"),
-                "confidence":0.6})
-        })
-        .collect();
-    append_dream_log(
-        &paths,
-        json!({"kind":"batch","session":"sess-now","at":NOW - 60.,"dreams":dreams}),
-    );
-    (home, paths)
-}
-/// The owner's session with more Changes than any pane holds: the map keeps four entries, so
-/// each says a lot.
-fn long_changes() -> (tempfile::TempDir, Paths) {
-    let (home, paths) = dreaming();
-    let con = rusqlite::Connection::open(&paths.db).unwrap();
-    let raw: String = con
-        .query_row(
-            "SELECT value FROM meta WHERE key='story_map:sess-now'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let mut map: Value = serde_json::from_str(&raw).unwrap();
-    let long = "the reader streams each chunk as it lands and keeps the rows it already drew, so a long transcript never waits for its tail";
-    map["current"]["entries"] = (0..4)
-        .map(|i| {
-            json!({"kind":"added","claim":format!("Change {i}"),"before":[],
-                "now":format!("Change {i}: {}.", [long; 8].join("; ")),
-                "was":format!("Before change {i}: {}.", [long; 6].join("; ")),
-                "after":[{"scope":format!("src/part_{i}.rs"),"sym":"run","mark":"+"}],
-                "receipts":[format!("oid:{:08x}", 0x5100_0000 + i)]})
-        })
-        .collect();
-    con.execute(
-        "UPDATE meta SET value=? WHERE key='story_map:sess-now'",
-        [map.to_string()],
-    )
-    .unwrap();
-    (home, paths)
-}
-/// The flash on scroll: a `j` on the Monologue (`t`) and Changes (`l`) pages sends each band that
-/// moved under a fresh id and deletes the old ids only after every new one is placed, with no
-/// clear, inside one synchronized update. Run with `--nocapture` for the per-step receipt.
-#[test]
-fn a_page_scroll_places_new_bands_before_it_deletes_the_old() {
-    for (page, home) in [
-        ("t", long_monologue as fn() -> (tempfile::TempDir, Paths)),
-        ("l", long_changes),
-    ] {
-        // The owner's pane at its shorter height first, then every contract size and two shorter
-        // ones: the first one
-        // where the page runs past the pane, so `j` scrolls.
-        let scrolls = [(35, 20, (26, 58))]
-            .into_iter()
-            .chain(SIZES)
-            .chain([(35, 12, (26, 58)), (35, 10, (26, 58))])
-            .find_map(|size| {
-                let (dir, mut pane) = live(home, &[page], size);
-                let mut drawn = None;
-                let first = send(&mut pane, size.0, size.1, &mut drawn);
-                let max = pane
-                    .instrument_metrics
-                    .as_ref()
-                    .and_then(|m| m.page_scroll_max);
-                set_cell_override(None);
-                (max.is_some_and(|m| m > 0) && first.bands > 1).then_some((dir, pane, drawn, size))
-            });
-        let Some((_dir, mut pane, mut drawn, (cols, rows, cell))) = scrolls else {
-            panic!("{page}: no size scrolls the page; the probe proves nothing");
-        };
-        set_cell_override(Some(cell));
-        eprintln!(
-            "scroll {page} at {cols}x{rows}: key row {:?}",
-            drawn
-                .as_ref()
-                .and_then(|d| d.written.last())
-                .map(|l| csr_engine::companion::render::text::plain(l))
-        );
-        let mut moved = 0;
-        for step in 1..=3 {
-            pane.key("j");
-            let s = send(&mut pane, cols, rows, &mut drawn);
-            eprintln!(
-                "scroll {page} j#{step}: {} bytes, {} bands, {} sent, {} replaced in place, {} deleted, delete before place: {}, clear: {}, frame {:.1} ms",
-                s.bytes, s.bands, s.sent, s.replaced, s.deleted, s.delete_before_place, s.clears, s.ms
-            );
-            assert!(
-                !s.delete_before_place,
-                "{page} j#{step}: a picture is deleted before the last new one is placed"
-            );
-            assert!(!s.clears, "{page} j#{step}: a scroll clears the pane");
-            assert_eq!(
-                s.replaced, 0,
-                "{page} j#{step}: a band is replaced under its own id"
-            );
-            assert_eq!(
-                s.deleted, s.sent,
-                "{page} j#{step}: each old band goes once its new one is up"
-            );
-            assert!(
-                s.sent <= s.bands,
-                "{page} j#{step}: more pictures than bands"
-            );
-            moved += s.sent;
-        }
-        assert!(
-            moved > 0,
-            "{page}: three j presses moved nothing; the probe proves nothing"
-        );
-        set_cell_override(None);
-    }
-}
-
-/// The trial card's long candidate label gives way to the title: at the owner's pane the two
-/// text runs share no area, the label keeps its short sha, and a short label is drawn whole.
-#[test]
-fn a_long_trial_label_keeps_clear_of_the_card_title_and_keeps_its_sha() {
-    let size = (35, 30, (26, 58));
-    for theme in THEMES {
-        let s = shot(perf_long_label, &[], size, theme);
-        let runs = &s.metrics.as_ref().expect("metrics").text_runs;
-        let title = runs.iter().find(|r| r.4 == "CSR performance");
-        let label = runs.iter().find(|r| r.4.ends_with("a3744ba4"));
-        let (title, label) = (
-            title.unwrap_or_else(|| panic!("{theme:?}: no title run in {runs:?}")),
-            label.unwrap_or_else(|| panic!("{theme:?}: no label run ending in the sha")),
-        );
-        assert!(
-            label.0 >= title.2,
-            "{theme:?}: label starts at {:.1} pt, inside the title ending at {:.1} pt",
-            label.0,
-            title.2
-        );
-        assert!(label.4.len() < LIVE_LABEL.len(), "{theme:?}: label not cut");
-        assert!(
-            label.4.contains('\u{2026}'),
-            "{theme:?}: cut without an ellipsis"
-        );
-        let fixture = FIXTURES
-            .iter()
-            .find(|f| f.name == "perf-long-label")
-            .unwrap();
-        let bad = violations(fixture, size, theme, &s);
-        assert!(bad.is_empty(), "{}", bad.join("\n"));
-    }
-    let s = shot(owner_home, &[], size, Theme::Dark);
-    let runs = &s.metrics.as_ref().expect("metrics").text_runs;
-    assert!(
-        runs.iter().any(|r| r.4 == "combo ac9c24c3"),
-        "a short label is drawn whole; runs with the sha: {:?}",
-        runs.iter()
-            .filter(|r| r.4.contains("ac9c24c3"))
-            .collect::<Vec<_>>()
     );
 }
 

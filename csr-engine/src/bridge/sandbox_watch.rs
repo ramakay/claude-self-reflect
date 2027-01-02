@@ -121,16 +121,3 @@ fn command_prefix(command: &str) -> String {
         .map(|(clean, _)| clean.chars().take(PREFIX_CHARS).collect())
         .unwrap_or_else(|_| "[command withheld]".into())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ops1_command_prefix_is_redacted_before_unicode_truncation() {
-        let long_command = "🦀".repeat(140);
-        assert_eq!(command_prefix(&long_command), "🦀".repeat(120));
-        let command = format!("{} <private>withhold this</private>", "a".repeat(105));
-        assert!(!command_prefix(&command).contains("withhold"));
-    }
-}

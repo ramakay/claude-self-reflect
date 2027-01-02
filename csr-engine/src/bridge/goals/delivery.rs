@@ -63,25 +63,6 @@ thread_local! {
     static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Thread-local stand-in for `CSR_GOAL_DELIVERY=0`, which is process-wide.
-#[cfg(test)]
-pub(crate) struct OffForTest;
-
-#[cfg(test)]
-impl OffForTest {
-    pub(crate) fn set() -> Self {
-        OFF.with(|off| off.set(true));
-        Self
-    }
-}
-
-#[cfg(test)]
-impl Drop for OffForTest {
-    fn drop(&mut self) {
-        OFF.with(|off| off.set(false));
-    }
-}
-
 /// `CSR_GOAL_DELIVERY=0` is the behaviour without this module.
 pub(super) fn off() -> bool {
     #[cfg(test)]

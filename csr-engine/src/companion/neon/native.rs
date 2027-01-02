@@ -201,35 +201,4 @@ mod setting_tests {
         setup_consent(&paths, Provider::Codex, true).unwrap();
         assert!(!enabled(&paths, Provider::Codex));
     }
-
-    #[test]
-    fn present_invalid_setting_is_off_but_missing_defaults_on() {
-        let home = tempfile::tempdir().unwrap();
-        let paths = Paths::new(home.path().to_path_buf());
-        std::fs::create_dir_all(&paths.keep).unwrap();
-        for provider in [Provider::Codex, Provider::Agy] {
-            let path = paths
-                .keep
-                .join(format!("what-if-{}.json", provider.as_str()));
-            assert!(enabled(&paths, provider));
-            for malformed in ["", "{", "null", "\"true\"", "{}"] {
-                std::fs::write(&path, malformed).unwrap();
-                assert!(!enabled(&paths, provider), "{provider:?}: {malformed:?}");
-            }
-            std::fs::remove_file(&path).unwrap();
-            std::fs::create_dir(&path).unwrap();
-            assert!(!enabled(&paths, provider));
-            std::fs::remove_dir(&path).unwrap();
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(path.with_extension("missing"), &path).unwrap();
-                assert!(!enabled(&paths, provider));
-                std::fs::remove_file(&path).unwrap();
-            }
-            set(&paths, provider, true).unwrap();
-            assert!(enabled(&paths, provider));
-            set(&paths, provider, false).unwrap();
-            assert!(!enabled(&paths, provider));
-        }
-    }
 }

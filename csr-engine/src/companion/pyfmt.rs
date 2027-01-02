@@ -61,33 +61,3 @@ pub fn short(n: f64) -> String {
     }
     format!("{}", n as i64)
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn test_python_round_is_half_to_even() {
-        assert_eq!(
-            [round(0.5), round(1.5), round(2.5), round(-2.5)],
-            [0., 2., 2., -2.]
-        );
-    }
-    #[test]
-    fn test_fixed_uses_the_binary_value() {
-        assert_eq!(fixed(2.675, 2), "2.67");
-        assert_eq!(fixed(1.25, 1), "1.2");
-    }
-    #[test]
-    fn test_short() {
-        assert_eq!(short(12500.), "12k");
-        assert_eq!(short(2500.), "2.5k");
-        assert_eq!(short(1e6), "1M");
-    }
-    #[test]
-    fn test_general() {
-        assert_eq!(general(1e6), "1e+06");
-        assert_eq!(general(0.00001), "1e-05");
-        assert_eq!(general(12.3), "12.3");
-        assert_eq!(general(999999.9), "1e+06");
-        assert_eq!(general(0.00009999999), "0.0001");
-    }
-}

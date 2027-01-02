@@ -162,7 +162,3 @@ fn age(file: &File) -> io::Result<Option<Duration>> {
     }
     Ok(SystemTime::now().duration_since(meta.modified()?).ok())
 }
-
-#[cfg(test)]
-#[path = "codex_reader_tests.rs"]
-mod tests;

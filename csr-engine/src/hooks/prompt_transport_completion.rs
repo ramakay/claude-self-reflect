@@ -44,22 +44,6 @@ pub(super) fn decision_suffix(
 mod tests {
     use super::*;
 
-    #[test]
-    fn run_client_watchdog_early_return_writes_no_completion_or_decision() {
-        let written = AtomicBool::new(true);
-        let line = "CSR hook prompt-submit [project]: transport=socket prompt_id=real injected=0";
-        for reason in [None, Some(DecisionReason::OnTopic)] {
-            let mut output = String::new();
-            if let Some(line) = completion_line(line.into(), Transport::Socket, reason, &written) {
-                output.push_str(&line);
-            }
-            assert!(output.is_empty());
-            assert!(!output.contains("decided="));
-        }
-        let watchdog = super::super::watchdog_line("project", "real", super::super::PROCESS_BUDGET);
-        assert!(!watchdog.contains("decided="));
-    }
-
     #[tokio::test]
     async fn run_client_unlabeled_socket_completion_is_undecided_and_unanswered() {
         use super::super::{

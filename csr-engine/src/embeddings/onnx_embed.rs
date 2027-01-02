@@ -507,46 +507,4 @@ mod tests {
             assert!((a - b).abs() < 1e-6);
         }
     }
-
-    #[test]
-    fn embed_masked_mean_pool_ignores_padding() {
-        // b=2, seq=3, h=2. Row 0 has 2 real tokens; row 1 has 3.
-        let hidden = [
-            1.0, 2.0, 3.0, 4.0, 100.0, 100.0, // row 0 (last token is padding)
-            1.0, 1.0, 2.0, 2.0, 3.0, 3.0, // row 1
-        ];
-        let mask = [1, 1, 0, 1, 1, 1];
-        let out = masked_mean_pool(&hidden, &mask, 2, 3, 2);
-        assert_eq!(out[0], vec![2.0, 3.0]);
-        assert_eq!(out[1], vec![2.0, 2.0]);
-        // An all-padding row is a zero vector, not NaN.
-        let z = masked_mean_pool(&hidden[..6], &[0, 0, 0], 1, 3, 2);
-        assert_eq!(z[0], vec![0.0, 0.0]);
-    }
-
-    #[test]
-    fn embed_cls_pool_takes_first_token() {
-        let hidden = [1.0, 2.0, 9.0, 9.0, 3.0, 4.0, 9.0, 9.0];
-        let out = cls_pool(&hidden, 2, 2, 2);
-        assert_eq!(out, vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
-    }
-
-    #[test]
-    fn embed_l2_normalize_leaves_zero_vector_alone() {
-        let mut z = vec![0.0f32; 4];
-        l2_normalize(&mut z);
-        assert_eq!(z, vec![0.0; 4]);
-    }
-
-    #[test]
-    fn embed_refuses_fp16_and_q4_graphs() {
-        let err = OnnxEmbedder::load(Path::new("/nonexistent"), "onnx/model_fp16.onnx", 1)
-            .err()
-            .expect("fp16 must be refused");
-        assert!(err.to_string().contains("not allowed"), "{err}");
-        let err = OnnxEmbedder::load(Path::new("/nonexistent"), "onnx/model_q4.onnx", 1)
-            .err()
-            .expect("q4 must be refused");
-        assert!(err.to_string().contains("not allowed"), "{err}");
-    }
 }

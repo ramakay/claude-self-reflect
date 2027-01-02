@@ -21,8 +21,6 @@ use std::{
 };
 
 #[cfg(test)]
-mod api_worker_tests;
-#[cfg(test)]
 mod handoff_tests;
 pub(super) mod identity;
 pub(crate) mod report;
@@ -791,11 +789,6 @@ fn legacy(runs: &[Run], room: &str) -> Result<Option<RoomLead>> {
     Ok(Some(new_record(last.lead.clone(), last.created)))
 }
 
-#[cfg(test)]
-fn check_idle(db: &BridgeStore, room: &str, previous: &RoomLead, now: f64) -> Result<()> {
-    check_idle_in(None, db, room, previous, now)
-}
-
 fn check_idle_in(
     keep: Option<&Path>,
     db: &BridgeStore,
@@ -1476,22 +1469,6 @@ thread_local! {
     static FAIL_ANNOUNCE_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
-struct FailAnnounceGuard;
-
-#[cfg(test)]
-impl Drop for FailAnnounceGuard {
-    fn drop(&mut self) {
-        FAIL_ANNOUNCE_ONCE.with(|f| f.set(false));
-    }
-}
-
-#[cfg(test)]
-fn fail_announce_once_guard() -> FailAnnounceGuard {
-    FAIL_ANNOUNCE_ONCE.with(|f| f.set(true));
-    FailAnnounceGuard
-}
-
 fn announce(
     keep: &Path,
     db: &BridgeStore,
@@ -1973,16 +1950,6 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
     static RENEW_BEFORE_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn set_take_before_second_lock_hook(hook: Option<Box<dyn FnOnce()>>) {
-    TAKE_BEFORE_SECOND_LOCK_HOOK.with(|slot| *slot.borrow_mut() = hook);
-}
-
-#[cfg(test)]
-pub(crate) fn set_renew_before_lock_hook(hook: Option<Box<dyn FnOnce()>>) {
-    RENEW_BEFORE_LOCK_HOOK.with(|slot| *slot.borrow_mut() = hook);
 }
 
 #[cfg(test)]

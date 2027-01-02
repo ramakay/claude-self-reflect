@@ -7,10 +7,6 @@ use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
-#[path = "measurement_tests.rs"]
-mod tests;
-
 pub(crate) const BANK: &str = "6a428fd07171f67d96b50e970d893ede85493f2191ba91ef4bfd36b54dce4e4e";
 pub(crate) const BASELINE: &str = "69fa69163447998bbb75b96f8c616f10df6832d6";
 pub(crate) const PRODUCER: &str = "Studio w1_dev_replay";

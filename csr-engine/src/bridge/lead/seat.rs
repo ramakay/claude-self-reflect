@@ -49,24 +49,6 @@ pub(crate) fn seat_enabled() -> bool {
     }
 }
 
-#[cfg(test)]
-pub(crate) struct SeatEnabledGuard(bool);
-
-#[cfg(test)]
-impl SeatEnabledGuard {
-    pub(crate) fn enable() -> Self {
-        let prev = SEAT_ENABLED_FOR_TEST.with(|c| c.replace(true));
-        Self(prev)
-    }
-}
-
-#[cfg(test)]
-impl Drop for SeatEnabledGuard {
-    fn drop(&mut self) {
-        SEAT_ENABLED_FOR_TEST.with(|c| c.set(self.0));
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PendingAsk {
     pub item_id: String,
@@ -811,7 +793,3 @@ pub(crate) fn clear_pause_for_run(keep: &Path, room: &str, run_id: &str) -> Resu
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "seat_tests.rs"]
-mod tests;

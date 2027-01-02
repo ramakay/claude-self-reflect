@@ -1043,40 +1043,6 @@ pub fn release_if_idle(idle: Duration) -> bool {
     over
 }
 
-/// Milliseconds of each part of the first question after a pause.
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) fn load_times(settings: &PartSettings, texts: &[&str]) -> Result<String> {
-    let mut said = Vec::new();
-    let mut lap = Instant::now();
-    let mut told = |what: &str| {
-        said.push(format!("{what} {}", lap.elapsed().as_millis()));
-        lap = Instant::now();
-    };
-    let spec = spec(RERANKERS, &settings.reranker)?;
-    drop(OnnxEmbedder::load(&settings.embedder, 1, 4)?);
-    told("embedder");
-    let tokenizer = pair_tokenizer(spec, settings.rerank_tokens)?;
-    told("tokenizer");
-    let weights = spec.dir().join(WEIGHTS);
-    drop(super::metal::rerank::MetalReranker::load(
-        &weights, tokenizer,
-    )?);
-    told("weights");
-    release_if_idle(Duration::ZERO);
-    let held = loaded(settings)?;
-    told("| all, as a question does");
-    held.embedder.questions(&["why did the door stick"])?;
-    told("| first vector");
-    let model = held.reranker.context("a re-ranker")?;
-    model.score("why did the door stick", texts)?;
-    told("first scores");
-    let scores = model.score("why did the door stick", texts)?;
-    told("next scores");
-    let bits: Vec<u8> = scores.iter().flat_map(|s| s.to_le_bytes()).collect();
-    said.push(format!("bits {}", &blake3::hash(&bits).to_hex()[..12]));
-    Ok(said.join(", "))
-}
-
 #[cfg(test)]
 pub(crate) mod stand_ins {
     use super::*;
@@ -1157,47 +1123,5 @@ mod tests {
             }
             assert!(files.iter().any(|(spec, _)| spec.key == ETTIN));
         }
-    }
-
-    #[test]
-    fn every_model_has_a_graph_a_tokenizer_and_a_full_digest() {
-        for spec in EMBEDDERS.iter().chain(RERANKERS) {
-            let names: Vec<_> = spec.files.iter().map(|file| file.name).collect();
-            assert!(names.contains(&TOKENIZER), "{}", spec.key);
-            assert_eq!(names.contains(&GRAPH), spec.key != ETTIN);
-            for file in spec.files {
-                assert_eq!(file.sha256.len(), 64);
-                assert!(file.bytes > 0 && file.from.contains("/resolve/"));
-            }
-        }
-    }
-
-    /// Fetching, counting and `ready` all go through `wanted`.
-    #[test]
-    fn each_ranking_wants_its_own_re_ranker_alone() {
-        use crate::parts::language;
-        let of = |reranker: &str| -> Vec<&str> {
-            let settings = PartSettings {
-                embedder: language::ENGLISH.to_owned(),
-                reranker: reranker.to_owned(),
-                ..PartSettings::default()
-            };
-            wanted(&settings).unwrap().iter().map(|s| s.key).collect()
-        };
-        assert_eq!(of(ETTIN), [language::ENGLISH, ETTIN]);
-        assert_eq!(of(GTE), [language::ENGLISH, GTE]);
-    }
-
-    #[test]
-    fn the_default_settings_name_known_models_and_a_wrong_name_is_told() {
-        use crate::parts::language;
-        let settings = PartSettings::default();
-        assert_eq!(settings.embedder, language::AUTO);
-        for key in [language::ENGLISH, language::MANY] {
-            assert!(spec(EMBEDDERS, key).is_ok(), "{key}");
-        }
-        assert!(settings.reranker.is_empty() || spec(RERANKERS, &settings.reranker).is_ok());
-        let error = spec(EMBEDDERS, "bge").err().unwrap().to_string();
-        assert!(error.contains("bge-small-en-v1.5"), "{error}");
     }
 }

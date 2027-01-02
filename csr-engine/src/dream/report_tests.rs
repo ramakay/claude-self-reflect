@@ -1,49 +1,5 @@
 use super::*;
-use crate::storage::witness_ledger::{self, WitnessLedgerRow};
-use crate::storage::witness_verdicts::{self, VerdictKind, WitnessVerdictRow};
-
-const EPISODE_DATA_OPEN: &str = r#"<script type="application/json" class="episode-data">"#;
-
-fn episode_data_blocks(html: &str) -> Vec<serde_json::Value> {
-    html.split(EPISODE_DATA_OPEN)
-        .skip(1)
-        .map(|tail| {
-            let (json, _) = tail
-                .split_once("</script>")
-                .expect("episode-data script must be closed");
-            serde_json::from_str(json).expect("episode-data must contain valid JSON")
-        })
-        .collect()
-}
-
-fn assert_no_external_resources(html: &str) {
-    let lower = html.to_ascii_lowercase();
-    for forbidden in [
-        r#"src="http"#,
-        r#"href="http"#,
-        "cdn.",
-        "integrity=",
-        "<link",
-        "@import",
-        "url(http",
-    ] {
-        assert!(
-            !lower.contains(forbidden),
-            "report must not contain external resource reference {forbidden:?}"
-        );
-    }
-}
-
-/// All occurrences of `data-session="..."` (or any `needle`-prefixed
-/// attribute), in document order, within `html`.
-fn attr_values<'a>(html: &'a str, needle: &str) -> Vec<&'a str> {
-    html.match_indices(needle)
-        .filter_map(|(idx, _)| {
-            let start = idx + needle.len();
-            html[start..].find('"').map(|end| &html[start..start + end])
-        })
-        .collect()
-}
+use crate::storage::witness_ledger::WitnessLedgerRow;
 
 /// Split the rendered report into (index-pane markup, detail-pane-wrap
 /// markup) so tests can assert per-section counts without the two
@@ -131,34 +87,6 @@ fn seed_episode_with_extra(
                     format!(r#"["session_episode","schema_v2","conv_{session_id}"]"#),
                     timestamp,
                 ],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-}
-
-fn seed_registry(storage: &Storage, session_id: &str, timestamp: &str, prompt: &str) {
-    storage
-        .with_connection(|conn| {
-            conn.execute(
-                "INSERT INTO session_registry
-                        (session_id, project, first_prompt, first_ts, last_ts, prompt_count)
-                     VALUES (?1, 'proj', ?2, ?3, ?3, 1)",
-                rusqlite::params![session_id, prompt, timestamp],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-}
-
-fn seed_anchor(storage: &Storage, session_id: &str, timestamp: &str, symbol: &str) {
-    storage
-        .with_connection(|conn| {
-            conn.execute(
-                "INSERT INTO episode_anchors
-                        (session_id, project, file, node_kind, name, body_hash, created_at)
-                     VALUES (?1, 'proj', '/repo/src/lib.rs', 'function_item', ?2, 'hash', ?3)",
-                rusqlite::params![session_id, symbol, timestamp],
             )?;
             Ok(())
         })
@@ -285,22 +213,6 @@ fn render_with_projects_dir(
     curate_sentences_with(storage, &mut raw.rich_cards, false);
     let data = finalize_report_data(raw);
     render_html(&data).unwrap()
-}
-
-fn seed_rich_sessions(storage: &Storage, count: usize) {
-    for index in 0..count {
-        let session = format!("rich-session-{index:03}");
-        let timestamp = format!("2026-04-{:02}T0{}:00:00Z", (index % 27) + 1, index % 9);
-        seed_episode(
-            storage,
-            &session,
-            &timestamp,
-            &format!("request number {index}"),
-            "done",
-            &[],
-            &[],
-        );
-    }
 }
 
 /// Returns the indices of `cards` that would still need a `claude -p`

@@ -6394,9 +6394,7 @@ fn draw_context_mid(
 #[path = "text_strip.rs"]
 mod text_strip;
 pub use text_strip::{acts, strip};
-#[cfg(test)]
-#[path = "figure_geometry_tests.rs"]
-mod figure_geometry_tests;
+
 #[path = "limits_chart.rs"]
 mod limits_chart;
 #[cfg(test)]

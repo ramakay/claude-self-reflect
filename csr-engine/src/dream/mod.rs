@@ -433,9 +433,6 @@ pub fn spawn_detached_compact_dream() {
     }
 }
 
-#[cfg(test)]
-mod compact_gate_tests;
-
 fn run_dream_inner(
     engine: &Engine,
     repo_filter: Option<&str>,

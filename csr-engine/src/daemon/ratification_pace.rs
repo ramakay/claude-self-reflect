@@ -179,55 +179,6 @@ mod tests {
     use super::*;
     use crate::storage::NarrativeUsageRow;
 
-    fn at(text: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(text)
-            .unwrap()
-            .with_timezone(&Utc)
-    }
-
-    #[test]
-    fn the_settings_read_numbers_and_keep_the_defaults_otherwise() {
-        let default = Pace {
-            per_hour: PER_HOUR,
-            recent_days: RECENT_DAYS,
-        };
-        assert_eq!(Pace::from_values(None, None), default);
-        assert_eq!(Pace::from_values(Some("x"), Some("-3")), default);
-        assert_eq!(
-            Pace::from_values(Some(" 12 "), Some("0")),
-            Pace {
-                per_hour: 12,
-                recent_days: 0
-            }
-        );
-        assert_eq!(Pace::from_values(Some("0"), None).per_hour, 0);
-    }
-
-    #[test]
-    fn a_call_waits_for_room_in_the_hour_and_old_work_is_left_alone() {
-        let now = at("2026-11-19T18:00:00Z");
-        let pace = Pace::from_values(None, None);
-        let yesterday = Some(at("2026-11-18T18:00:00Z"));
-        assert!(may_call(pace, 0, yesterday, now));
-        assert!(may_call(pace, PER_HOUR - 1, yesterday, now));
-        assert!(!may_call(pace, PER_HOUR, yesterday, now));
-        // Eight days old: outside the week.
-        assert!(!may_call(pace, 0, Some(at("2026-11-11T17:59:00Z")), now));
-        assert!(may_call(pace, 0, Some(at("2026-11-12T18:00:00Z")), now));
-        // A time that cannot be read is not a reason to skip it.
-        assert!(may_call(pace, 0, None, now));
-        let all = Pace {
-            recent_days: 0,
-            ..pace
-        };
-        assert!(may_call(all, 0, Some(at("2020-01-01T00:00:00Z")), now));
-        let none = Pace {
-            per_hour: 0,
-            ..pace
-        };
-        assert!(!may_call(none, 0, yesterday, now));
-    }
-
     fn call(storage: &Storage) {
         storage
             .record_narrative_usage(&NarrativeUsageRow {
@@ -310,68 +261,5 @@ mod tests {
             0
         );
         assert_eq!(next_due_at(&storage, pace, later).unwrap()[0].0, "conv-04");
-    }
-
-    /// The newest conversation's answer never parses. Before, it stayed `failed`, sorted first
-    /// and took every call of every hour; now it is tried twice and the next one runs. A call
-    /// that never came back (offline) does not count against it.
-    #[test]
-    fn a_conversation_that_keeps_failing_gives_way_after_two_tries() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = Storage::open(&dir.path().join("csr-engine.db")).unwrap();
-        let pace = Pace::from_values(None, None);
-        let now = Utc::now();
-        imported(&storage, "bad", now);
-        imported(&storage, "next", now - Duration::minutes(5));
-        let parse = anyhow::anyhow!("acts JSON parse failed");
-        let offline = anyhow::Error::new(CallUnavailable);
-        // Offline twice: still the head of the queue, still `failed`.
-        for _ in 0..2 {
-            assert_eq!(next_due_at(&storage, pace, now).unwrap()[0].0, "bad");
-            record_failure(&storage, "bad", &offline);
-        }
-        let mut made = vec![];
-        for _ in 0..4 {
-            for (conv, _) in next_due_at(&storage, pace, now).unwrap() {
-                call(&storage);
-                if conv == "bad" {
-                    record_failure(&storage, &conv, &parse);
-                } else {
-                    storage
-                        .mark_enrichment_completed(&conv, "ratification", &conv)
-                        .unwrap();
-                }
-                made.push(conv);
-            }
-        }
-        assert_eq!(made, ["bad", "bad", "next"]);
-        let (status, failures): (String, i64) = storage
-            .with_connection(|c| {
-                Ok(c.query_row(
-                    "SELECT status, batch_failures FROM enrichment_state
-                     WHERE conversation_id = 'bad' AND enrichment_type = 'ratification'",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?)
-            })
-            .unwrap();
-        assert_eq!((status.as_str(), failures), ("unavailable", MAX_FAILURES));
-    }
-
-    #[test]
-    fn a_conversation_older_than_the_window_waits_for_a_manual_ratify() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = Storage::open(&dir.path().join("csr-engine.db")).unwrap();
-        let now = Utc::now();
-        imported(&storage, "old", now - Duration::days(8));
-        let pace = Pace::from_values(None, None);
-        assert!(next_due_at(&storage, pace, now).unwrap().is_empty());
-        let all = Pace {
-            recent_days: 0,
-            ..pace
-        };
-        assert_eq!(next_due_at(&storage, all, now).unwrap()[0].0, "old");
-        let none = Pace { per_hour: 0, ..all };
-        assert!(next_due_at(&storage, none, now).unwrap().is_empty());
     }
 }

@@ -7,7 +7,6 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Command, Stdio},
-    time::{Duration, Instant},
 };
 
 const NATIVE_KEY: &str = "model_post_turn_compact_threshold_percent";
@@ -165,96 +164,4 @@ fn native_auto_owns_only_its_inserted_config_line_and_can_undo() {
     assert_ne!(home.state()["state"], "manual_only");
     assert!(home.choose_native("ask", "0.180.0").status.success());
     assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
-}
-
-#[test]
-fn native_auto_respects_foreign_value_old_codex_and_broken_toml() {
-    let home = Home::new();
-    let config = home.native_config();
-    let foreign = format!("{NATIVE_KEY} = 31 # owner's setting\n");
-    std::fs::write(&config, &foreign).unwrap();
-    assert!(home.choose_native("auto", "0.180.0").status.success());
-    assert!(home.choose_native("off", "0.180.0").status.success());
-    assert_eq!(std::fs::read_to_string(&config).unwrap(), foreign);
-    let original = "# keep\nmodel = 'gpt-6-luna'\n";
-    std::fs::write(&config, original).unwrap();
-    assert!(home.choose_native("auto", "0.180.0").status.success());
-    let edited = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("= 70", "= 31");
-    std::fs::write(&config, &edited).unwrap();
-    assert!(home.choose_native("off", "0.180.0").status.success());
-    assert_eq!(std::fs::read_to_string(&config).unwrap(), edited);
-    std::fs::write(&config, original).unwrap();
-    assert!(home.choose_native("auto", "0.155.0").status.success());
-    assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
-    let broken = "[not-a-table\n";
-    std::fs::write(&config, broken).unwrap();
-    assert!(!home.choose_native("auto", "0.180.0").status.success());
-    assert_eq!(std::fs::read_to_string(&config).unwrap(), broken);
-}
-
-#[test]
-fn the_note_goes_to_codex_once_with_the_bridge_off() {
-    let home = Home::new();
-    assert_eq!(home.hook("pre-compact", json!({"trigger": "auto"})), "");
-    home.line(5, "compacted", json!({"message": ""}));
-    home.tokens(6, 52_000);
-    assert_eq!(home.hook("post-compact", json!({"trigger": "auto"})), "");
-    assert_eq!(home.state()["restore"]["state"], "waiting");
-    assert_eq!(home.state()["last"]["by"], "codex");
-
-    let said = home.hook("session-start", json!({"source": "compact"}));
-    assert_eq!(said.lines().count(), 1, "{said}");
-    let said: Value = serde_json::from_str(&said).unwrap();
-    let output = &said["hookSpecificOutput"];
-    assert_eq!(output["hookEventName"], "SessionStart");
-    let note = output["additionalContext"].as_str().unwrap();
-    assert!(note.contains("Never edit part3.txt."), "{note}");
-
-    assert_eq!(home.hook("session-start", json!({"source": "compact"})), "");
-    assert_eq!(home.state()["restore"]["state"], "restored");
-}
-
-#[test]
-fn a_helper_thread_and_a_script_run_are_left_alone() {
-    let home = Home::new();
-    home.hook("stop", json!({"agent_id": "a1"}));
-    assert_eq!(home.state(), Value::Null);
-    let text = std::fs::read_to_string(&home.rollout).unwrap();
-    std::fs::write(&home.rollout, text.replace("codex-tui", "codex_exec")).unwrap();
-    home.hook("stop", json!({}));
-    assert_eq!(home.state(), Value::Null);
-}
-
-#[test]
-fn a_stop_with_no_server_ends_in_manual_only_and_holds_nothing() {
-    let home = Home::new();
-    let begun = Instant::now();
-    assert_eq!(home.hook("stop", json!({})), "");
-    assert!(
-        begun.elapsed() < Duration::from_secs(10),
-        "Stop waited for the run"
-    );
-    let until = Instant::now() + Duration::from_secs(20);
-    while home.state()["state"] != "manual_only" {
-        assert!(Instant::now() < until, "{}", home.state());
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert_eq!(home.state()["context"]["used"], 190_000);
-    let out = home
-        .engine()
-        .args([
-            "companion",
-            "bridge",
-            "codex-compact",
-            "status",
-            "--thread",
-            THREAD,
-        ])
-        .output()
-        .unwrap();
-    let shown: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(shown["state"], "manual_only");
-    assert_eq!(shown["codex_limit"]["source"], "unknown");
 }

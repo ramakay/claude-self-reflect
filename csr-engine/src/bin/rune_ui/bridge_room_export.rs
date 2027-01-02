@@ -487,14 +487,3 @@ fn the_map_mutes_one_session_and_takes_it_back() {
         "this session is not muted from here"
     );
 }
-
-#[test]
-#[ignore = "writes scratch rooms for tools/look.py"]
-fn export_bridge_rooms() {
-    let wanted = std::env::var("CSR_ROOMS").unwrap_or_else(|_| "full".into());
-    for name in wanted.split(',') {
-        let room = room(name);
-        let _ = &room.paths;
-        println!("STATE room-{name} {}", room.home.keep().display());
-    }
-}

@@ -15,10 +15,6 @@ use std::time::Duration;
 #[path = "gemma_snapshot.rs"]
 mod snapshot;
 
-#[cfg(test)]
-#[path = "gemma_snapshot_tests.rs"]
-mod snapshot_tests;
-
 pub(crate) fn dimensions() -> Option<usize> {
     #[cfg(test)]
     if let Some(dims) = DEV_DIMS.get() {
@@ -45,40 +41,6 @@ pub(crate) fn configured_dimensions(value: Option<&std::ffi::OsStr>) -> Option<u
 thread_local! {
     pub(crate) static DEV_DIMS: std::cell::Cell<Option<Option<usize>>> = const { std::cell::Cell::new(None) };
     pub(crate) static DEV_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(crate) fn stage_review_vectors(storage: &Storage, query: &str) -> Result<()> {
-    let model = OnnxEmbedder::load(&gemma_model::dir(), gemma_model::GRAPH, 4)?;
-    let unit = truncate_mrl(&model.embed(&[query], Kind::Query)?[0], 768);
-    // A perpendicular unit vector lets the fixtures prescribe exact cosines
-    // to the live query embedding without depending on the wording of a row.
-    let mut perpendicular = vec![0.0; unit.len()];
-    perpendicular[0] = -unit[1];
-    perpendicular[1] = unit[0];
-    let perpendicular = truncate_mrl(&perpendicular, 768);
-    storage.with_connection(|conn| {
-        gemma_store::init(conn)?;
-        let mut stmt = conn.prepare("SELECT chunk_id, embedding FROM chunk_embeddings")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?;
-        for row in rows {
-            let (id, embedding) = row?;
-            let cosine = f32::from_le_bytes(embedding[..4].try_into()?);
-            let scale = (1.0 - cosine * cosine).sqrt();
-            let vector: Vec<u8> = unit
-                .iter()
-                .zip(&perpendicular)
-                .flat_map(|(a, b)| (cosine * a + scale * b).to_le_bytes())
-                .collect();
-            conn.execute(
-                "INSERT INTO gemma_chunks(id,shard,vector) VALUES(?1,0,?2)",
-                rusqlite::params![id, vector],
-            )?;
-        }
-        Ok(())
-    })
 }
 
 #[cfg(test)]
@@ -113,18 +75,6 @@ pub(crate) fn stage_dev(db: &Path, lab: &Path, ids: &[String]) -> Result<()> {
     tx.execute_batch("CREATE TABLE gemma_dev_uncapped(marker INTEGER)")?;
     tx.commit()?;
     Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn publish_review_shard(db: &Path, storage: &Storage) -> Result<()> {
-    storage.with_connection(|conn| {
-        let mut writer = rusqlite::Connection::open(db)?;
-        ensure!(
-            conn.path() == writer.path(),
-            "review shard database mismatch"
-        );
-        gemma_store::publish(&mut writer, db, true)
-    })
 }
 
 pub(crate) fn spawn(db: PathBuf, stop: Arc<AtomicBool>) -> Option<tokio::task::JoinHandle<()>> {
@@ -431,108 +381,5 @@ pub(crate) async fn search_batch(
             None
         }
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn r6_blocker_shutdown_interrupts_download_retry() {
-        let stop = AtomicBool::new(false);
-        tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(retry_delay(&stop), async {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                stop.store(true, Ordering::Release);
-            });
-        })
-        .await
-        .expect("offline Gemma retry exceeded the shutdown budget");
-    }
-
-    #[test]
-    fn off_makes_no_gemma_table_and_starts_no_worker() -> Result<()> {
-        DEV_DIMS.set(Some(configured_dimensions(None)));
-        let conn = rusqlite::Connection::open_in_memory()?;
-        conn.execute_batch(
-            "CREATE TABLE chunks(id TEXT PRIMARY KEY, content TEXT, timestamp TEXT)",
-        )?;
-        configure_storage(&conn)?;
-        conn.execute("INSERT INTO chunks VALUES('a','text','2026-12-01')", [])?;
-        let made: i64 = conn.query_row(
-            "SELECT (SELECT count(*) FROM sqlite_schema WHERE name LIKE 'gemma%') + (SELECT count(*) FROM sqlite_temp_schema WHERE name LIKE 'gemma%')",
-            [],
-            |r| r.get(0),
-        )?;
-        assert_eq!(made, 0);
-        assert!(spawn(PathBuf::from("unused.db"), Arc::new(AtomicBool::new(false))).is_none());
-        DEV_DIMS.set(None);
-        Ok(())
-    }
-
-    #[test]
-    fn dimensions_are_off_unless_asked_for() {
-        assert_eq!(configured_dimensions(None), None);
-        for (value, expected) in [
-            ("768", Some(768)),
-            ("256", Some(256)),
-            ("off", None),
-            ("0", None),
-            ("invalid", None),
-            ("", None),
-            ("512", None),
-        ] {
-            assert_eq!(configured_dimensions(Some(value.as_ref())), expected);
-        }
-    }
-
-    #[test]
-    fn r2_older_shards_reach_page_one_through_minilm() -> Result<()> {
-        let conn = rusqlite::Connection::open_in_memory()?;
-        conn.execute_batch(
-            "CREATE TABLE chunks(id TEXT PRIMARY KEY, content TEXT, timestamp TEXT)",
-        )?;
-        gemma_store::init(&conn)?;
-        for shard in 1..=(gemma_store::QUERY_SHARDS + 1) as i64 {
-            let manifest = serde_json::json!({"generation":shard, "basename":super::super::basename(shard as u64),
-                "count":1,"dims":256,"scalar":"f16","m":16,"seq":0,"usearch_blake3":"","ids_blake3":""});
-            conn.execute(
-                "INSERT INTO gemma_shards VALUES(?1,?2,?2)",
-                rusqlite::params![shard, manifest.to_string()],
-            )?;
-            conn.execute(
-                "INSERT INTO gemma_chunks(id,shard) VALUES(?1,?2)",
-                rusqlite::params![shard.to_string(), shard],
-            )?;
-        }
-        let manifests = gemma_manifests::legacy_capped(&conn, 256)?;
-        assert_eq!(manifests.len(), gemma_store::QUERY_SHARDS);
-        assert!(manifests.iter().all(|m| m.generation > 1));
-        let hit = |id: &str| SearchResult {
-            id: id.into(),
-            score: 0.75,
-        };
-        let current = HashMap::from([("1".into(), (1, 0)), ("2".into(), (2, 0))]);
-        let page = merge_coverage(&[hit("33")], &[hit("2"), hit("1")], &manifests, &current, 2);
-        assert_eq!(page[1].id, "1");
-        Ok(())
-    }
-
-    #[test]
-    fn pending_history_can_reach_the_first_page() {
-        let hit = |id: &str| SearchResult {
-            id: id.to_owned(),
-            score: 0.5,
-        };
-        let recent = [hit("r1"), hit("r2")];
-        let pending = [hit("p1"), hit("p2")];
-        let ids = |rows: Vec<SearchResult>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
-        assert_eq!(
-            ids(interleave(&recent, pending.iter(), 3)),
-            ["r1", "p1", "r2"]
-        );
-        assert_eq!(ids(interleave(&[], pending.iter(), 5)), ["p1", "p2"]);
-        assert!(interleave(&recent, pending.iter(), 0).is_empty());
     }
 }

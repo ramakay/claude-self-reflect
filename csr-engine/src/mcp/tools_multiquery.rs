@@ -33,22 +33,6 @@ pub(super) fn take_wide() -> wide_evidence::Reads {
         .unwrap_or_default()
 }
 
-/// Run `run` as a call that sent `hints`, whose phrases embed to `extras`.
-#[cfg(test)]
-pub(super) async fn with_hints<T>(
-    hints: Hints,
-    extras: Vec<Vec<f32>>,
-    run: impl std::future::Future<Output = T>,
-) -> T {
-    let wide = std::sync::Mutex::default();
-    let prepared = Prepared {
-        hints,
-        extras,
-        wide,
-    };
-    CURRENT.scope(prepared, run).await
-}
-
 pub(super) fn plain_alternates() -> bool {
     CURRENT
         .try_with(|p| p.hints.plain_alternates())
@@ -453,38 +437,5 @@ async fn reflect_on_past_untimed(
                 run,
             )
             .await
-    }
-}
-
-#[cfg(test)]
-mod independent_hints_tests {
-    use super::*;
-    #[test]
-    fn plain_expansion_only_and_stable_pagination() {
-        let make = || Hints::new("test", Some(vec!["variant".into()]), None, None);
-        assert!(!Hints::default().plain_alternates());
-        assert!(make().plain_alternates());
-        assert!(make()
-            .with_passage_offset(Some(5), 5)
-            .unwrap()
-            .plain_alternates());
-        assert!(!make()
-            .with_inline_evidence(true)
-            .unwrap()
-            .plain_alternates());
-        assert!(!Hints::new(
-            "test",
-            Some(vec!["variant".into()]),
-            Some(vec!["remaining".into()]),
-            None
-        )
-        .plain_alternates());
-        assert!(!Hints::new(
-            "test",
-            Some(vec!["variant".into()]),
-            None,
-            Some("yesterday")
-        )
-        .plain_alternates());
     }
 }

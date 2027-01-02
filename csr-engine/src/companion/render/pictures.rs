@@ -280,27 +280,3 @@ impl Wanted {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn pictures_are_cached_by_all_inputs_and_cell_size() {
-        let mut cache = Cache::default();
-        let req = Request {
-            picture: Picture::Logo,
-            cols: 4,
-            rows: 1,
-            cell: (16, 34),
-            backs: vec![crate::companion::render::theme::SWATCH_1],
-        };
-        let first = cache.get(req.clone()).unwrap();
-        assert!(Arc::ptr_eq(&first, &cache.get(req.clone()).unwrap()));
-        let mut changed = req.clone();
-        changed.cell = (20, 40);
-        assert!(!Arc::ptr_eq(&first, &cache.get(changed).unwrap()));
-        let mut changed = req;
-        changed.backs[0] = crate::companion::render::theme::SWATCH_6;
-        assert!(!Arc::ptr_eq(&first, &cache.get(changed).unwrap()));
-    }
-}

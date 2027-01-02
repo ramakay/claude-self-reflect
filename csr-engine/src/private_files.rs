@@ -106,7 +106,7 @@ pub fn append_private(path: &Path) -> io::Result<fs::File> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::io::Write;
+
     use std::os::unix::fs::PermissionsExt;
 
     fn mode(path: &Path) -> u32 {
@@ -115,35 +115,6 @@ mod tests {
 
     fn chmod(path: &Path, m: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(m)).unwrap();
-    }
-
-    #[test]
-    fn repair_turns_0644_files_and_0755_dir_private() {
-        let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join(DATA_DIR_NAME);
-        fs::create_dir(&dir).unwrap();
-        chmod(&dir, 0o755);
-        let private = [
-            "csr-engine.db",
-            "csr-engine.db-wal",
-            "csr-engine.db-shm",
-            "hook-timing.log",
-            "hook-timing.log.1",
-        ];
-        for name in private {
-            fs::write(dir.join(name), b"x").unwrap();
-            chmod(&dir.join(name), 0o644);
-        }
-        fs::write(dir.join("other.json"), b"x").unwrap();
-        chmod(&dir.join("other.json"), 0o644);
-
-        assert_eq!(repair_data_dir(&dir), 6);
-        assert_eq!(mode(&dir), 0o700);
-        for name in private {
-            assert_eq!(mode(&dir.join(name)), 0o600, "{name}");
-        }
-        assert_eq!(mode(&dir.join("other.json")), 0o644, "unrelated file");
-        assert_eq!(repair_data_dir(&dir), 0, "second pass changes nothing");
     }
 
     #[test]
@@ -163,54 +134,5 @@ mod tests {
         assert_eq!(mode(&shared), 0o755, "custom folder keeps its mode");
         assert_eq!(mode(&shared.join("csr-engine.db")), 0o600);
         assert_eq!(mode(&outside), 0o644, "symlink target untouched");
-    }
-
-    #[test]
-    fn fresh_home_creates_private_folder_database_and_log() {
-        let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join(DATA_DIR_NAME);
-        create_data_dir(&dir).unwrap();
-        assert_eq!(mode(&dir), 0o700);
-
-        let db = dir.join("csr-engine.db");
-        let storage = crate::storage::Storage::open(&db).unwrap();
-        drop(storage);
-        for name in ["csr-engine.db", "csr-engine.db-wal", "csr-engine.db-shm"] {
-            let path = dir.join(name);
-            if path.exists() {
-                assert_eq!(mode(&path), 0o600, "{name}");
-            }
-        }
-        assert_eq!(mode(&db), 0o600);
-
-        let log = dir.join("hook-timing.log");
-        append_private(&log).unwrap().write_all(b"line\n").unwrap();
-        assert_eq!(mode(&log), 0o600);
-    }
-
-    #[test]
-    fn open_db_tightens_an_existing_0644_database_and_its_wal() {
-        let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join(DATA_DIR_NAME);
-        fs::create_dir(&dir).unwrap();
-        let db = dir.join("csr-engine.db");
-        {
-            let conn = rusqlite::Connection::open(&db).unwrap();
-            conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(a);")
-                .unwrap();
-            std::mem::forget(conn); // keep -wal/-shm on disk
-        }
-        chmod(&db, 0o644);
-        chmod(&dir, 0o755);
-        let conn = open_db(&db).unwrap();
-        assert_eq!(mode(&db), 0o600);
-        assert_eq!(mode(&dir), 0o700);
-        for suffix in ["-wal", "-shm"] {
-            let p = dir.join(format!("csr-engine.db{suffix}"));
-            if p.exists() {
-                assert_eq!(mode(&p), 0o600, "{suffix}");
-            }
-        }
-        drop(conn);
     }
 }

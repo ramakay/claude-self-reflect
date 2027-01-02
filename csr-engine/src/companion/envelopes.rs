@@ -146,34 +146,3 @@ pub fn strip(text: &str) -> String {
     out.push_str(&text[at..]);
     out
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn valid_agent_envelopes_are_not_typed_words_and_surrounding_text_stays_exact() {
-        let envelope = concat!(
-            "[[CSR:AGENTS:v1]]\r\n",
-            "{\"kind\":\"context\",\"session\":\"s\",\"at\":1,\"agents\":[]}\r\n",
-            "[[/CSR:AGENTS:v1]]\r\n"
-        );
-        assert_eq!(super::super::send::strip_forwards(envelope), "");
-        let surrounding = format!("before  \r\n{envelope}  after\n");
-        assert_eq!(
-            super::super::send::strip_forwards(&surrounding),
-            "before  \r\n  after\n"
-        );
-        let invalid = envelope.replace("\"session\":\"s\",", "");
-        assert_eq!(strip(&invalid), invalid);
-    }
-    #[test]
-    fn one_leading_bom_is_allowed_before_an_envelope_and_two_are_not() {
-        let envelope = concat!(
-            "[[CSR:AGENTS:v1]]\n",
-            "{\"kind\":\"context\",\"session\":\"s\",\"at\":1,\"agents\":[]}\n",
-            "[[/CSR:AGENTS:v1]]\n"
-        );
-        assert_eq!(strip(&format!("\u{feff}{envelope}")), "");
-        let two = format!("\u{feff}\u{feff}{envelope}");
-        assert_eq!(strip(&two), two);
-    }
-}

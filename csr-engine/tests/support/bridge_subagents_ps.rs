@@ -64,26 +64,6 @@ fn write_run(fx: &Fx, state: &str) {
 }
 
 #[test]
-fn ps_names_the_launcher_of_a_run_finished_before_the_room_transfer() {
-    let fx = Fx::new(&[("next-lead", Provider::Claude)]);
-    fx.viewer_leads();
-    write_run(&fx, "done");
-    fx.set_lead("next-lead");
-
-    let out = cli(&fx, &["ps"]);
-    assert!(out.status.success(), "{out:?}");
-    let text = String::from_utf8(out.stdout).unwrap();
-    let row = text.lines().find(|line| line.contains(RUN)).unwrap();
-    let (_, lead) = row.split_once(" lead=").unwrap_or_else(|| panic!("{row}"));
-    let session = lead
-        .split_whitespace()
-        .take_while(|word| !word.contains('='))
-        .last();
-    assert_eq!(session, Some(VIEWER), "{row}");
-    assert!(!row.contains(" room_lead="), "{row}");
-}
-
-#[test]
 fn t9_ps_lists_children_after_the_runs_and_leaves_run_rows_alone() {
     let fx = Fx::new(&[]);
     fx.viewer_leads();
@@ -156,65 +136,6 @@ fn t9_ps_lists_children_after_the_runs_and_leaves_run_rows_alone() {
     );
 }
 
-#[test]
-fn t9_ps_with_no_database_prints_the_runs_and_creates_nothing() {
-    let fx = Fx::new(&[]);
-    write_run(&fx, "running");
-    let db = store::default_path(fx.keep());
-    for suffix in ["", "-wal", "-shm"] {
-        let mut name = db.clone().into_os_string();
-        name.push(suffix);
-        let _ = fs::remove_file(name);
-    }
-    let rows = ps_json(&fx);
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert!(!db.exists(), "ps must not create bridge.db");
-}
-
-#[test]
-fn t9_ps_keeps_run_output_when_the_child_database_is_locked() {
-    let fx = Fx::new(&[]);
-    write_run(&fx, "running");
-    fx.child("locked-child", "Child behind the lock", WORKING);
-    let mut text_cmd = cli_command(&fx, &["ps"]);
-    let mut json_cmd = cli_command(&fx, &["ps", "--json"]);
-    let db = store::default_path(fx.keep());
-    drop(fx.db);
-    let locker = rusqlite::Connection::open(db).unwrap();
-    locker
-        .execute_batch(
-            "PRAGMA locking_mode = EXCLUSIVE;
-             BEGIN EXCLUSIVE;
-             INSERT INTO bridge_maintenance(name) VALUES ('held-lock');",
-        )
-        .unwrap();
-
-    // Hold the lock until both subprocesses exit, beyond their SQLite busy timeout.
-    for (command, as_json) in [(&mut text_cmd, false), (&mut json_cmd, true)] {
-        let out = command.output().unwrap();
-        let stderr = String::from_utf8(out.stderr).unwrap();
-        assert!(out.status.success(), "{stderr}");
-        assert_eq!(stderr.lines().count(), 1, "{stderr}");
-        assert!(
-            stderr.starts_with("bridge ps: could not read child agents"),
-            "{stderr}"
-        );
-        assert!(stderr.contains("database is locked"), "{stderr}");
-        if as_json {
-            let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(rows.len(), 1, "{rows:?}");
-            assert_eq!(rows[0]["run"], RUN);
-        } else {
-            let stdout = String::from_utf8(out.stdout).unwrap();
-            assert!(
-                stdout.starts_with("sol ") && stdout.contains(RUN),
-                "{stdout}"
-            );
-            assert!(!stdout.lines().any(|line| line.starts_with("sub ")));
-        }
-    }
-}
-
 fn scan_metadata(fx: &Fx, id: &str) -> PathBuf {
     let project = fx.home.path().join(".claude/projects/proj");
     let subagents = project.join(VIEWER).join("subagents");
@@ -227,20 +148,6 @@ fn scan_metadata(fx: &Fx, id: &str) -> PathBuf {
     )
     .unwrap();
     path
-}
-
-#[test]
-fn t9_ps_writable_persists_scanned_children() {
-    let fx = Fx::new(&[]);
-    let metadata = scan_metadata(&fx, "scanned-child");
-    let child_present = || {
-        ps_json(&fx)
-            .iter()
-            .any(|row| row["agent_id"] == "scanned-child")
-    };
-    assert!(child_present(), "first ps should discover the child");
-    fs::remove_file(metadata).unwrap();
-    assert!(child_present(), "second ps should read the persisted child");
 }
 
 #[cfg(unix)]

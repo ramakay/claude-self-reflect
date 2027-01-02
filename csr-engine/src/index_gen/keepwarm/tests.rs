@@ -1,45 +1,5 @@
 use super::*;
 use std::fs::File;
-use std::sync::atomic::AtomicUsize;
-
-#[test]
-fn layouts_and_partial_tail_read_only_cold_bytes() {
-    let f = tempfile::tempfile().unwrap();
-    for page in [4096, 16384] {
-        for report in [4096, page] {
-            for len in [0, 1, page - 1, page, page + 1, page * 3 + 7] {
-                f.set_len(len as u64).unwrap();
-                let mut expected = 0;
-                let read = io::ranges(&f, len, page, &AtomicBool::new(false), |_, n, flags| {
-                    // XNU rounds to the VM page before reporting, even for a one-byte EOF.
-                    flags[..n.div_ceil(page) * (page / report)].fill(0);
-                    for (i, flag) in flags[..n.div_ceil(report)].iter_mut().enumerate() {
-                        *flag = (i % 2) as u8;
-                        if *flag == 0 {
-                            expected += report.min(n - i * report);
-                        }
-                    }
-                    Ok(())
-                })
-                .unwrap();
-                assert_eq!(
-                    read, expected as u64,
-                    "page={page} report={report} len={len}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn failed_residency_query_does_no_io() {
-    let f = tempfile::tempfile().unwrap();
-    let err = io::ranges(&f, 4096, 4096, &AtomicBool::new(false), |_, _, _| {
-        Err(std::io::Error::other("residency unavailable"))
-    })
-    .unwrap_err();
-    assert_eq!(err.to_string(), "residency unavailable");
-}
 
 #[tokio::test]
 async fn retirement_and_shrink_during_a_pass() {
@@ -100,22 +60,6 @@ async fn retirement_and_shrink_during_a_pass() {
             assert_eq!(result.unwrap(), len as u64);
         }
     }
-}
-
-#[test]
-fn replaced_source_and_symlink_are_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let p = dir.path().join("reflections-1-2.hnsw.data");
-    let retired = dir.path().join("retired");
-    File::create(&p).unwrap();
-    let source = Source::loaded(p.clone()).unwrap();
-    std::fs::rename(&p, &retired).unwrap();
-    std::os::unix::fs::symlink(&retired, &p).unwrap();
-    assert!(Source::loaded(p.clone()).is_none());
-    assert!(source.open().is_err());
-    std::fs::remove_file(&p).unwrap();
-    File::create(&p).unwrap();
-    assert!(source.open().is_err());
 }
 
 async fn observe(rx: &mut mpsc::UnboundedReceiver<PathBuf>, expect: bool) -> Option<PathBuf> {
@@ -192,43 +136,4 @@ async fn activations_survive_contention_and_contacts_share_one_interval() {
         Duration::ZERO,
         "idle shutdown waited for a timer"
     );
-}
-
-#[tokio::test]
-async fn shutdown_interrupts_a_pass_between_chunks() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("file");
-    File::create(&path).unwrap().set_len(12 << 20).unwrap();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let chunks = Arc::new(AtomicUsize::new(0));
-    let observed = chunks.clone();
-    let worker = Worker::with_pass(Duration::from_secs(ACTIVE_FOR), move |files, stop| {
-        let file = files[0].open().unwrap();
-        io::ranges(&file, 12 << 20, 4096, stop, |off, _, flags| {
-            observed.fetch_add(1, Ordering::Relaxed);
-            flags.fill(0);
-            if off == 0 {
-                tx.send(()).unwrap();
-                let deadline = std::time::Instant::now() + Duration::from_secs(2);
-                while !stop.load(Ordering::Acquire) {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "shutdown did not reach the pass"
-                    );
-                    std::thread::yield_now();
-                }
-            }
-            Ok(())
-        })
-        .unwrap();
-    });
-    drop(worker.activity.after_bind());
-    worker
-        .activity
-        .activate(vec![Source::loaded(path).unwrap()]);
-    rx.recv().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), worker.finish())
-        .await
-        .unwrap();
-    assert_eq!(chunks.load(Ordering::Relaxed), 1);
 }

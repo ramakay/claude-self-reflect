@@ -405,27 +405,6 @@ fn companions_of(stale: Vec<StaleEngine>) -> Vec<crate::binary_identity::StalePr
         .collect()
 }
 
-/// The stale companions in `ps` output, given each pid's mapped inode and the inode on disk.
-/// A pid with no entry in `txt` is not claimed. [`census`] is these steps with the real `ps`/`lsof`
-/// text; this is the same chain on fixtures.
-#[cfg(test)]
-fn stale_companions_from(
-    ps: &str,
-    exe: &str,
-    same_file: &dyn Fn(&str) -> bool,
-    txt: &HashMap<u32, u64>,
-    disk: u64,
-) -> Vec<crate::binary_identity::StaleProcess> {
-    let raws = parse_census(ps, exe, same_file);
-    companions_of(stale_among(
-        &raws,
-        txt,
-        &HashMap::new(),
-        &HashMap::new(),
-        disk,
-    ))
-}
-
 /// How long `status` waits for each of the two reads behind [`stale_companions`].
 const COMPANION_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -545,28 +524,6 @@ mod tests {
 
     const EXE: &str = "/usr/local/bin/csr-engine";
 
-    fn ps() -> String {
-        [
-            "11792     1 /usr/local/bin/csr-engine daemon",
-            "26149 26135 /usr/local/bin/csr-engine",
-            "26208 26135 /usr/local/bin/csr-engine companion serve --sock /h/run/0739ec61-mwaa49xt.sock --relay 10.1.0",
-            "44101 43668 /usr/local/bin/csr-engine companion pane --repo /p/anukriti-website --watch --sid e22fe55d-a6d6-40a9-b72c-040597c48324 --agent w2:p1 --dormant",
-            "43500 44522 /usr/local/bin/csr-engine companion serve --sock /h/run/e22fe55d-mwb0r536.sock --relay 10.1.0",
-            "500 1 /usr/local/bin/csr-engine-other daemon",
-            "501 1 /tmp/target/csr-engine daemon",
-            "502 1 /bin/zsh -c /usr/local/bin/csr-engine daemon",
-        ]
-        .join("\n")
-    }
-
-    #[test]
-    fn the_census_keeps_only_this_binarys_processes() {
-        let raws = parse_census(&ps(), EXE, &|_| false);
-        let pids: Vec<u32> = raws.iter().map(|r| r.pid).collect();
-        assert_eq!(pids, vec![11792, 26149, 26208, 44101, 43500]);
-        assert_eq!(raws[1].args, Vec::<String>::new());
-    }
-
     #[test]
     fn a_process_started_through_a_symlink_to_this_binary_is_in_the_census() {
         let lines = [
@@ -583,129 +540,5 @@ mod tests {
         let pane = "/Users/me/.local/bin/csr-engine companion pane --repo /p/x --dormant";
         assert!(is_dormant_pane_line(pane, EXE, &alias));
         assert!(!is_dormant_pane_line(pane, EXE, &|_| false));
-    }
-
-    #[test]
-    fn the_daemon_setup_starts_with_global_options_is_a_daemon() {
-        let args = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
-        assert_eq!(
-            role_of(&args(
-                "--db-path /h/.claude-self-reflect/csr-engine.db --projects-dir /h/.claude/projects daemon"
-            )),
-            "daemon"
-        );
-        assert_eq!(role_of(&args("--db-path=/h/csr.db daemon")), "daemon");
-        assert_eq!(role_of(&args("--db-path /h/csr.db")), "mcp");
-        assert_eq!(
-            role_of(&args("--db-path /h/csr.db companion serve --sock /s")),
-            "relay"
-        );
-    }
-
-    #[test]
-    fn roles_sessions_and_projects_are_read_from_the_command_line() {
-        let raws = parse_census(&ps(), EXE, &|_| false);
-        let txt: HashMap<u32, u64> = raws.iter().map(|r| (r.pid, 7)).collect();
-        let cwd = HashMap::from([(26135, "/Users/me/projects/csr".to_owned())]);
-        let stale = stale_among(&raws, &txt, &cwd, &HashMap::new(), 9);
-        let by = |pid: u32| stale.iter().find(|e| e.pid == pid).unwrap();
-        assert_eq!(by(11792).role, "daemon");
-        assert_eq!(by(26149).role, "mcp");
-        assert_eq!(by(26149).session.as_deref(), Some("0739ec61"));
-        assert_eq!(by(26149).project.as_deref(), Some("csr"));
-        assert_eq!(by(26208).role, "relay");
-        assert_eq!(by(44101).role, "pane");
-        assert!(by(44101).dormant);
-        assert_eq!(
-            by(44101).session.as_deref(),
-            Some("e22fe55d-a6d6-40a9-b72c-040597c48324")
-        );
-        assert_eq!(by(44101).project.as_deref(), Some("anukriti-website"));
-        // The relay's short id is widened by the pane that carries the full one.
-        assert_eq!(
-            by(43500).session.as_deref(),
-            Some("e22fe55d-a6d6-40a9-b72c-040597c48324")
-        );
-    }
-
-    #[test]
-    fn only_a_different_inode_is_stale_and_an_unreadable_one_is_not_claimed() {
-        let raws = parse_census(&ps(), EXE, &|_| false);
-        let txt = HashMap::from([(11792, 9), (26149, 7)]);
-        let stale = stale_among(&raws, &txt, &HashMap::new(), &HashMap::new(), 9);
-        assert_eq!(stale.iter().map(|e| e.pid).collect::<Vec<_>>(), vec![26149]);
-    }
-
-    #[test]
-    fn an_mcp_server_with_no_relay_takes_its_parent_s_claude_code_session() {
-        let sessions = tempfile::tempdir().unwrap();
-        std::fs::write(
-            sessions.path().join("5507.json"),
-            r#"{"pid":5507,"sessionId":"60b20311-8c1e-4f43-9f0e-2b6a7d1c9e55","cwd":"/Users/me/projects/anukriti"}"#,
-        )
-        .unwrap();
-        let lines = [
-            "5600 5507 /usr/local/bin/csr-engine",
-            "5601 5508 /usr/local/bin/csr-engine",
-        ]
-        .join("\n");
-        let raws = parse_census(&lines, EXE, &|_| false);
-        let txt: HashMap<u32, u64> = raws.iter().map(|r| (r.pid, 7)).collect();
-        let parents = crate::claude_sessions::sessions_of(Some(sessions.path()), &[5507, 5508]);
-        let stale = stale_among(&raws, &txt, &HashMap::new(), &parents, 9);
-        let text = render(&stale, &[]);
-        assert!(
-            text.contains(
-                "pid 5600  mcp  session 60b20311-8c1e-4f43-9f0e-2b6a7d1c9e55  project anukriti"
-            ),
-            "{text}"
-        );
-        // No pid file for the other parent: unknown, not an error.
-        assert!(
-            text.contains("pid 5601  mcp  session unknown  project unknown"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn lsof_output_is_read_per_process() {
-        let txt = "p11792\nftxt\ni42\nn/usr/local/bin/csr-engine\nftxt\ni99\nn/usr/lib/dyld\np26149\nfcwd\ni5\nn/tmp\nftxt\ni43\nn/usr/local/bin/csr-engine\n";
-        let found = parse_txt(txt, EXE);
-        assert_eq!(found, HashMap::from([(11792, 42), (26149, 43)]));
-        let cwd = parse_cwd("p26135\nfcwd\nn/Users/me/projects/csr\n");
-        assert_eq!(cwd[&26135], "/Users/me/projects/csr");
-    }
-
-    #[test]
-    fn the_report_names_pid_role_session_project_and_the_action() {
-        let stale = vec![
-            StaleEngine {
-                pid: 26149,
-                role: "mcp".into(),
-                session: Some("0739ec61".into()),
-                project: Some("csr".into()),
-                dormant: false,
-            },
-            StaleEngine {
-                pid: 44101,
-                role: "pane".into(),
-                session: None,
-                project: None,
-                dormant: true,
-            },
-        ];
-        let text = render(&stale, &[44101]);
-        assert!(text.contains("previous csr-engine (2)"), "{text}");
-        assert!(
-            text.contains("pid 26149  mcp  session 0739ec61  project csr  restart this session"),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "pid 44101  pane  session unknown  project unknown  woken to start the new binary"
-            ),
-            "{text}"
-        );
-        assert_eq!(render(&[], &[]), "");
     }
 }

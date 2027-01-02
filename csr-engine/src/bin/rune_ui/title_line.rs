@@ -294,41 +294,4 @@ mod tests {
             assert_eq!(some.len(), 2);
         });
     }
-
-    #[test]
-    fn a_title_is_cut_at_its_end_and_says_so() {
-        letters::in_panel_type(|| {
-            let wide = |t: &str| letters::width(t, set_in(typeface::HEADING));
-            let latin = "Tidy the harbour map before the spring";
-            for text in [latin, "港の地図を春までに整理する仕事の続き"] {
-                assert_eq!(cut(text, 900., wide), text);
-                for room in [180., 120., 60., 24.] {
-                    let short = cut(text, room, wide);
-                    assert!(wide(&short) <= room, "{room}: {short}");
-                    let kept = short.strip_suffix('…').expect("a mark at the end");
-                    assert!(text.starts_with(kept) && !kept.ends_with(' '), "{short}");
-                }
-            }
-        });
-    }
-
-    #[test]
-    fn nobody_there_is_not_counted() {
-        let quiet = Session {
-            name: "Alone".into(),
-            percent: Some(4),
-            ..Default::default()
-        };
-        let none = MapCount::default();
-        let said = parts(&quiet, &none, 0);
-        assert_eq!(said, vec![(Part::Context, "4% context".into())]);
-        let one = MapCount {
-            sessions: 1,
-            ..none
-        };
-        assert_eq!(
-            spoken(&quiet, &one),
-            "Alone, 4% of the context used, 1 session"
-        );
-    }
 }

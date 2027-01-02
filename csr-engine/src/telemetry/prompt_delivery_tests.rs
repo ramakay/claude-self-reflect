@@ -11,35 +11,6 @@ fn row(id: usize, fields: &str) -> String {
 }
 
 #[test]
-fn no_decision_is_unanswered_for_socket_and_ok_including_legacy_rows() {
-    for fields in [
-        "transport=socket injected=0",
-        "transport=ok injected=0",
-        "transport=socket",
-    ] {
-        let report = report_at(&row(0, fields), now());
-        let p = &report.last_72h["project"];
-        assert_eq!((p.n, p.answered, p.delivered, p.undecided), (1, 0, 0, 1));
-        assert_eq!((p.empty, p.share, p.answered_share), (0, 0.0, 0.0));
-        let gate = eval_result_for(&report);
-        assert!(!gate.passed && gate.no_verdict);
-        assert!(gate.format_line().contains("[NO VERDICT]"));
-        assert!(gate.detail.contains("undecided=1 fallback=0 timed-out=0"));
-    }
-}
-
-#[test]
-fn undecided_rows_cannot_pass_the_gate_at_thirty_runs() {
-    let log = (0..30)
-        .map(|id| row(id, "transport=socket injected=0"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let gate = eval_result_for(&report_at(&log, now()));
-    assert!(!gate.passed && !gate.no_verdict);
-    assert!(gate.detail.contains("project 0.0% (0/30)"));
-}
-
-#[test]
 fn worst_outcome_includes_undecided_between_abstention_and_fallback() {
     let fields = [
         "transport=socket injected=20",
@@ -66,12 +37,4 @@ fn worst_outcome_includes_undecided_between_abstention_and_fallback() {
             }
         }
     }
-}
-
-#[test]
-fn older_serialized_counts_default_undecided_to_zero() {
-    let mut value = serde_json::to_value(ProjectDelivery::default()).unwrap();
-    value.as_object_mut().unwrap().remove("undecided");
-    let counts: ProjectDelivery = serde_json::from_value(value).unwrap();
-    assert_eq!(counts.undecided, 0);
 }

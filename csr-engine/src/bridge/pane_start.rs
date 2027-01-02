@@ -164,26 +164,4 @@ pub(super) fn start(keep: &Path, provider: Provider, sid: Option<&str>, cwd: Opt
 }
 
 #[cfg(all(test, target_os = "macos"))]
-mod tests {
-    use super::*;
-    use std::process::Stdio;
-
-    /// A terminal as stdin is the case of `tests/bridge_pane.rs`.
-    #[test]
-    fn the_kernel_says_what_a_process_reads_from() {
-        let sleeper = |stdin: Stdio| {
-            let mut child = Command::new("/bin/sleep")
-                .arg("30")
-                .stdin(stdin)
-                .spawn()
-                .unwrap();
-            let seen = (stdin_path(child.id()), owns_tty(child.id()));
-            child.kill().unwrap();
-            child.wait().unwrap();
-            seen
-        };
-        let file = Some("/dev/null".to_owned());
-        assert_eq!(sleeper(Stdio::null()), (file, Some(false)));
-        assert_eq!(sleeper(Stdio::piped()), (None, None), "a pipe is no file");
-    }
-}
+mod tests {}

@@ -514,7 +514,3 @@ fn draw(
     }
     canvas.rect(M, TOP + h, W - 2. * M, t.hair_width.max(0.5), t.hair);
 }
-
-#[cfg(test)]
-#[path = "header_tests.rs"]
-mod tests;

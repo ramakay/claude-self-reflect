@@ -156,35 +156,3 @@ pub(crate) fn count(name: &'static str, n: u64) {
 pub(crate) fn max_count(name: &'static str, n: u64) {
     with_timer(|timer| timer.max_count(name, n));
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn f2a_stage_timing_off_writes_nothing() {
-        // CSR_STAGE_TIMING_FILE is not set for the unit-test process.
-        assert!(!enabled());
-        stage("embed", Instant::now());
-        count("passes", 1);
-        max_count("ce_max_tokens", 9);
-        let out = scope("anything", async { 7 }).await;
-        assert_eq!(out, 7);
-        assert!(CURRENT.try_with(|_| ()).is_err());
-    }
-
-    #[test]
-    fn f2a_timer_accumulates_stages_and_counts() {
-        let mut timer = CallTimer::new("query");
-        timer.stage("hnsw", Instant::now());
-        timer.stage("hnsw", Instant::now());
-        timer.count("passes", 1);
-        timer.count("passes", 1);
-        timer.max_count("ce_max_tokens", 5);
-        timer.max_count("ce_max_tokens", 3);
-        assert_eq!(timer.counts["passes"], 2);
-        assert_eq!(timer.counts["ce_max_tokens"], 5);
-        assert!(timer.stages["hnsw"] >= 0.0);
-        assert_eq!(timer.query_hash.len(), 16);
-    }
-}

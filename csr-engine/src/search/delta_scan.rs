@@ -79,37 +79,3 @@ pub(super) fn merge(
     trim(&mut results, limit);
     results
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use hnsw_rs::prelude::{DistCosine, Distance};
-
-    #[test]
-    fn optimized_delta_scores_match_the_original_cosine() {
-        let mut state = 7u64;
-        let mut vector = || {
-            (0..GEN_DIMS)
-                .map(|_| {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5
-                })
-                .collect::<Vec<_>>()
-        };
-        for _ in 0..1024 {
-            let (a, b) = (vector(), vector());
-            assert_eq!(
-                score(&a, &b, norm_squared(&a), norm_squared(&b)),
-                1.0 - DistCosine {}.eval(&a, &b)
-            );
-            assert_eq!(score(&a, &a, norm_squared(&a), norm_squared(&a)), 1.0);
-        }
-        let (a, zero) = (vector(), vec![0.0; GEN_DIMS]);
-        assert_eq!(
-            score(&a, &zero, norm_squared(&a), 0.0),
-            1.0 - DistCosine {}.eval(&a, &zero)
-        );
-    }
-}

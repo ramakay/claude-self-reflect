@@ -495,7 +495,3 @@ const ROOM_TURN_ORDER: &str =
                AND i.kind IN ('ask', 'task', 'decision', 'blocker') AND i.expires_at > ?4
          ) DESC, (t.ended_at IS NULL) DESC, t.updated_at DESC, t.id DESC
          LIMIT 50";
-
-#[cfg(test)]
-#[path = "store_turn_order_tests.rs"]
-mod order_tests;

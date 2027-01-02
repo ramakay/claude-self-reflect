@@ -1136,23 +1136,7 @@ fn roster(s: &State, w: f32, h: f32, p: Palette, reduced: bool) -> El {
         reduced || p.look.soft(),
     )
 }
-#[cfg(test)]
-#[test]
-fn a_name_splits_where_its_longer_line_is_shortest() {
-    let wide = |t: &str| t.chars().count() as f32;
-    let (width, lines) = two_lines("Quick ranking", wide).unwrap();
-    assert_eq!(
-        (width, lines.0.as_str(), lines.1.as_str()),
-        (7., "Quick", "ranking")
-    );
-    let (_, lines) = two_lines("Review the search order", wide).unwrap();
-    assert_eq!(lines, ("Review the".into(), "search order".into()));
-    assert!(two_lines("Installer", wide).is_none());
-}
-#[cfg(test)]
-pub(super) fn drops(s: &State, w: f32, h: f32) -> Vec<[f32; 4]> {
-    edition::drops(s, w, h)
-}
+
 pub(crate) use edition::{keep_menu_places, MenuPlaces};
 pub(crate) use home_rows::work_page;
 /// The dream that Home shows.

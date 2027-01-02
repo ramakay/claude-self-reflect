@@ -541,7 +541,3 @@ impl Reading {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "console_balance_tests.rs"]
-mod tests;

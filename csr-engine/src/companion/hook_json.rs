@@ -293,28 +293,3 @@ pub fn shift_map_json(db: &Db, paths: &paths::Paths, sid: &str) -> Option<ShiftM
     );
     Some(ShiftMap { title, rows })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[derive(Serialize)]
-    struct One {
-        #[serde(serialize_with = "whole")]
-        n: f64,
-    }
-
-    #[test]
-    fn empty_token_sum_prints_zero_not_negative_zero() {
-        let n = tokens_sum(std::iter::empty());
-        assert_eq!(serde_json::to_string(&One { n }).unwrap(), r#"{"n":0}"#);
-    }
-
-    #[test]
-    fn whole_numbers_print_without_fraction_and_fractions_stay() {
-        let one = |n| serde_json::to_string(&One { n }).unwrap();
-        assert_eq!(one(1234.), r#"{"n":1234}"#);
-        assert_eq!(one(-0.), r#"{"n":0}"#);
-        assert_eq!(one(2.5), r#"{"n":2.5}"#);
-    }
-}

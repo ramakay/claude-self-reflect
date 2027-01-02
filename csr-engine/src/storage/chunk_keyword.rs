@@ -12,10 +12,6 @@ use crate::import::ConversationChunk;
 const LARGE_CORPUS: usize = 20_000;
 const MAX_CACHED_TERMS: usize = 4096;
 const TERM_BUDGET: usize = 32;
-// Per recall storage call, including opening a private reader, transaction,
-// metadata and both rankings (two SELECTs each for a project family).
-#[cfg(test)]
-const MAX_KEYWORD_STATEMENTS: usize = 2 * TERM_BUDGET + 18;
 
 type Generation = (i64, i64, u64);
 type Hit = (ConversationChunk, usize, f64);

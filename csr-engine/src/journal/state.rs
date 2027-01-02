@@ -2003,7 +2003,3 @@ pub(crate) fn sample_cluster(
         },
     }
 }
-
-#[cfg(test)]
-#[path = "state_tests.rs"]
-mod tests;

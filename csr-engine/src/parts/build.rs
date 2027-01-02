@@ -380,26 +380,6 @@ pub(super) fn run_background(
 /// Conversations that a pass looks at in their turn, at least.
 const TURNS: usize = 50;
 
-/// [`run`] at a time, with the number of conversations that take their turn at least.
-#[cfg(test)]
-pub(super) fn run_at(
-    storage: &Storage,
-    data_dir: &Path,
-    settings: &PartSettings,
-    embedder: &dyn Fn(&PartSettings) -> Result<Box<dyn Embedder>>,
-    pace: &Pace<'_>,
-    (now, least): (chrono::DateTime<chrono::Utc>, usize),
-) -> Result<Option<Report>> {
-    run_at_mode(
-        storage,
-        data_dir,
-        settings,
-        embedder,
-        pace,
-        (now, least, false),
-    )
-}
-
 pub(super) fn run_at_mode(
     storage: &Storage,
     data_dir: &Path,

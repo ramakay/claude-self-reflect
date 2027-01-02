@@ -573,38 +573,4 @@ mod tests {
         assert_eq!(over(&mut new, 99), Some(0));
         assert_eq!(all(&new), rows);
     }
-
-    /// One row of a session changed in the new index: the texts by their numbers
-    /// are not looked at alone, and the old index stays.
-    #[test]
-    fn an_old_index_stays_while_one_row_differs() {
-        let home = tempfile::tempdir().unwrap();
-        let dir = home.path();
-        let settings = PartSettings::default();
-        let mut old = PartStore::open_write(dir, &settings).unwrap();
-        put(&mut old, &settings, "a", GONE[0]);
-        drop(old);
-        set_aside(dir, Some(&["a".to_owned()])).unwrap();
-        let known: Known<'_> = [("a", ("doors", Some(Path::new(GONE[0]))))].into();
-        let mut new = PartStore::open_write(dir, &settings).unwrap();
-        let go_on = || false;
-        assert!(bring_over(dir, &mut new, &settings, dir, &known, &go_on).is_some());
-        let rows = all(&new)[0].1.clone();
-        let write = |new: &mut PartStore, rows: &[PartRow]| {
-            let conv = new.conversation("a", "doors").unwrap();
-            let give = |take: &mut dyn FnMut(PartRow) -> Result<()>| {
-                rows.iter().cloned().try_for_each(take)
-            };
-            new.write_rows(GONE[0], "s", conv, &settings, false, give)
-                .unwrap();
-        };
-        let mut other = rows.clone();
-        other[4].role = Role::Assistant;
-        write(&mut new, &other);
-        let_go(dir, &new, dir, &known, &go_on);
-        assert_eq!(kept(dir), [name(dir, 1)]);
-        write(&mut new, &rows);
-        let_go(dir, &new, dir, &known, &go_on);
-        assert!(kept(dir).is_empty());
-    }
 }

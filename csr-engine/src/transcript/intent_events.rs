@@ -406,38 +406,6 @@ fn account_events(stats: &mut IntentBackfillStats, events: &[IntentEvent]) {
     stats.events.extend_from_slice(events);
 }
 
-#[cfg(test)]
-fn backfill_with_classifier(
-    storage: &crate::storage::Storage,
-    projects_dir: &Path,
-    since: Option<&str>,
-    project: Option<&str>,
-    dry_run: bool,
-    mut classify: impl FnMut(&str, &str) -> Option<Reaction>,
-) -> Result<IntentBackfillStats> {
-    let since = since_boundary(since)?;
-    let transcripts = discover_backfill_transcripts(projects_dir, project)?;
-    let mut stats = IntentBackfillStats::default();
-    for transcript in transcripts {
-        stats.files_scanned += 1;
-        let Ok(mut events) = extract_with_classifier(
-            &transcript.path,
-            &transcript.session_id,
-            &transcript.project,
-            &mut classify,
-        ) else {
-            stats.files_skipped += 1;
-            continue;
-        };
-        retain_since(&mut events, since);
-        account_events(&mut stats, &events);
-        if !dry_run {
-            stats.inserted += storage.insert_intent_events(&events)?;
-        }
-    }
-    Ok(stats)
-}
-
 pub async fn backfill_intent_events(
     storage: Option<&crate::storage::Storage>,
     embeddings: &Arc<EmbeddingEngine>,
@@ -1520,39 +1488,6 @@ fn extract_from_sources(
     }
     // The Stop hook saves both as the next run's context, so they leave here clean.
     (events, storable(&prior_user), storable(&prior_assistant))
-}
-
-#[cfg(test)]
-fn extract_with_classifier(
-    transcript_path: &Path,
-    session_id: &str,
-    project: &str,
-    mut classify: impl FnMut(&str, &str) -> Option<Reaction>,
-) -> Result<Vec<IntentEvent>> {
-    let sources = source_texts(transcript_path)?;
-    let raw = std::fs::read_to_string(transcript_path)?;
-    let context = EventContext {
-        raw_transcript: &raw,
-        session_id,
-        project,
-        transcript_path,
-        byte_base: 0,
-        min_turn_exclusive: 0,
-        initial_prior_user: "",
-        initial_prior_assistant: "",
-    };
-    let (_, classifiable_turns) = classification_plan(&sources, 0, "");
-    Ok(
-        extract_from_sources(&sources, &context, &classifiable_turns, |text, prior| {
-            let reaction = classify(text, prior);
-            ClassifierEvidence {
-                reaction,
-                proposed: reaction,
-                confidence: reaction.map_or(0.0, |_| 1.0),
-            }
-        })
-        .0,
-    )
 }
 
 /// Deterministically extract receipted corrections, redirects, and explicit

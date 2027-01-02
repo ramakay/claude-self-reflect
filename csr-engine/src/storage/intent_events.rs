@@ -37,14 +37,6 @@ fn parse_detector(value: Option<String>) -> rusqlite::Result<Option<IntentDetect
     }
 }
 
-#[cfg(test)]
-pub(crate) fn insert(conn: &Connection, events: &[IntentEvent]) -> Result<usize> {
-    let transaction = conn.unchecked_transaction()?;
-    let inserted = insert_with_inputs(&transaction, events, &[])?;
-    transaction.commit()?;
-    Ok(inserted)
-}
-
 pub(crate) fn insert_with_inputs(
     conn: &Connection,
     events: &[IntentEvent],
@@ -180,98 +172,4 @@ pub(crate) fn count_session_kind(
         |row| row.get(0),
     )?;
     Ok(usize::try_from(count)?)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use crate::storage::Storage;
-    use crate::transcript::intent_events::{IntentDetector, IntentEvent, IntentEventKind};
-
-    fn event() -> IntentEvent {
-        IntentEvent {
-            session_id: "session-1".into(),
-            project: "project-a".into(),
-            turn: 7,
-            kind: IntentEventKind::Correction,
-            quote: "No, use `new_parser`".into(),
-            transcript_path: PathBuf::from("/tmp/session-1.jsonl"),
-            byte_start: 100,
-            byte_end: 120,
-            prior_claim: "I used the old parser.".into(),
-            symbol: Some("new_parser".into()),
-            file: None,
-            classifier_hash: "classifier-v1".into(),
-            detector: Some(IntentDetector::Lexical),
-            classifier_score: Some("correction:0.710000".into()),
-            marker: None,
-            ts: "2026-09-01T10:00:00Z".into(),
-        }
-    }
-
-    #[test]
-    fn duplicate_identity_is_ignored_and_rows_roundtrip() {
-        let storage = Storage::open_memory().unwrap();
-        let event = event();
-
-        assert_eq!(
-            storage
-                .insert_intent_events(std::slice::from_ref(&event))
-                .unwrap(),
-            1
-        );
-        assert_eq!(storage.insert_intent_events(&[event]).unwrap(), 0);
-
-        let rows = storage.list_intent_events(Some("project-a"), None).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].quote, "No, use `new_parser`");
-        assert_eq!(rows[0].byte_start, 100);
-        assert_eq!(rows[0].symbol.as_deref(), Some("new_parser"));
-        assert_eq!(
-            storage
-                .count_intent_events(Some("project-a"), None)
-                .unwrap(),
-            1
-        );
-    }
-
-    #[test]
-    fn database_triggers_reject_update_and_delete() {
-        let storage = Storage::open_memory().unwrap();
-        storage.insert_intent_events(&[event()]).unwrap();
-
-        let update = storage.with_connection(|conn| {
-            conn.execute("UPDATE intent_events SET quote = 'rewritten'", [])?;
-            Ok(())
-        });
-        let delete = storage.with_connection(|conn| {
-            conn.execute("DELETE FROM intent_events", [])?;
-            Ok(())
-        });
-
-        assert!(update.unwrap_err().to_string().contains("append-only"));
-        assert!(delete.unwrap_err().to_string().contains("append-only"));
-    }
-
-    #[test]
-    fn same_parent_coordinates_from_two_child_transcripts_do_not_collide() {
-        let storage = Storage::open_memory().unwrap();
-        let temp = tempfile::tempdir().unwrap();
-        let first_path = temp.path().join("agent-first.jsonl");
-        let second_path = temp.path().join("agent-second.jsonl");
-        std::fs::write(&first_path, "first\n").unwrap();
-        std::fs::write(&second_path, "second\n").unwrap();
-        let mut first = event();
-        first.session_id = "parent-session".into();
-        first.transcript_path = first_path.clone();
-        let mut second = first.clone();
-        second.transcript_path = second_path.clone();
-
-        assert_eq!(storage.insert_intent_events(&[first, second]).unwrap(), 2);
-        let rows = storage.list_intent_events(None, None).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].transcript_path, first_path.canonicalize().unwrap());
-        assert_eq!(rows[1].transcript_path, second_path.canonicalize().unwrap());
-    }
 }

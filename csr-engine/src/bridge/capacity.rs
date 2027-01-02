@@ -366,7 +366,3 @@ impl Capacity {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "capacity_tests.rs"]
-mod tests;

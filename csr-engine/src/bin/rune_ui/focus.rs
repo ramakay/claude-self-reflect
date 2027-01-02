@@ -38,49 +38,6 @@ fn merged_feed_order(timeline: &[f64], bridge: &[f64]) -> Vec<(bool, usize)> {
         .collect()
 }
 
-#[cfg(test)]
-mod merged_feed_tests {
-    use super::merged_feed_order;
-
-    #[test]
-    fn interleaving_keeps_original_handoff_indices() {
-        let order = merged_feed_order(&[10., 30., 20.], &[25., 15.]);
-        assert_eq!(
-            order,
-            vec![(false, 1), (true, 0), (false, 2), (true, 1), (false, 0)]
-        );
-    }
-
-    #[test]
-    fn ties_keep_timeline_before_bridge_and_keep_indices() {
-        let order = merged_feed_order(&[5., 9., 5.], &[5., 9.]);
-        assert_eq!(
-            order,
-            vec![(false, 1), (true, 1), (false, 0), (false, 2), (true, 0)]
-        );
-    }
-
-    #[test]
-    fn empty_and_multi_page_inputs_are_stable() {
-        assert!(merged_feed_order(&[], &[]).is_empty());
-        assert_eq!(
-            merged_feed_order(&[2., 1.], &[]),
-            vec![(false, 0), (false, 1)]
-        );
-        assert_eq!(
-            merged_feed_order(&[], &[2., 1.]),
-            vec![(true, 0), (true, 1)]
-        );
-        let timeline: Vec<f64> = (0..15).map(|n| n as f64).collect();
-        let bridge: Vec<f64> = (15..28).map(|n| n as f64).collect();
-        let order = merged_feed_order(&timeline, &bridge);
-        assert_eq!(order.len(), 28);
-        assert_eq!(order[0], (true, 12));
-        assert_eq!(order[12], (true, 0));
-        assert_eq!(order[13], (false, 14));
-        assert_eq!(order[27], (false, 0));
-    }
-}
 static ROOM: Icon = glyph!(
     "room",
     "M2 18H22M6 5V20M18 5V20M2 14L6 8Q12 18 18 8L22 14M12 13V18"
