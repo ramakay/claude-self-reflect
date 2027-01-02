@@ -16,9 +16,6 @@ use std::{
 // The Homebrew Pi CLI runs as Node. On Darwin pbi_name stays "node" even
 // after Pi sets process.title. Never treat Node itself as a provider.
 pub(super) fn is_pi_process(host: &scope::ProcInfo) -> bool {
-    if scope::provider_of_comm(&host.comm) == Some(Provider::Pi) {
-        return true;
-    }
     #[cfg(target_os = "macos")]
     if host.comm == "node" && host.pid > 1 {
         use crate::process::CommandDeadline;
@@ -35,7 +32,7 @@ pub(super) fn is_pi_process(host: &scope::ProcInfo) -> bool {
             )
             && scope::is_agent_process_alive(host.pid, Some(host.started_at_us));
     }
-    false
+    scope::provider_of_comm(&host.comm) == Some(Provider::Pi)
 }
 
 pub(super) fn pi_environment() -> bool {
