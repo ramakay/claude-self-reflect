@@ -205,3 +205,47 @@ pub(super) fn keep_real_edges(edges: &mut Vec<NeighborEdge>, limit: usize) {
         *seen <= limit
     });
 }
+
+#[cfg(all(test, feature = "extended-regression"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_envelope_is_scrubbed_before_the_cut() {
+        let key = format!("ghp_{}", "A".repeat(36));
+        let padding = "x".repeat(564);
+        // 26 chars of envelope plus the padding: the 600-char cut of the
+        // unscrubbed text lands ten chars into the key.
+        let text = format!("<transcript_error>\n<error>{padding}{key} tail</error>");
+        let error = envelope_error(&text).unwrap();
+        assert!(!error.message.contains(&key[..8]), "{}", error.message);
+        assert!(error.message.len() <= 600 + 64);
+    }
+
+    #[test]
+    fn a_long_error_message_is_scrubbed_and_bounded() {
+        let key = format!("ghp_{}", "B".repeat(36));
+        let capped = cap_error(format!("bad argument {key} {}", "é".repeat(10_000)));
+        assert!(!capped.contains(&key[..8]), "{capped}");
+        assert!(
+            capped.len() <= ERROR_CAP_BYTES + 64,
+            "{} bytes",
+            capped.len()
+        );
+        assert_eq!(cap_error("short".to_string()), "short");
+    }
+
+    #[test]
+    fn cap_keeps_small_text_and_bounds_large_text_with_a_notice() {
+        assert_eq!(cap_output("short".to_string()), "short");
+        let big = "ü line of text\n".repeat(5_000);
+        let capped = cap_output(big.clone());
+        assert!(capped.len() <= OUTPUT_CAP_BYTES, "{} bytes", capped.len());
+        // Room is left for the block the binary-replaced notice adds.
+        let notice = crate::binary_identity::replacement_notice("2026-11-10T00:00:00+00:00");
+        assert!(capped.len() + notice.len() <= OUTPUT_CAP_BYTES);
+        assert!(capped.contains("<truncated omitted_bytes="));
+        let one_line = "é".repeat(30_000);
+        assert!(cap_output(one_line).len() <= OUTPUT_CAP_BYTES);
+    }
+}

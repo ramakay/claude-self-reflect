@@ -100,13 +100,10 @@ async fn an_import_that_died_before_its_summary_writes_it(via: Via) {
 }
 
 #[tokio::test]
-async fn an_import_that_died_before_its_summary_writes_it_on_the_engine_path() {
-    an_import_that_died_before_its_summary_writes_it(Via::Engine).await;
-}
-
-#[tokio::test]
-async fn an_import_that_died_before_its_summary_writes_it_on_the_watcher_path() {
-    an_import_that_died_before_its_summary_writes_it(Via::Watcher).await;
+async fn an_import_that_died_before_its_summary_writes_it_on_both_import_paths() {
+    for via in [Via::Engine, Via::Watcher] {
+        an_import_that_died_before_its_summary_writes_it(via).await;
+    }
 }
 
 /// The stamp is there before the first chunk row, the file still reads as not
@@ -153,13 +150,10 @@ async fn an_import_that_died_half_way_is_finished(via: Via) {
 }
 
 #[tokio::test]
-async fn an_import_that_died_half_way_is_finished_by_the_engine_path() {
-    an_import_that_died_half_way_is_finished(Via::Engine).await;
-}
-
-#[tokio::test]
-async fn an_import_that_died_half_way_is_finished_by_the_watcher_path() {
-    an_import_that_died_half_way_is_finished(Via::Watcher).await;
+async fn an_import_that_died_half_way_is_finished_on_both_import_paths() {
+    for via in [Via::Engine, Via::Watcher] {
+        an_import_that_died_half_way_is_finished(via).await;
+    }
 }
 
 /// A store an earlier build left with both kinds: a frontier on a conversation

@@ -36,3 +36,25 @@ fn startup_recovery_preserves_corrupt_database_and_restores_backup() {
         .unwrap();
     assert_eq!(value, "kept");
 }
+
+#[cfg(feature = "extended-regression")]
+#[test]
+fn missing_backup_keeps_corrupt_family_quarantined_and_leaves_blocker_marker() {
+    let temp = tempfile::tempdir().unwrap();
+    let keep = temp.path().join("csr-companion");
+    fs::create_dir_all(&keep).unwrap();
+    let database = keep.join(DB_FILE);
+    fs::write(&database, b"broken bridge database").unwrap();
+
+    let error = repair_on_start(&keep).unwrap_err();
+
+    assert!(error.to_string().contains("no good backup exists"));
+    assert!(!database.exists());
+    assert!(keep.join("bridge-integrity-blocker.json").is_file());
+    assert!(keep.join("bridge-integrity-pending").is_file());
+    let quarantine = latest_quarantine(&keep).unwrap().unwrap();
+    assert_eq!(
+        fs::read(quarantine.join(DB_FILE)).unwrap(),
+        b"broken bridge database"
+    );
+}

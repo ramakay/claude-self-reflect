@@ -264,3 +264,7 @@ pub(super) fn promoted(
     }
     order
 }
+
+#[cfg(all(test, feature = "extended-regression"))]
+#[path = "tools_exact_phrase_tests.rs"]
+mod tests;

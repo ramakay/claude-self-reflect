@@ -12,13 +12,10 @@ fn keepwarm_enabled_daemon_answers_and_joins() {
 }
 
 #[test]
-fn keepwarm_disabled_daemon_skips_activity() {
-    check_mode("disabled");
-}
-
-#[test]
-fn keepwarm_read_only_server_skips_activity() {
-    check_mode("read-only");
+fn keepwarm_disabled_and_read_only_servers_skip_activity() {
+    for mode in ["disabled", "read-only"] {
+        check_mode(mode);
+    }
 }
 
 fn check_mode(mode: &str) {

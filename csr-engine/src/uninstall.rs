@@ -1514,3 +1514,25 @@ fn binary_step(
     }
     ok
 }
+
+#[cfg(all(test, feature = "extended-regression"))]
+#[test]
+fn explicit_purge_waits_for_bridge_clients_before_unlinking_data() {
+    let home = tempfile::tempdir().unwrap();
+    let keep = home.path().join(DATA_DIR).join("csr-companion");
+    let database = keep.join("bridge.db");
+    let store = crate::bridge::store::BridgeStore::open(&database).unwrap();
+    let args = UninstallArgs {
+        dry_run: false,
+        yes: true,
+        purge: true,
+        purge_mirror: true,
+        keep_data: false,
+    };
+    let mut output = Vec::new();
+    assert!(!data_step(home.path(), true, &args, &mut output));
+    assert!(database.is_file());
+    drop(store);
+    assert!(data_step(home.path(), true, &args, &mut output));
+    assert!(!database.exists());
+}

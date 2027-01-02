@@ -166,6 +166,8 @@ objc2-metal-performance-shaders-graph = { version = "0.3", default-features = fa
 
 [features]
 default = ["rune-native"]
+# Additional regression fixtures, compiled only in tests.
+extended-regression = []
 # The companion's picture panel. Without it `companion pane` draws the classic one.
 rune-native = ["dep:rune"]
 # Seams the integration tests need and a release build must not carry. The tests enable it through
