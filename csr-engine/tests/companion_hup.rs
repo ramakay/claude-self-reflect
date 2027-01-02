@@ -225,11 +225,3 @@ fn queued_mouse_down_is_logged_once_and_escape_is_replayed() {
     assert_eq!(row["popup"], false);
     assert_eq!(row["dropped"], false);
 }
-
-/// Linux ps reports a task name capped at 15 bytes, shorter than our copied binary's name.
-#[cfg(target_os = "linux")]
-fn running(pid: u32) -> String {
-    fs::read_link(format!("/proc/{pid}/exe"))
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
