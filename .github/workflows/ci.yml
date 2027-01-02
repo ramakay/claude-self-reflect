@@ -138,16 +138,8 @@ jobs:
       - name: Build nextest archive
         run: cargo nextest archive --manifest-path csr-engine/Cargo.toml --locked --cargo-profile gate --archive-file "$RUNNER_TEMP/csr-tests.tar.zst"
 
-      - name: Check engine test count including ignored tests
-        run: |
-          cargo nextest list --manifest-path csr-engine/Cargo.toml --locked --cargo-profile gate \
-            --message-format json > "$RUNNER_TEMP/engine-tests.json"
-          count=$(jq -er '."test-count" | numbers' "$RUNNER_TEMP/engine-tests.json")
-          echo "Engine tests including ignored cases: $count"
-          if (( count < 1 || count >= 1000 )); then
-            echo "::error::Expected 1 to 999 engine tests on this platform, found $count."
-            exit 1
-          fi
+      - name: Check default engine tests including ignored cases
+        run: python3 .github/scripts/engine-tests.py default
 
       - name: Run doctests
         run: cargo test --manifest-path csr-engine/Cargo.toml --locked --profile gate --doc
@@ -176,6 +168,31 @@ jobs:
           name: ci-gate-csr-engine-x86
           path: csr-engine/target/gate/csr-engine
           retention-days: 1
+
+      - name: Run extended retrieval and recovery regressions
+        run: python3 .github/scripts/engine-tests.py extended
+
+  mac-inventory:
+    runs-on: macos-15
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.carry != 'true' }}
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: csr-engine
+          shared-key: ci-inventory-macos
+      - name: Check default engine tests including ignored cases
+        run: python3 .github/scripts/engine-tests.py default
 
   test-shard:
     name: test-shard (${{ matrix.arch }}, ${{ matrix.shard }}/${{ matrix.total }})
@@ -259,7 +276,7 @@ jobs:
 
   test:
     name: test (${{ matrix.os }})
-    needs: [changes, lint, build-test, test-shard]
+    needs: [changes, lint, build-test, test-shard, mac-inventory]
     if: ${{ always() && !cancelled() && needs.changes.outputs.carry != 'true' }}
     strategy:
       fail-fast: false
@@ -271,10 +288,11 @@ jobs:
         env:
           LINT_RESULT: ${{ needs.lint.result }}
           BUILD_RESULT: ${{ needs.build-test.result }}
+          MAC_RESULT: ${{ needs.mac-inventory.result }}
           SHARD_RESULT: ${{ needs.test-shard.result }}
         run: |
-          if [ "$LINT_RESULT" != "success" ] || [ "$BUILD_RESULT" != "success" ] || [ "$SHARD_RESULT" != "success" ]; then
-            echo "::error::checks failed (lint=$LINT_RESULT, build-test=$BUILD_RESULT, test-shard=$SHARD_RESULT)"
+          if [ "$MAC_RESULT" != "success" ] || [ "$LINT_RESULT" != "success" ] || [ "$BUILD_RESULT" != "success" ] || [ "$SHARD_RESULT" != "success" ]; then
+            echo "::error::checks failed (mac-inventory=$MAC_RESULT, lint=$LINT_RESULT, build-test=$BUILD_RESULT, test-shard=$SHARD_RESULT)"
             exit 1
           fi
 

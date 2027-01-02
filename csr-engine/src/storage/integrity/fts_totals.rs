@@ -325,6 +325,58 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    #[cfg(feature = "extended-regression")]
+    fn seed(path: &std::path::Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL;
+            CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE chunks(content);
+            CREATE VIRTUAL TABLE chunks_fts USING fts5(content, content='chunks', tokenize='porter unicode61');
+            INSERT INTO chunks VALUES ('alpha beta gamma'), ('alpha alpha'), ('beta'), ('delta epsilon');
+            INSERT INTO chunks_fts(rowid, content) SELECT rowid, content FROM chunks;
+            INSERT INTO chunks_fts(rowid, content) SELECT rowid, content FROM chunks WHERE rowid IN (1, 2);
+            CREATE TABLE writer(n);
+            CREATE TRIGGER ci AFTER INSERT ON chunks BEGIN INSERT INTO chunks_fts(rowid,content) VALUES (new.rowid,new.content); END;
+            CREATE TRIGGER cd AFTER DELETE ON chunks BEGIN INSERT INTO chunks_fts(chunks_fts,rowid,content) VALUES ('delete',old.rowid,old.content); END;").unwrap();
+        conn
+    }
+
+    #[cfg(feature = "extended-regression")]
+    fn scores(conn: &Connection) -> Vec<(i64, f64)> {
+        conn.prepare("SELECT rowid,bm25(chunks_fts) FROM chunks_fts WHERE chunks_fts MATCH 'alpha OR beta' ORDER BY rowid").unwrap()
+            .query_map([], |row| Ok((row.get(0)?,row.get(1)?))).unwrap()
+            .collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    #[cfg(feature = "extended-regression")]
+    #[test]
+    fn interrupted_totals_repair_is_atomic() {
+        const CHILD_DB: &str = "CSR_FTS_TOTALS_CRASH_TEST_DB";
+        if let Some(db) = std::env::var_os(CHILD_DB) {
+            let conn = Connection::open(db).unwrap();
+            repair_with(&conn, || {}, || std::process::exit(77)).unwrap();
+            panic!("the child did not reach its uncommitted write");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("fixture.db");
+        let original = seed(&db);
+        let before = scores(&original);
+        let exit = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::integrity::fts_totals::tests::interrupted_totals_repair_is_atomic",
+            ])
+            .env(CHILD_DB, &db)
+            .status()
+            .unwrap();
+        assert_eq!(exit.code(), Some(77));
+        check(&original, 0).unwrap();
+        assert_eq!(scores(&original), before);
+        assert!(check(&original, 1).is_err());
+        assert!(repair(&original).unwrap());
+        check(&original, 1).unwrap();
+    }
+
     fn check(conn: &Connection, rank: i64) -> rusqlite::Result<usize> {
         conn.execute(
             "INSERT INTO chunks_fts(chunks_fts,rank) VALUES ('integrity-check',?1)",

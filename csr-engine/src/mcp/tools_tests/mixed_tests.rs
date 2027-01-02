@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn all_scope_cross_project_alias_boost_changes_ranking_after_rerank() {
+async fn project_scope_boosts_aliases_globally_and_excludes_foreign_hits_locally() {
     let temp = tempfile::tempdir().unwrap();
     let projects = temp.path().join("projects");
     let current = "scope-family-root";
@@ -100,6 +100,50 @@ async fn all_scope_cross_project_alias_boost_changes_ranking_after_rerank() {
         boosted.find("alias-result").unwrap() < boosted.find("other-result").unwrap(),
         "boosted all-scope order:\n{boosted}"
     );
+    // In default scope the stronger unrelated hit must disappear, even
+    // though it won the unboosted control above.
+    let scoped =
+        SearchProjectScope::resolve_with(&storage, None, None, Some(current), Some(&projects))
+            .unwrap();
+    let recall = reflect_on_past_with_vec_in_scope(
+        &storage,
+        &search,
+        &query,
+        "scope ranking",
+        2,
+        0.1,
+        &scoped,
+        0,
+        false,
+        ConsumptionMode::Off,
+        false,
+    )
+    .await
+    .unwrap();
+    let quick =
+        quick::quick_check_with_vec(&storage, &search, &query, "scope ranking", 0.1, Some(alias))
+            .await
+            .unwrap();
+    for answer in [&recall, &quick] {
+        assert!(
+            answer.contains("alias-result"),
+            "missing family hit: {answer}"
+        );
+        assert!(!answer.contains("other-result"), "foreign hit: {answer}");
+    }
+
+    // A real sibling directory is not an alias, even with the same prefix.
+    std::fs::create_dir(projects.join(alias)).unwrap();
+    assert!(!cross_project::same_project_family_at_root(
+        current, alias, &projects
+    ));
+    let (project, _) = cross_project::normalize_project_scope_with(
+        None,
+        projects.join("my.repo_name").to_str(),
+        &["my-repo-name".into()],
+        Some(temp.path()),
+    );
+    assert_eq!(project.as_deref(), Some("my-repo-name"));
 }
 
 #[test]

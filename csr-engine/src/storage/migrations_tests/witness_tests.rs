@@ -54,6 +54,13 @@ fn worktree_backfill_is_idempotent() {
         })
         .unwrap();
 
+    // Idempotence alone would also pass if the migration did nothing.
+    assert_eq!(
+        evo_path_1,
+        main_file.canonicalize().unwrap().to_string_lossy()
+    );
+    assert_eq!(node_path_1, wt_file, "code nodes stay in their worktree");
+
     // Second pass, direct call (bypassing the one-shot `meta` gate on purpose,
     // to prove the underlying rewrite logic itself is idempotent).
     backfill_worktree_paths(&conn).unwrap();

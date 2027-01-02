@@ -1041,3 +1041,58 @@ pub(crate) async fn acquire_heavy_work_permit(heavy_work: Arc<Semaphore>) -> Own
         .await
         .expect("daemon heavy-work semaphore must never be closed")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn busy_error() -> anyhow::Error {
+        anyhow::Error::from(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("database is locked".into()),
+        ))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_on_retry_without_new_notify_event() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+        let path = PathBuf::from("/tmp/csr-watcher-test/wake.jsonl");
+        let mut retry_map: HashMap<PathBuf, RetryState> = HashMap::new();
+
+        // Pass 1: a real notify event arrives, import fails busy once.
+        tx.send(path.clone()).unwrap();
+        let pending = wait_for_batch(&mut rx, &retry_map)
+            .await
+            .expect("channel still open");
+        assert_eq!(pending, HashSet::from([path.clone()]));
+
+        let outcome = process_batch(
+            pending,
+            |_p| async move { Err(busy_error()) },
+            &mut retry_map,
+        )
+        .await;
+        assert_eq!(outcome.busy_retries, 1);
+        assert!(retry_map.contains_key(&path), "must be scheduled to retry");
+
+        // Pass 2: nothing is ever sent to `tx` again — `wait_for_batch` must
+        // still wake on its own once the 5s backoff (BUSY_RETRY_BACKOFF_SECS[0])
+        // elapses, and must merge the due path into the batch.
+        let pending = tokio::time::timeout(
+            Duration::from_secs(BUSY_RETRY_BACKOFF_SECS[0] + 1),
+            wait_for_batch(&mut rx, &retry_map),
+        )
+        .await
+        .expect("retry must wake before the deadline")
+        .expect("channel still open");
+        assert_eq!(
+            pending,
+            HashSet::from([path.clone()]),
+            "retry must be merged in purely from the backoff deadline, no notify event sent"
+        );
+
+        let outcome = process_batch(pending, |_p| async move { Ok(()) }, &mut retry_map).await;
+        assert!(outcome.imported.contains(&path));
+        assert!(retry_map.is_empty(), "successful import clears the entry");
+    }
+}
