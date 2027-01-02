@@ -287,8 +287,8 @@ fn of_record_with_seat_lookup(
             // An older record says nothing: a Claude lead is a person's session; a Codex or
             // agy lead that ended is a headless run between turns (the owner's Codex exec lead).
             Provider::Claude => Mode::Interactive,
-            Provider::Codex | Provider::Agy if rec.ended => Mode::Headless,
-            Provider::Codex | Provider::Agy => Mode::Interactive,
+            Provider::Codex | Provider::Agy | Provider::Pi if rec.ended => Mode::Headless,
+            Provider::Codex | Provider::Agy | Provider::Pi => Mode::Interactive,
         }),
     };
     let quiet = (now - last_active).max(0.);
@@ -454,6 +454,7 @@ pub(super) fn verified_process_mode(provider: Provider, pid: u32) -> Option<Mode
         let flag = arg.split('=').next().unwrap_or(arg);
         match provider {
             Provider::Codex => arg == "exec",
+            Provider::Pi => matches!(flag, "-p" | "--print" | "--mode"),
             Provider::Agy => matches!(flag, "-p" | "--print" | "--prompt"),
             Provider::Claude => matches!(flag, "-p" | "--print"),
         }

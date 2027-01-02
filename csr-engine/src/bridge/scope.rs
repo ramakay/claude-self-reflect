@@ -197,6 +197,9 @@ pub fn installed_vendors(home: &Path) -> Vec<Provider> {
     if crate::hooks::install_codex::codex_home(home).is_dir() || on_path("codex") {
         out.push(Provider::Codex);
     }
+    if std::env::var("CSR_PI_WAKE_ENABLE").as_deref() == Ok("1") && on_path("pi") {
+        out.push(Provider::Pi);
+    }
     if super::setup_agy::is_agy_installed(home) {
         out.push(Provider::Agy);
     }
@@ -219,6 +222,7 @@ pub fn vendor_disclosure(providers: &[Provider]) -> String {
         let label = match p {
             Provider::Claude => "Anthropic (Claude Code)",
             Provider::Codex => "OpenAI (Codex)",
+            Provider::Pi => "Pi (configured provider)",
             Provider::Agy => "Google (agy / Neon)",
         };
         if !names.contains(&label) {
@@ -697,6 +701,9 @@ pub fn provider_of_comm(comm: &str) -> Option<Provider> {
     if base == "codex" || (base.starts_with("codex-") && !base.contains("host")) {
         return Some(Provider::Codex);
     }
+    if base == "pi" || base == "pi-coding-agent" {
+        return Some(Provider::Pi);
+    }
     if base == "agy" || base.starts_with("agy-") {
         return Some(Provider::Agy);
     }
@@ -853,9 +860,12 @@ fn bind_mcp_core(
 ) -> BindResult {
     // An unenrolled inner agent cannot use an outer agent's identity. On a
     // shared Codex host, request metadata also selects the thread on that host.
-    let host = chain
-        .iter()
-        .find_map(|proc| Some((proc, provider_of_comm(&proc.comm)?)));
+    let pi_env = super::pi_wake::pi_environment();
+    let host = chain.iter().find_map(|proc| {
+        let provider = provider_of_comm(&proc.comm)
+            .or_else(|| (pi_env && super::pi_wake::is_pi_process(proc)).then_some(Provider::Pi))?;
+        Some((proc, provider))
+    });
     let (candidates, host_provider) = host.map_or((chain, None), |(proc, provider)| {
         (std::slice::from_ref(proc), Some(provider))
     });
@@ -937,6 +947,15 @@ fn bind_mcp_core(
         // 2. Check `bridge_sessions` by (agent_pid, agent_started_at).
         if let Ok(rows) = store.sessions_for_pid(proc.pid) {
             for row in super::codex::host::caller_rows(rows, proc, host_provider) {
+                // A new conversation in the same Pi TUI must not inherit the old seat.
+                if row.provider == Provider::Pi
+                    && (host_provider != Some(Provider::Pi)
+                        || !pi_env
+                        || std::env::var("CSR_PI_WAKE_SESSION").as_deref()
+                            != Ok(row.session.as_str()))
+                {
+                    continue;
+                }
                 if row.left_at.is_some() || host_provider.is_some_and(|p| p != row.provider) {
                     continue;
                 }

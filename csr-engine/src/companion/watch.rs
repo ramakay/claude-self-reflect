@@ -802,6 +802,7 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
     // For tests of the watchdog: make the loop stick, at once (`busy`) or where it would end
     // (`ending`: the terminal is gone or an end was asked for), as a hang inside a call would.
     let stick = std::env::var("CSR_PANE_TEST_STICK").ok();
+    let mut pending_move: Option<String> = None;
     let result = (|| -> anyhow::Result<()> {
         while !ENDING.load(Ordering::Relaxed) {
             if stick.as_deref() == Some("busy") {
@@ -906,7 +907,26 @@ pub fn watch(paths: Paths, args: &PaneArgs) -> anyhow::Result<()> {
                 (followed, news) = (Instant::now(), false);
                 let state = send::session_state(&paths, agent);
                 absence.observe(followed, &state);
-                let moved = state.moved_from(sid);
+                let cur_is_subagent = paths::vendor_session(sid).is_some_and(|(p, id)| {
+                    p == crate::bridge::item::Provider::Agy
+                        && send::resolve_agy_root_session(&home, id).as_deref() != Some(id)
+                });
+                let moved = match state.moved_from(sid) {
+                    Some(next)
+                        if cur_is_subagent || pending_move.as_deref() == Some(next.as_str()) =>
+                    {
+                        pending_move = None;
+                        Some(next)
+                    }
+                    Some(next) => {
+                        pending_move = Some(next);
+                        None
+                    }
+                    None => {
+                        pending_move = None;
+                        None
+                    }
+                };
                 if let Some(next) = moved {
                     if stopping() {
                         break;

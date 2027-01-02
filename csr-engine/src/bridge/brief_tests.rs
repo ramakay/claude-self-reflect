@@ -76,6 +76,9 @@ impl Room {
             self.db.note_presence(&o.session, mode, true, at).unwrap();
         }
         match o.provider {
+            Provider::Pi => {
+                unreachable!("Pi is independent and has no routed lane or provider hook")
+            }
             Provider::Claude => {
                 fs::create_dir_all(self.keep.join("usage")).unwrap();
                 fs::write(

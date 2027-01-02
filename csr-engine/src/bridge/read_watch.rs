@@ -472,6 +472,7 @@ fn scan_shell(command: &str, depth: usize, out: &mut Vec<(String, AccessKind)>) 
 impl ReadWatch {
     pub(super) fn observe(&mut self, provider: Provider, event: &Value, timezone: &str) {
         let (step_key, hits) = match provider {
+            Provider::Pi => return,
             Provider::Agy => {
                 self.sandbox.observe(event);
                 let Some(step) = event.get("step_update") else {

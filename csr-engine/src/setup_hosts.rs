@@ -212,6 +212,7 @@ fn engine_for_hooks() -> Result<std::path::PathBuf> {
 pub(super) fn set_dreams_reader_hook(paths: &Paths, provider: Provider, on: bool) -> Result<()> {
     let target = match provider {
         Provider::Codex => HostMemoryTarget::Codex,
+        Provider::Pi => anyhow::bail!("Pi uses its own interactive extension"),
         Provider::Agy => HostMemoryTarget::Agy,
         Provider::Claude => unreachable!("Claude Code has its own Dreams option"),
     };

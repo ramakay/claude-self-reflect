@@ -161,6 +161,7 @@ pub fn provider_display(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "Claude",
         Provider::Codex => "Codex",
+        Provider::Pi => "pi",
         Provider::Agy => "agy",
     }
 }
@@ -629,10 +630,12 @@ pub fn forget_room_reads() {
 pub(super) fn room_reads_kept() -> bool {
     KEEP_ROOM.with(std::cell::Cell::get)
 }
+type RoomPrint = (Option<u64>, Option<(i64, i64)>);
+
 /// `room_fingerprint` and the goals' epoch, or the last ones while the database and its log are
 /// as they were. What moves on the clock alone (an item expiring) shows within `ROOM_KEPT`.
-fn room_print(keep: &Path, room: &str, now: f64) -> Option<(Option<u64>, Option<i64>)> {
-    type Kept = Option<(String, f64, Option<(Option<u64>, Option<i64>)>)>;
+fn room_print(keep: &Path, room: &str, now: f64) -> Option<RoomPrint> {
+    type Kept = Option<(String, f64, Option<RoomPrint>)>;
     thread_local! {
         static PRINT: std::cell::RefCell<Kept> = const { std::cell::RefCell::new(None) };
     }
@@ -643,7 +646,7 @@ fn room_print(keep: &Path, room: &str, now: f64) -> Option<(Option<u64>, Option<
             .then(|| BridgeStore::open_read_only_for_hook(&db_path).ok())??;
         Some((
             store.room_fingerprint(room, now).ok(),
-            store.goal_epoch(room).ok(),
+            store.goal_view_revision(room, now).ok(),
         ))
     };
     if !room_reads_kept() {
@@ -861,11 +864,8 @@ fn load_room(
         team,
         team_invitation,
         goals: store
-            .goals(
-                &room,
-                &crate::bridge::goals::derive::charter::selected_scope(keep, &room),
-                false,
-            )
+            .selected_goals(&room, now)
+            .map(|(_, goals, _)| goals)
             .ok(),
         action_notice: None,
         enabled: true,
@@ -896,7 +896,6 @@ pub fn bridge_fingerprint(keep: &Path, repo: &Path, now: f64) -> u64 {
         scope::resolve_room_named_in(keep, repo, Instant::now() + ROOM_BUDGET)
     {
         (&room, &folder, &name).hash(&mut h);
-        crate::bridge::goals::derive::charter::selected_scope(keep, &room).hash(&mut h);
         crate::bridge::team::codex_lead_title(keep, &room).hash(&mut h);
         room_print(keep, &room, now).hash(&mut h);
         if room_reads_kept() {

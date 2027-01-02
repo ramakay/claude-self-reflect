@@ -64,6 +64,21 @@ async fn declarations_reach_late_peers_and_respect_mute_off_and_feedback() {
     )
     .unwrap();
     let (sid, chain) = peers.last().unwrap();
+    let old_release = db
+        .propose_goal(
+            &room,
+            &Proposal {
+                scope: "release-10.1.6",
+                title: "Earlier release goal",
+                actor: "Owner",
+                origin: "old charter",
+                alias: "old-release",
+                shared: true,
+                candidate: false,
+                criterion: "",
+            },
+        )
+        .unwrap();
     let list = call("csr_bridge_pull", json!({"goals_after":0}));
     let read = || {
         run_rpc_session(
@@ -74,6 +89,7 @@ async fn declarations_reach_late_peers_and_respect_mute_off_and_feedback() {
     let page = tool_text(&read().await[0]);
     assert_eq!(page["goals"].as_array().unwrap().len(), 3);
     assert!(!page.to_string().contains("Private charter"));
+    assert!(!page.to_string().contains("Earlier release goal"));
     scope::set_enabled(&keep, true, "test", &[Provider::Claude, Provider::Codex]).unwrap();
     assert_eq!(tool_text(&read().await[0])["goals"], json!([]));
     scope::set_enabled(&keep, true, "test", &providers).unwrap();
@@ -133,6 +149,24 @@ async fn declarations_reach_late_peers_and_respect_mute_off_and_feedback() {
             "{r}"
         );
     }
+    use csr_engine::bridge::goals::lifecycle::{Action, Change};
+    let archived = goals[0].clone();
+    let close = Change {
+        action: Action::Close,
+        reason: "Owner closed the goal",
+        evidence: "receipt",
+        successor: None,
+        expires_at: None,
+    };
+    let preview = db
+        .preview_goal_lifecycle(&room, archived.id, &close)
+        .unwrap();
+    db.change_goal_lifecycle(&room, archived.id, preview.revision, preview.epoch, &close)
+        .unwrap();
+    let page = tool_text(&read().await[0]);
+    assert_eq!(page["goals"].as_array().unwrap().len(), 2);
+    assert!(!page.to_string().contains(&archived.title));
+    assert_eq!(db.goal(&room, old_release.id).unwrap(), old_release);
     db.mute_session(sid, None, store::now_secs()).unwrap();
     assert_eq!(tool_text(&read().await[0])["goals"], json!([]));
     scope::set_enabled(&keep, false, "test", &providers).unwrap();

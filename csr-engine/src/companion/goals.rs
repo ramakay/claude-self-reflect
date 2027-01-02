@@ -3,6 +3,7 @@ use crate::bridge::{
     goals::{
         delivery::goals_changed,
         derive::{charter, Source},
+        lifecycle::{Action, Change},
         store::{Feedback, Proposal},
     },
     scope,
@@ -34,6 +35,31 @@ pub enum Command {
     List,
     Show {
         id: i64,
+    },
+    /// Inspect lifecycle events and current state for an explicitly named goal.
+    History {
+        id: i64,
+    },
+    /// Preview a lifecycle change. Apply only with the preview's revision and epoch.
+    Lifecycle {
+        #[arg(value_enum)]
+        action: Action,
+        id: i64,
+        #[arg(long)]
+        reason: String,
+        #[arg(long, default_value = "")]
+        evidence: String,
+        #[arg(long)]
+        successor: Option<i64>,
+        /// Unix time in seconds. Omit for set-expiry to clear a scheduled expiry.
+        #[arg(long)]
+        expires_at: Option<f64>,
+        #[arg(long, requires_all = ["revision", "epoch"])]
+        apply: bool,
+        #[arg(long)]
+        revision: Option<i64>,
+        #[arg(long)]
+        epoch: Option<i64>,
     },
     Declare {
         title: String,
@@ -111,11 +137,13 @@ pub fn run(args: &Args) -> Result<()> {
     )
     .context("no bridge room for this folder")?;
     let db = default_path(&paths.keep);
-    let selected = args
-        .scope
-        .clone()
-        .unwrap_or_else(|| charter::selected_scope(&paths.keep, &room));
-    let reading = matches!(args.command, Command::List | Command::Show { .. });
+    let reading = matches!(
+        args.command,
+        Command::List
+            | Command::Show { .. }
+            | Command::History { .. }
+            | Command::Lifecycle { apply: false, .. }
+    );
     if matches!(args.command, Command::List) && !db.try_exists()? {
         println!("[]");
         return Ok(());
@@ -125,10 +153,14 @@ pub fn run(args: &Args) -> Result<()> {
     } else {
         BridgeStore::open(&db)?
     };
+    let selected = match &args.scope {
+        Some(scope) => scope.clone(),
+        None => store.selected_goal_scope(&room)?,
+    };
     let goal = match &args.command {
         Command::SelectRelease { version } => {
             charter::select(&store, &paths.keep, &room, root.as_ref(), version)?;
-            goals_changed(&paths.keep, &room);
+            crate::bridge::goal_consumers::refresh_managed_briefs(&paths.keep, &store, &room);
             println!(
                 "{}",
                 serde_json::to_string(&store.goals(
@@ -147,6 +179,50 @@ pub fn run(args: &Args) -> Result<()> {
             return Ok(());
         }
         Command::Show { id } => store.goal(&room, *id)?,
+        Command::History { id } => {
+            println!(
+                "{}",
+                serde_json::json!({"goal":store.goal(&room,*id)?,
+                "events":store.goal_lifecycle_history(&room,*id)?})
+            );
+            return Ok(());
+        }
+        Command::Lifecycle {
+            action,
+            id,
+            reason,
+            evidence,
+            successor,
+            expires_at,
+            apply,
+            revision,
+            epoch,
+        } => {
+            let change = Change {
+                action: *action,
+                reason,
+                evidence,
+                successor: *successor,
+                expires_at: *expires_at,
+            };
+            if *apply {
+                let result = store.change_goal_lifecycle(
+                    &room,
+                    *id,
+                    revision.context("preview revision is required")?,
+                    epoch.context("preview epoch is required")?,
+                    &change,
+                )?;
+                crate::bridge::goal_consumers::refresh_managed_briefs(&paths.keep, &store, &room);
+                println!("{}", serde_json::to_string(&result)?);
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string(&store.preview_goal_lifecycle(&room, *id, &change)?)?
+                );
+            }
+            return Ok(());
+        }
         Command::Declare { title, private } => store.propose_goal(
             &room,
             &Proposal {

@@ -20,6 +20,21 @@ pub struct BridgeArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum BridgeCmd {
+    /// Wait once in an enrolled interactive agy background command. Completion may resume the agent.
+    AgyWait {
+        /// Stop without rearming after this many seconds.
+        #[arg(long,default_value_t=300,value_parser=clap::value_parser!(u64).range(1..=600))]
+        seconds: u64,
+    },
+    /// Local Pi extension. Requires Pi vendor consent and a live Pi parent.
+    PiReceiver {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        check: Option<String>,
+        #[arg(long, conflicts_with = "check")]
+        detach: bool,
+    },
     /// Back up the bridge, stop the managed daemon and print its plist for restart.
     #[command(hide = true)]
     PrepareInstall,
@@ -196,6 +211,12 @@ fn keep_dir() -> PathBuf {
 pub fn run(args: &BridgeArgs) -> Result<()> {
     let keep = keep_dir();
     match &args.command {
+        BridgeCmd::AgyWait { seconds } => super::wake_wait::agy::run(&keep, *seconds),
+        BridgeCmd::PiReceiver {
+            session,
+            check,
+            detach,
+        } => super::pi_wake::receiver(&keep, session, check.as_deref(), *detach),
         BridgeCmd::PrepareInstall => {
             if let Some(daemon) = crate::setup::install::prepare_install(&keep)? {
                 println!("{}", daemon.plist.display());
@@ -767,8 +788,12 @@ fn run_join(
     mode: Option<bool>,
 ) -> Result<()> {
     let Some(provider) = Provider::parse(provider_raw) else {
-        bail!("unknown provider '{provider_raw}' (expected claude, codex, or agy)");
+        bail!("unknown provider '{provider_raw}'");
     };
+    ensure!(
+        provider != Provider::Pi,
+        "Join Pi from its interactive receipt extension only."
+    );
     let dir = match cwd {
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir()?,

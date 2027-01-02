@@ -9,9 +9,10 @@
 pub mod bash_writes;
 pub mod deadline;
 pub mod dream_match;
+mod episode_selection;
 pub mod exposure;
 pub(crate) mod host_memory_settings;
-mod host_scope;
+pub(crate) mod host_scope;
 pub mod install;
 pub mod install_codex;
 pub mod intent;

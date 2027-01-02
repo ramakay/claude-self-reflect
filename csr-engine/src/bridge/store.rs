@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -489,6 +489,7 @@ impl BridgeStore {
         conn.execute_batch(presence::SCHEMA_SQL)?;
         conn.execute_batch(replay::SCHEMA)?;
         conn.execute_batch(super::goals::store::SCHEMA)?;
+        super::goals::lifecycle::migrate(&mut conn, folder)?;
         super::store_lead::ensure_table(&conn)?;
         super::pane_binding::ensure_table(&conn)?;
         super::runs::initialize(&conn)?;
@@ -1083,7 +1084,7 @@ impl BridgeStore {
 
             let mut filtered: Vec<BridgeItem> = all
                 .into_iter()
-                .filter(|item| delivery::manual_visible(conn, item, &sess))
+                .filter(|item| delivery::manual_visible(conn, item, &sess, now, options.opens_history()))
                 .filter(|item| {
                     if item.kind.is_stream_only() && !item.is_peer_reply() {
                         let explicit_self = item.origin.session == recipient
@@ -1172,7 +1173,7 @@ impl BridgeStore {
             let Some(mut item) = load_item_by_id(conn, item_id)? else {
                 return Ok(None);
             };
-            if item.room != room || item.expires_at.is_some_and(|at| at <= now) || !delivery::manual_visible(conn, &item, &sess) {
+            if item.room != room || item.expires_at.is_some_and(|at| at <= now) || !delivery::manual_visible(conn, &item, &sess, now, true) {
                 return Ok(None);
             }
             if item.kind.is_stream_only() && !item.is_peer_reply() && item.origin.session != recipient {
@@ -1449,7 +1450,7 @@ fn collect_dead_pid_sessions(conn: &Connection, room: Option<&str>) -> Result<Ve
     Ok(dead)
 }
 
-fn mark_sessions_left_tx(tx: &Connection, sessions: &[String], now: f64) -> Result<()> {
+pub(super) fn mark_sessions_left_tx(tx: &Connection, sessions: &[String], now: f64) -> Result<()> {
     for session in sessions {
         tx.execute(
             "UPDATE bridge_sessions SET left_at = ?2, reaped = 1 WHERE session = ?1 AND left_at IS NULL",
@@ -1915,48 +1916,8 @@ pub(super) fn ensure_enrolled_with_mode(
     )
 }
 
-/// Explicit join helper (`csr-engine companion bridge join`).
-pub fn explicit_join(
-    store: &BridgeStore,
-    room: &str,
-    origin: &Origin,
-    agent: Option<(u32, i64)>,
-    now: f64,
-) -> Result<()> {
-    explicit_join_with_mode(store, room, origin, agent, now, None)
-}
-
-pub(super) fn explicit_join_with_mode(
-    store: &BridgeStore,
-    room: &str,
-    origin: &Origin,
-    agent: Option<(u32, i64)>,
-    now: f64,
-    independent: Option<bool>,
-) -> Result<()> {
-    if origin.session.trim().is_empty() {
-        return Err(anyhow!("session id cannot be empty"));
-    }
-    let enrolled = store.upsert_session_with_binding(
-        &SessionRecord {
-            session: origin.session.clone(),
-            provider: origin.provider,
-            room: room.to_string(),
-            worktree: origin.worktree.clone(),
-            agent_pid: agent.map(|(pid, _)| pid),
-            agent_started_at: agent.map(|(_, started)| started),
-            last_seen: now,
-            muted_until: None,
-            left_at: None,
-        },
-        true,
-        false,
-        None,
-        independent,
-    )?;
-    anyhow::ensure!(enrolled, "The bridge could not enroll this session.");
-    Ok(())
-}
+pub use enrollment::explicit_join;
+pub(super) use enrollment::explicit_join_with_mode;
 
 #[path = "store_agents.rs"]
 mod agents;

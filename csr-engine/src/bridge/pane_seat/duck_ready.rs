@@ -58,8 +58,10 @@ pub(super) fn require_empty(
         Ready::Yes => Ok(()),
         Ready::Draft => Err("target_has_draft"),
         Ready::Unread => Err("target_prompt_unread"),
+        Ready::Focused if provider == Provider::Claude => Err("target_not_idle"),
         Ready::Focused => Err("target_focused"),
         Ready::Working | Ready::Question => Err("target_not_idle"),
+        Ready::NoWindow if provider == Provider::Codex => Err("target_changed"),
         Ready::NoWindow => Err("no_verified_target"),
     }
 }
@@ -102,15 +104,42 @@ pub(crate) fn ready(
             }
         }
     }
-    match agent["agent_status"].as_str() {
-        Some("idle" | "done") if agent["launch_pending"] != true => {}
+    let (Some(pane), Some(terminal)) = (agent["pane_id"].as_str(), agent["terminal_id"].as_str())
+    else {
+        return Ready::NoWindow;
+    };
+    // Polls must leave the final read to the delivery attempt. An early get
+    // would consume a state transition before the note can enter the hook inbox.
+    // For a concrete wake, the list can lag a completed turn. Check the exact
+    // session again before reading its prompt. The caller checks it once more
+    // after the screen read and before submission.
+    let record;
+    let fresh = if expected.is_some() {
+        let Some(current) = agent_result_before(herdr, socket, &["agent", "get", pane], deadline)
+        else {
+            return Ready::Unread;
+        };
+        record = current;
+        let fresh = &record["agent"];
+        if !native_agent(fresh, provider, session)
+            || fresh["pane_id"] != pane
+            || fresh["terminal_id"] != terminal
+        {
+            return Ready::NoWindow;
+        }
+        fresh
+    } else {
+        agent
+    };
+    match fresh["agent_status"].as_str() {
+        Some("idle" | "done") if fresh["launch_pending"] != true => {}
         Some("blocked") => return Ready::Question,
         _ => return Ready::Working,
     }
-    if agent["focused"] != false {
+    if fresh["focused"] != false {
         return Ready::Focused;
     }
-    let (Some(pane), Some(left)) = (agent["pane_id"].as_str(), remaining_budget(deadline)) else {
+    let Some(left) = remaining_budget(deadline) else {
         return Ready::NoWindow;
     };
     let read = [
@@ -198,7 +227,32 @@ pub(crate) fn prompt(screen: &str, provider: Provider) -> Prompt {
         lines >= 10 && drawn.all(|c| c == '─')
     };
     let rules: Vec<usize> = (0..rows.len()).filter(|i| rule(&rows[*i])).collect();
-    let [.., from, to] = rules.as_slice() else {
+    // Agy draws a live timer in a separate box below the prompt. Recognize only
+    // the single measured timer line and shortcut footer, never a general dialog.
+    let mut boundaries = rules.as_slice();
+    if provider == Provider::Agy {
+        if let [.., top, bottom] = boundaries {
+            let plain = |i: usize| rows[i].iter().map(|(c, _)| *c).collect::<String>();
+            if *bottom == *top + 2
+                && *bottom + 1 < rows.len()
+                && plain(*bottom + 1)
+                    .trim_start()
+                    .starts_with("? for shortcuts")
+                && (*bottom + 2..rows.len()).all(|i| plain(i).trim().is_empty())
+            {
+                static TIMER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                    regex::Regex::new(
+                        r"^● \[[0-9]{2}:[0-9]{2}:[0-9]{2}\] [0-9]+[smh] timer running$",
+                    )
+                    .unwrap()
+                });
+                if TIMER.is_match(plain(*top + 1).trim()) {
+                    boundaries = &boundaries[..boundaries.len() - 1];
+                }
+            }
+        }
+    }
+    let [.., from, to] = boundaries else {
         return Prompt::Unknown;
     };
     let mut boxed = rows[from + 1..*to].iter();

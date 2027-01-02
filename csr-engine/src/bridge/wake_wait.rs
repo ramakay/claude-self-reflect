@@ -1,4 +1,4 @@
-//! Claude's async Stop hook. Only a verified terminal session may wait here.
+//! Claude's async Stop hook and agy's bounded, opt-in background wait.
 use super::{
     claude, herdr_wake,
     item::{self, BridgeItem, Provider},
@@ -123,6 +123,7 @@ pub(super) fn gap_candidate(
 
 fn claimed_pending(
     db: &BridgeStore,
+    provider: Provider,
     session: &str,
     id: &str,
     now: f64,
@@ -133,10 +134,10 @@ fn claimed_pending(
              JOIN bridge_inbox b ON b.item_id = w.item_id AND b.recipient = w.recipient
              JOIN bridge_items i ON i.id = w.item_id
              JOIN bridge_sessions s ON s.session = w.recipient AND s.room = w.room
-             WHERE w.item_id = ?1 AND w.recipient = ?2 AND w.provider = 'claude'
+             WHERE w.item_id = ?1 AND w.recipient = ?2 AND w.provider = ?4 AND s.provider = ?4
                AND b.state = 'pending' AND i.expires_at > ?3 AND s.left_at IS NULL
                AND (s.muted_until IS NULL OR s.muted_until <= ?3))",
-            params![id, session, now],
+            params![id, session, now, provider.as_str()],
             |row| row.get(0),
         )?;
         if pending {
@@ -256,8 +257,31 @@ pub(super) fn submit(
     now: f64,
     automatic: bool,
 ) -> Option<&'static str> {
-    let files = Files::new(keep, session);
-    if !enabled(keep) || !files.live() {
+    submit_to(
+        keep,
+        db,
+        sent,
+        session,
+        now,
+        automatic,
+        Provider::Claude,
+        Files::new(keep, session),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_to(
+    keep: &Path,
+    db: &BridgeStore,
+    sent: &PublishOutcome,
+    session: &str,
+    now: f64,
+    automatic: bool,
+    provider: Provider,
+    files: Files,
+) -> Option<&'static str> {
+    if !scope::is_provider_enabled(keep, provider) || !wake_setting::enabled(keep) || !files.live()
+    {
         return None;
     }
     {
@@ -280,9 +304,7 @@ pub(super) fn submit(
         } else {
             herdr_wake::Claim::ManualQueue
         };
-        if let Err(reason) =
-            herdr_wake::register(keep, db, sent, session, Provider::Claude, now, claim)
-        {
+        if let Err(reason) = herdr_wake::register(keep, db, sent, session, provider, now, claim) {
             return Some(reason);
         }
         // The wire format is the item ID alone. A waiter may still run the previous binary.
@@ -349,7 +371,14 @@ impl Waiter {
     }
 
     fn take(&self, session: &str, now: f64) -> Option<String> {
-        if !self.current() || !enabled(&self.files.keep) {
+        self.take_as(session, now, Provider::Claude)
+    }
+
+    fn take_as(&self, session: &str, now: f64, provider: Provider) -> Option<String> {
+        if !self.current()
+            || !scope::is_provider_enabled(&self.files.keep, provider)
+            || !wake_setting::enabled(&self.files.keep)
+        {
             return None;
         }
         let id = fs::read_to_string(self.files.wake()).ok()?;
@@ -360,11 +389,13 @@ impl Waiter {
             return None;
         }
         let db = BridgeStore::open_for_hook(&store::default_path(&self.files.keep)).ok()?;
-        let sent = claimed_pending(&db, session, &id, now).ok()??;
+        let sent = claimed_pending(&db, provider, session, &id, now).ok()??;
         drop(db);
         let pointer = herdr_wake::pointer(&sent);
         let _lock = self.files.lock().ok()?;
         if !self.current()
+            || !scope::is_provider_enabled(&self.files.keep, provider)
+            || !wake_setting::enabled(&self.files.keep)
             || !self.files.wake_fresh()
             || fs::read_to_string(self.files.wake()).ok()? != id
         {
@@ -496,6 +527,8 @@ pub fn run(db_path: &Path, started: Instant) -> i32 {
     0
 }
 
+#[path = "agy_wait.rs"]
+pub(super) mod agy;
 #[cfg(test)]
 #[path = "wake_wait_tests.rs"]
 mod tests;

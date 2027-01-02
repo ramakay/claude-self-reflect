@@ -95,6 +95,7 @@ impl View {
                         .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl") && p.is_file())
                         .all(|p| codex_turn_ended(p))
             }
+            Provider::Pi => false,
             Provider::Agy => {
                 self.reply_last
                     && sources

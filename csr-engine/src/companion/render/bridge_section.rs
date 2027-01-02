@@ -215,6 +215,7 @@ fn status(turn: &BridgeTurnView, b: &BridgeSnapshot) -> &'static str {
         BridgeTurnStatus::AgentTurn => match b.card.viewer() {
             crate::bridge::item::Provider::Claude => "Claude's turn",
             crate::bridge::item::Provider::Codex => "Codex's turn",
+            crate::bridge::item::Provider::Pi => "Pi's turn",
             crate::bridge::item::Provider::Agy => "agy's turn",
         },
         BridgeTurnStatus::Read => "read",

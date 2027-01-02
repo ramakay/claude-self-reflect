@@ -53,6 +53,7 @@ pub mod offer;
 pub(crate) mod pane_binding;
 pub(crate) mod pane_seat;
 mod pane_start;
+pub(crate) mod pi_wake;
 mod read_watch;
 pub(crate) mod reader;
 mod recipe;

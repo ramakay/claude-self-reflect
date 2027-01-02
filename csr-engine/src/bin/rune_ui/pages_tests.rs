@@ -288,14 +288,22 @@ fn a_dream_and_its_answers_stand_on_the_first_screen_of_a_full_home() {
                         panel.key("b");
                     }
                     assert_eq!(panel.rt.state.look.light(), !dark);
-                    // Bridge, Usage, the dream, the Duck, the goals, Context: also without a dream.
-                    let cards = ["bridge-field", "open-4", "open-1", "open-rsi", "open-0"];
+                    // Bridge, Usage, shared Dream/Duck, then goals; also without a dream.
+                    let cards = ["bridge-field", "open-4", "open-1", "open-0"];
                     let rects = cards.map(|key| panel.rect(key).unwrap_or_else(|| panic!("{key}")));
                     for (two, keys) in rects.windows(2).zip(cards.windows(2)) {
                         let over = two[0][1] + two[0][3] <= two[1][1];
                         assert!(over, "{size:?}: {keys:?} {two:?}");
                     }
+                    let dream = panel.rect("open-1").unwrap();
+                    let duck = panel.rect("open-rsi").unwrap();
+                    assert!(duck[0] >= dream[0] && duck[0] + duck[2] <= dream[0] + dream[2]);
+                    assert!(duck[1] >= dream[1] && duck[1] + duck[3] <= dream[1] + dream[3]);
                     let bar = panel.rect("pulse-dock").unwrap()[1];
+                    assert!(
+                        duck[1] + duck[3] <= bar,
+                        "{size:?}, dark {dark}: Duck is below dock"
+                    );
                     if dreams {
                         for key in ["dream-question", "helpful", "not_relevant", "ask_claude"] {
                             let [_, y, _, h] = panel.rect(key).unwrap();

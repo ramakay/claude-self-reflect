@@ -138,6 +138,7 @@ fn reported_session(host: &scope::ProcInfo, provider: Provider) -> Option<String
     match provider {
         Provider::Claude => claude_session(host.pid),
         Provider::Codex => super::codex::host::thread_from_env(),
+        Provider::Pi => None,
         Provider::Agy => None,
     }
 }

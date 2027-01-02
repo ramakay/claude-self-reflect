@@ -914,3 +914,34 @@ fn mcp_publish_with_explicit_false_omits_the_wake_field() {
     let reply: Value = serde_json::from_str(&reply).unwrap();
     assert!(reply.get("wake").is_none());
 }
+
+#[test]
+fn native_delivery_is_terminal_independent_and_unavailable_routes_stay_pending() {
+    let now = NOW;
+    let codex = Rig::new(Provider::Codex);
+    let runner = Runner::native();
+    assert!(runner.sockets().is_empty());
+    let note = codex.send("plain-terminal", now);
+    assert_eq!(
+        codex.wake(&note, Some(true), &runner, now),
+        Some("submitted")
+    );
+    assert!(runner.herdr.lock().unwrap().is_empty());
+    assert_eq!(runner.queued.lock().unwrap().len(), 1);
+    // Transport acceptance is not an acknowledgement, nor a reason to queue twice.
+    assert!(codex.db.has_pending_addressed("target", now + 1.).unwrap());
+    assert_ne!(
+        codex.wake(&note, Some(true), &runner, now + 1.),
+        Some("submitted")
+    );
+    assert_eq!(runner.queued.lock().unwrap().len(), 1);
+    let agy = Rig::new(Provider::Agy);
+    let other = Runner::native();
+    let held = agy.send("no-host", now);
+    assert_eq!(
+        agy.wake(&held, Some(true), &other, now),
+        Some("no_verified_target")
+    );
+    assert!(other.queued.lock().unwrap().is_empty());
+    assert!(agy.db.has_pending_addressed("target", now + 1.).unwrap());
+}

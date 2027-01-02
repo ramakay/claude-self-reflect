@@ -92,6 +92,11 @@ fn brief_and_local_dream_follow_shared_edits_and_mute() -> Result<()> {
     )?;
     let brief = read().unwrap();
     assert!(brief.contains("Measure default recall") && !brief.contains("Private"));
+    let refreshed = managed(&keep, &run, &launch);
+    assert!(
+        refreshed.contains("Measure default recall") && !refreshed.contains("Replay the dev bank")
+    );
+    assert_eq!(owner_brief(&run, refreshed), instructions);
     assert_eq!(dream().as_deref(), Some("Measure default recall"));
     let expected = format!("{instructions}More instructions.\n");
     assert_eq!(
@@ -121,6 +126,7 @@ fn brief_and_local_dream_follow_shared_edits_and_mute() -> Result<()> {
     db.unmute_session(&owner.session)?;
     db.goal_feedback(&room, goal.id, edited.revision, Feedback::Reject)?;
     assert!(read().is_none() && dream().is_none());
+    assert_eq!(managed(&keep, &run, &launch), instructions);
     assert!(deliver_change(&keep, &db, &room, &worker, now, |s| s
         .contains("No current shared goal")));
     scope::set_enabled(&keep, false, "test", &[])?;

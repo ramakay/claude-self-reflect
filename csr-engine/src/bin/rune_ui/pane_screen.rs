@@ -414,9 +414,13 @@ impl Screen {
         self.packed = Vec::new();
     }
     /// Whether the page is due to be sent whole once more, whatever is on screen.
+    /// Inside herdr, an unpatched single whole-page picture is never dropped on its own,
+    /// so skip 20 MB periodic full-screen wipes unless partial patches accumulated.
     pub fn worn(&self, now: Instant) -> bool {
-        self.whole_at
-            .is_some_and(|at| now.saturating_duration_since(at) >= RENEW)
+        (!self.in_herdr || self.patched.is_some() || self.shown.len() > 1)
+            && self
+                .whole_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= RENEW)
     }
     /// The parts that have stood on the page for a while once more, as one picture. Empty: none.
     pub fn mend(&mut self, now: Instant) -> Vec<u8> {

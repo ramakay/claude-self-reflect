@@ -252,6 +252,9 @@ struct DreamPlan {
 fn side_by_picture(w: f32) -> bool {
     w > 300.
 }
+fn dream_duck_height(dream: f32, gap: f32, duck: f32) -> f32 {
+    dream + gap + duck
+}
 fn dream_plan(s: &State, w: f32, fit: Fit) -> DreamPlan {
     let side = side_by_picture(w);
     let text_w = w - 2. * PAD - if side { SIDE_W } else { 0. };
@@ -265,7 +268,9 @@ fn dream_plan(s: &State, w: f32, fit: Fit) -> DreamPlan {
     };
     let text = n as f32 * leading(size);
     // The picture gives way to the question.
-    let picture = if side {
+    let picture = if !open {
+        0.
+    } else if side {
         beside
     } else {
         (72. - 10. * n.saturating_sub(2) as f32).clamp(44., 72.)
@@ -323,24 +328,28 @@ pub(super) fn answers_room(s: &State, w: f32) -> f32 {
     dream_plan(s, w, Fit::FULL).answers.2
 }
 
-/// The goals and dreamer rects from (16, y) in the board on, and where the Duck's card, `duck`
-/// high, stands: right under the dream.
+/// The goals and shared Dreams/Duck rects from (16, y), and the Duck section's y coordinate.
 pub(super) fn rects(s: &State, inner: f32, y: f32, duck: f32, fit: Fit) -> ([[f32; 4]; 2], f32) {
     let gap = fit.gap;
     if beside(inner) {
         let gw = ((inner - gap) * 0.55).round();
         let dw = inner - gap - gw;
+        let d = dream_plan(s, dw, fit).height;
         let h = goal_plan(s, gw, fit)
             .height
-            .max(dream_plan(s, dw, fit).height);
+            .max(dream_duck_height(d, gap, duck));
         let pair = [[16., y, gw, h], [16. + gw + gap, y, dw, h]];
-        return (pair, y + h + gap);
+        return (pair, y + d + gap);
     }
     let g = goal_plan(s, inner, fit).height;
     let d = dream_plan(s, inner, fit).height;
     let duck_y = y + d + gap;
-    let goals_y = duck_y + duck + gap;
-    ([[16., goals_y, inner, g], [16., y, inner, d]], duck_y)
+    let combined = dream_duck_height(d, gap, duck);
+    let goals_y = y + combined + gap;
+    (
+        [[16., goals_y, inner, g], [16., y, inner, combined]],
+        duck_y,
+    )
 }
 
 pub(super) fn goals(s: &State, [w, h]: [f32; 2], fit: Fit, p: Palette, reduced: bool) -> El {
@@ -465,7 +474,7 @@ pub(super) fn dreamer(s: &State, [w, h]: [f32; 2], fit: Fit, p: Palette, reduced
             "Dreams. {line} {}",
             count_words(*at, *of).unwrap_or_default()
         ),
-        None => "Dreams. No dream is waiting".to_owned(),
+        None => "Dreams".to_owned(),
     };
     let mut card = face
         .hover_fill(c(0x24362d, 1.))
@@ -481,7 +490,10 @@ pub(super) fn dreamer(s: &State, [w, h]: [f32; 2], fit: Fit, p: Palette, reduced
     let top = PAD + HEAD + UNDER;
     let tall = plan.lines as f32 * leading(plan.size);
     let (x, y, span) = if side_by_picture(w) {
-        card = card.child(night_picture(SIDE_W, plan.picture, progress).absolute(PAD - 6., top));
+        if asked.is_some() {
+            card =
+                card.child(night_picture(SIDE_W, plan.picture, progress).absolute(PAD - 6., top));
+        }
         let x = PAD + SIDE_W;
         // Words without answers under them sit level with the middle of the picture.
         let lift = if asked.is_some() {
@@ -491,25 +503,26 @@ pub(super) fn dreamer(s: &State, [w, h]: [f32; 2], fit: Fit, p: Palette, reduced
         };
         (x, top + lift, w - x - PAD)
     } else {
-        // Spare height (the side-by-side layout) goes to the picture.
-        let picture = plan.picture + (h - plan.height).max(0.);
-        card = card.child(night_picture(w, picture, progress).absolute(0., top - 6.));
+        // The shared Duck section is not picture space.
+        let picture = plan.picture;
+        if asked.is_some() {
+            card = card.child(night_picture(w, picture, progress).absolute(0., top - 6.));
+        }
         (PAD, top + picture, w - 2. * PAD)
     };
     let (down, left, room) = plan.answers;
     let open = |h: f32| super::open_dreamer(s, w, h, 22., p, reduced);
     let (Some((line, at, of)), Some(dream)) = (asked, super::current_home_dream(s)) else {
-        card = card.child(
-            words("No dream is waiting.", plan.size, 600., NIGHT_INK)
-                .absolute(x, y)
-                .size(span, tall)
-                .wrap(),
-        );
-        let foot = h - NOTE_FOOT - dream_actions::note_height(s, room);
+        // Duck's status in the shared lower section owns the empty ready state.
+        let foot = plan.height - NOTE_FOOT - dream_actions::note_height(s, room);
         if let Some(note) = dream_actions::note_line(s, [left, foot, room], DREAM_INK) {
             card = card.child(note);
         }
-        return card.child(open(h));
+        card = card.child(open(plan.height));
+        return card.child(
+            rsi::embedded_summary(s, w, rsi::height(s.look.soft()), p, reduced, false)
+                .absolute(0., plan.height + fit.gap),
+        );
     };
     // The arrow says that the card opens, as on the goals above it.
     card = card.child(label("›", 19., 500., NIGHT_DIM).absolute(w - PAD - 8., PAD - 3.));
@@ -542,7 +555,10 @@ pub(super) fn dreamer(s: &State, [w, h]: [f32; 2], fit: Fit, p: Palette, reduced
     if let Some(note) = dream_actions::note_line(s, under, DREAM_INK) {
         card = card.child(note);
     }
-    card
+    card.child(
+        rsi::embedded_summary(s, w, rsi::height(s.look.soft()), p, reduced, true)
+            .absolute(0., plan.height + fit.gap),
+    )
 }
 
 #[cfg(test)]

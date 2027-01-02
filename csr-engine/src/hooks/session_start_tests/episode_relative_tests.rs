@@ -22,6 +22,28 @@ fn continuum_fallback_names_the_latest_task_not_the_first_prompt() {
 }
 
 #[test]
+fn repeated_stop_chooses_source_revision_before_the_display_limit() {
+    let mut earlier = minimal_episode("Investigate the regression", "Old result", None);
+    earlier.project = "proj".into();
+    earlier.session_id = "codex:root".into();
+    earlier.watermark = Some("2026-12-30T10:00:00Z".into());
+    let mut later = earlier.clone();
+    later.completed = "Revised result".into();
+    later.watermark = Some("2026-12-30T10:02:00Z".into());
+    let mut distinct = later.clone();
+    distinct.anchor_request = Some("Investigate the independent check".into());
+    let mut rows = vec![
+        (earlier, "2026-12-30T10:05:00Z".into()),
+        (later, "2026-12-30T10:03:00Z".into()),
+        (distinct, "2026-12-30T10:04:00Z".into()),
+    ];
+    crate::hooks::episode_selection::newest_revisions(&mut rows);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|(ep, _)| ep.completed == "Revised result"));
+    assert!(rows.iter().any(|(ep, _)| ep.anchor_request.is_some()));
+}
+
+#[test]
 fn continuum_fallback_withholds_a_stale_first_prompt() {
     let mut ep = minimal_episode(
         "anthropics codemod, when github links are bought up or disccussed, can",

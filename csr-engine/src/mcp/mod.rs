@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod answer_window;
 pub mod bridge;
+mod bridge_status;
 pub mod completions;
 pub mod elicitation;
 pub mod late;
@@ -1228,6 +1229,7 @@ impl CsrServer {
         let mut router = Self::router_with(hook_tool_enabled());
         if crate::bridge::scope::is_enabled(bridge) {
             router += Self::bridge_tool_router();
+            router += Self::bridge_status_tool_router();
         }
         router
     }

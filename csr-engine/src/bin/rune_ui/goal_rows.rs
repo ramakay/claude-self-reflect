@@ -205,6 +205,7 @@ mod tests {
             criterion: "size".into(),
             check_rev: 0,
             revision: 1,
+            lifecycle: Default::default(),
             status: Status::Met,
             reason: String::new(),
             observation: None,

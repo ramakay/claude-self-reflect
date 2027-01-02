@@ -147,6 +147,7 @@ fn vendor_agent(provider: Provider, agent: &str) -> bool {
     match provider {
         Provider::Claude => agent == "claude",
         Provider::Codex => agent == "codex",
+        Provider::Pi => agent == "pi",
         Provider::Agy => agent == "agy" || agent.starts_with("antigravity"),
     }
 }
@@ -159,6 +160,7 @@ fn native_agent(agent: &Value, provider: Provider, session: &str) -> bool {
     let (vendor, source) = match provider {
         Provider::Claude => ("claude", "herdr:claude"),
         Provider::Codex => ("codex", "herdr:codex"),
+        Provider::Pi => ("pi", "herdr:pi"),
         Provider::Agy => ("agy", "herdr:antigravity_cli"),
     };
     let native = &agent["agent_session"];
@@ -436,6 +438,15 @@ pub(crate) fn wake_addressed_with_mode(
     if !super::scope::is_provider_enabled(keep, provider) {
         return "wake_unavailable";
     }
+    if provider == Provider::Agy {
+        if let Some(result) = super::wake_wait::agy::submit(keep, db, sent, session, now, automatic)
+        {
+            return result;
+        }
+    }
+    if provider == Provider::Pi {
+        return super::pi_wake::submit(keep, db, sent, session, now, automatic);
+    }
     if provider == Provider::Claude {
         if let Some(result) = super::wake_wait::submit(keep, db, sent, session, now, automatic) {
             return result;
@@ -522,12 +533,7 @@ pub(crate) fn wake_addressed_with_mode(
             if reported_matches > 1 {
                 return "ambiguous_target";
             }
-            if target["focused"] == true {
-                return "target_focused";
-            }
-            if !idle_agent(target) {
-                return "target_not_idle";
-            }
+            // Readiness and focus are checked from a fresh exact-pane record by duck_ready.
             if let Err(reason) = duck_ready::require_empty(
                 db,
                 session,
@@ -615,9 +621,6 @@ pub(crate) fn wake_addressed_with_mode(
     else {
         return "no_verified_target";
     };
-    if !idle_agent(&agent) {
-        return "target_not_idle";
-    }
     let same_target = |a: &Value| {
         native_agent(a, provider, session) && a["pane_id"] == pane && a["terminal_id"] == terminal
     };
@@ -626,10 +629,17 @@ pub(crate) fn wake_addressed_with_mode(
     {
         return reason;
     }
-    if !agent_result(herdr, &socket, &["agent", "get", pane])
-        .is_some_and(|r| same_target(&r["agent"]) && idle_agent(&r["agent"]))
-    {
+    let Some(fresh) = agent_result(herdr, &socket, &["agent", "get", pane]) else {
         return "no_verified_target";
+    };
+    if !same_target(&fresh["agent"]) {
+        return "no_verified_target";
+    }
+    if provider != Provider::Claude && fresh["agent"]["focused"] == true {
+        return "target_focused";
+    }
+    if !idle_agent(&fresh["agent"]) {
+        return "target_not_idle";
     }
     if pending_provider() != Some(provider) {
         return "no_pending_delivery";

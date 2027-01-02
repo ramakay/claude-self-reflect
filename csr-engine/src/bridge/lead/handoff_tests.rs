@@ -104,6 +104,9 @@ impl Harness {
             .note_verified_human(&origin.session, mode, mode == store::Mode::Interactive, at)
             .unwrap();
         let model = match origin.provider {
+            Provider::Pi => {
+                unreachable!("Pi is independent and has no routed lane or provider hook")
+            }
             Provider::Claude => "claude-opus-5-5",
             Provider::Codex => "gpt-6.2-astra",
             Provider::Agy => "gemini-4-neon-high",
@@ -120,6 +123,7 @@ impl Harness {
         }
         observe_model(&self.db, origin, Some(model)).unwrap();
         let comm = match origin.provider {
+            Provider::Pi => "pi",
             Provider::Claude => "claude",
             Provider::Codex => "codex",
             Provider::Agy => "agy",
@@ -144,6 +148,9 @@ impl Harness {
             .note_verified_human(&origin.session, mode, mode == store::Mode::Interactive, at)
             .unwrap();
         let model = match origin.provider {
+            Provider::Pi => {
+                unreachable!("Pi is independent and has no routed lane or provider hook")
+            }
             Provider::Claude => "claude-opus-5-5",
             Provider::Codex => "gpt-6.2-astra",
             Provider::Agy => "gemini-4-neon-high",

@@ -15,6 +15,10 @@ use crate::import::{ConversationChunk, CsrSuppressionStats};
 use crate::provenance::{ChunkEvidence, ChunkProvenance, ProvenanceEvent, TrustTier};
 use crate::storage::Storage;
 
+#[path = "codex_rollout/chunks.rs"]
+mod chunks;
+use chunks::visit_rollout_message_chunks;
+
 #[path = "codex_replay.rs"]
 mod replay;
 #[path = "codex_stamps.rs"]
@@ -205,6 +209,7 @@ pub(super) fn mirror_messages(
 ) -> Result<Option<(String, String)>> {
     let mut reader = RolloutReader::new();
     reader.replay = replay::Replay::Preserve;
+    reader.for_mirror = true;
     Ok(
         visit_rollout_messages_inner(path, reader, true, None, emit)?
             .map(|(meta, _)| (meta.conversation_id, meta.project_name)),
@@ -290,6 +295,8 @@ pub(super) struct RolloutReader {
     sanitizer: super::CsrMessageSanitizer,
     /// Read for the message-part index (see [`visit_messages_with_thinking`]).
     for_parts: bool,
+    /// Read for mirror storage; media policy is deferred to its mirror writer.
+    for_mirror: bool,
 }
 
 impl RolloutReader {
@@ -313,6 +320,7 @@ impl RolloutReader {
             is_subagent: false,
             sanitizer: super::CsrMessageSanitizer::for_chunks(),
             for_parts: false,
+            for_mirror: false,
         }
     }
 
@@ -340,7 +348,6 @@ impl RolloutReader {
         live_offset: Option<u64>,
         visit: &mut dyn FnMut(serde_json::Value) -> Result<()>,
     ) -> Result<u64> {
-        // Receipts address the decoded JSONL stream in either format.
         let mut byte_offset = live_offset.unwrap_or(0);
         let mut bytes = Vec::new();
         loop {
@@ -422,6 +429,14 @@ impl RolloutReader {
                         .or_else(|| string_at(&value, &["payload", "cwd"]));
                 }
                 Some("response_item") => {
+                    if matches!(
+                        value["payload"]["role"].as_str(),
+                        Some("developer" | "system")
+                    ) {
+                        if let Some(text) = content_text(value["payload"].get("content")) {
+                            self.sanitizer.recall_origin.record_host_injection(&text);
+                        }
+                    }
                     parse_response_item(
                         &value,
                         &mut line_messages,
@@ -437,11 +452,7 @@ impl RolloutReader {
                     parse_event_message(&value, &mut line_messages, &mut self.schema_misses)
                 }
                 Some("message") => {
-                    // The outer `timestamp` is latched to the FIRST line that had
-                    // one (see the `.or_else` above), so by this point it no
-                    // longer reflects the current line for any line past the
-                    // first. Prefer this line's own timestamp; only fall back to
-                    // the latch when the line genuinely has none of its own.
+                    // Prefer this line's timestamp over the initial latch.
                     let line_ts =
                         string_at(&value, &["timestamp"]).or_else(|| self.timestamp.clone());
                     match canonical_message(
@@ -503,7 +514,11 @@ impl RolloutReader {
                     crate::parts::cut::strip_base64(&mut message);
                 }
                 if sanitize {
-                    super::sanitize_message_for_search(&mut message, &mut self.sanitizer);
+                    if self.for_mirror {
+                        super::sanitize_message_for_mirror(&mut message, &mut self.sanitizer);
+                    } else {
+                        super::sanitize_message_for_search(&mut message, &mut self.sanitizer);
+                    }
                 }
                 if self.summary.is_none()
                     && message.get("type").and_then(serde_json::Value::as_str) == Some("user")
@@ -745,9 +760,7 @@ fn canonical_message(
     if role != "user" && role != "assistant" {
         return CanonicalOutcome::Missing;
     }
-    // Only Codex's own harness injects synthetic context ahead of the real
-    // turn, and it always does so as a user-role message — assistant
-    // content never needs the strip.
+    // Codex harness context is synthetic user-role content.
     let content_outcome = if role == "user" {
         content_text_stripping_harness(value.get("content"), harness_context_stripped)
     } else {
@@ -942,150 +955,6 @@ impl AgentChunker {
     }
 }
 
-fn visit_rollout_message_chunks<F>(
-    metadata: &RolloutMetadata,
-    message: &serde_json::Value,
-    next_seq: &mut usize,
-    event_seq: usize,
-    tool_names: &mut std::collections::HashMap<String, String>,
-    running_floor: &mut Option<TrustTier>,
-    mut visit: F,
-) -> Result<()>
-where
-    F: FnMut(ConversationChunk, ChunkEvidence) -> Result<()>,
-{
-    const BUDGET: usize = 900;
-    if message
-        .get("_csr_fork_context")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
-    {
-        *running_floor = Some(TrustTier::Unknown);
-    }
-    super::register_tool_uses(message, tool_names);
-    let text = super::extract_message_text(message);
-    let tool_context = super::extract_tool_context(message);
-    let role = message
-        .get("type")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let override_channel = message
-        .get("_csr_channel")
-        .and_then(serde_json::Value::as_str);
-    let mut components = Vec::new();
-    if !text.is_empty() {
-        let channel = override_channel.unwrap_or(if role == "user" {
-            "codex_user"
-        } else {
-            "codex_assistant"
-        });
-        components.push((channel.to_string(), text));
-    }
-    if !tool_context.is_empty() {
-        components.push(("codex_assistant".to_string(), tool_context));
-    }
-    for (tool_name, body) in super::extract_tool_result_parts(message, tool_names) {
-        components.push((format!("codex_tool:{tool_name}"), body));
-    }
-    let content = components
-        .iter()
-        .map(|(_, part)| part.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    if content.is_empty() {
-        return Ok(());
-    }
-    let author = super::classify_message_author(message);
-    let message_key = message
-        .get("uuid")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| crate::provenance::content_hash(&content));
-    let observed_at = message
-        .get("timestamp")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or(&metadata.timestamp)
-        .to_string();
-    let receipt_ref = message
-        .get("_csr_receipt_ref")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
-    let mut combined_start = 0usize;
-    let mut parts = Vec::new();
-    for (ordinal, (channel, component)) in components.into_iter().enumerate() {
-        let context_floor = running_floor.unwrap_or(TrustTier::Unknown);
-        let tier = crate::provenance::trust_for_channel(&channel, context_floor);
-        let event = ProvenanceEvent {
-            event_id: super::provenance_event_id(
-                &metadata.conversation_id,
-                &message_key,
-                event_seq,
-                &channel,
-                ordinal,
-            ),
-            conversation_id: metadata.conversation_id.clone(),
-            message_key: message_key.clone(),
-            seq: event_seq,
-            channel,
-            trust_tier: tier,
-            parent_event_id: None,
-            receipt_kind: "jsonl".to_string(),
-            receipt_ref: receipt_ref.clone(),
-            observed_at: observed_at.clone(),
-        };
-        let combined_end = combined_start + component.len();
-        parts.push(super::EventPart {
-            event,
-            text: component,
-            combined_start,
-            combined_end,
-            chunk_offset: 0,
-        });
-        *running_floor = Some(match *running_floor {
-            Some(floor) => floor.min(tier),
-            None => tier,
-        });
-        combined_start = combined_end + 1;
-    }
-    let message_evidence = super::MessageEvidence { parts };
-    let mut start = 0;
-    while start < content.len() {
-        let mut end = (start + BUDGET).min(content.len());
-        end = content.floor_char_boundary(end);
-        if end <= start {
-            end = content.len();
-        }
-        let seq = *next_seq;
-        let chunk = ConversationChunk {
-            id: super::generate_chunk_id(&metadata.conversation_id, seq),
-            conversation_id: metadata.conversation_id.clone(),
-            project_name: metadata.project_name.clone(),
-            timestamp: observed_at.clone(),
-            content: content[start..end].to_string(),
-            message_count: 1,
-            summary: metadata.summary.clone(),
-            author,
-            seq,
-            is_sidechain: metadata.is_subagent,
-        };
-        let mut evidence = std::collections::HashMap::new();
-        super::attach_chunk_evidence(
-            &chunk,
-            super::slice_event_parts(&message_evidence, start, end),
-            &mut evidence,
-        );
-        let chunk_evidence = evidence
-            .remove(&chunk.id)
-            .expect("non-empty rollout chunk has structural evidence");
-        visit(chunk, chunk_evidence)?;
-        *next_seq += 1;
-        start = end;
-    }
-    Ok(())
-}
-
-// This preview is copied to every chunk. Match the Claude timeline preview,
-// including on summary-only repairs. The message itself is chunked in full.
 fn rollout_preview(message: &serde_json::Value) -> Option<String> {
     let text = super::extract_message_text(message);
     if text.len() > 200 {

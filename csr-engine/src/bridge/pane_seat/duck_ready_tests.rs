@@ -76,3 +76,28 @@ fn agy_bare_prompt_is_empty_only_for_agy_and_words_are_a_draft() {
         assert_eq!(prompt(&draft, provider), Prompt::Unknown);
     }
 }
+
+#[test]
+fn agy_timer_below_prompt_preserves_empty_draft_and_dialog_distinction() {
+    let footer = format!(
+        "  \x1b[38;2;224;175;104m●\x1b[0m [11:00:18] \x1b[38;2;122;162;247m15m timer\x1b[0m running\n{RULE}\n? for shortcuts           auto · Gemini Carbon · high"
+    );
+    let mark = "\x1b[38;2;122;162;247m>\x1b[0m";
+    let screen = boxed(mark, &footer);
+    assert_eq!(prompt(&screen, Provider::Agy), Prompt::Empty);
+    for suffix in [" unfinished", "\n  unfinished"] {
+        let draft = boxed(&format!("{mark}{suffix}"), &footer);
+        assert_eq!(prompt(&draft, Provider::Agy), Prompt::Draft);
+    }
+    for provider in [Provider::Claude, Provider::Codex] {
+        assert_eq!(prompt(&screen, provider), Prompt::Unknown);
+    }
+    for substitute in [
+        "Approve this command?",
+        "15m timer running\nAlert",
+        "15m timer running extra",
+    ] {
+        let changed = screen.replace("15m timer\x1b[0m running", substitute);
+        assert_eq!(prompt(&changed, Provider::Agy), Prompt::Unknown);
+    }
+}

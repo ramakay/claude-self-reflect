@@ -1250,7 +1250,7 @@ impl RunePane {
     #[cfg_attr(test, allow(dead_code))]
     fn first_page(&mut self) -> Result<(), String> {
         self.rt.frame(0.);
-        self.painter.paint(&mut self.rt, self.size, false);
+        self.painter.paint(&mut self.rt, self.size, true);
         let page = self.painter.screen.last().as_chunks::<4>().0;
         // A page has type on it: one colour all over is a GPU that says yes and draws nothing.
         if page.iter().all(|p| Some(p) == page.first()) {

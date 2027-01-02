@@ -57,6 +57,7 @@ impl Scratch<'_> {
                 &json!({"sessionId": sid, "name": name, "pid": self.pid.0}),
             ),
             Provider::Codex => self.threads.push(json!({"id": sid, "thread_name": name})),
+            Provider::Pi => {}
             Provider::Agy => {}
         }
     }
@@ -100,6 +101,7 @@ impl Scratch<'_> {
             match provider {
                 Provider::Claude => "claude-sonnet-5",
                 Provider::Codex => "gpt-6-sol",
+                Provider::Pi => "unknown",
                 Provider::Agy => "gemini-4-neon",
             }
             .into(),

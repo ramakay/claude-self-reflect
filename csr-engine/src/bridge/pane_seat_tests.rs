@@ -51,6 +51,7 @@ struct Fake {
     env: HashMap<String, String>,
     sockets: Vec<PathBuf>,
     panes: HashMap<PathBuf, Vec<Value>>,
+    get_panes: HashMap<PathBuf, Vec<Value>>,
     asked: Mutex<Vec<String>>,
     stopped: bool,
 }
@@ -59,6 +60,10 @@ impl Fake {
     fn with(mut self, socket: &str, panes: Vec<Value>) -> Self {
         self.sockets.push(sock(socket));
         self.panes.insert(sock(socket), panes);
+        self
+    }
+    fn with_get(mut self, socket: &str, panes: Vec<Value>) -> Self {
+        self.get_panes.insert(sock(socket), panes);
         self
     }
     fn with_env(mut self, k: &str, v: &str) -> Self {
@@ -102,7 +107,8 @@ impl Herdr for Fake {
                 Some(json!({"id": "cli:agent:list", "result": {"agents": agents, "type": "agent_list"}}).to_string())
             }
             ["agent", "get", id] | ["agent", "prompt", id, _] => {
-                let found = panes.iter().find(|p| p["pane_id"] == *id)?;
+                let current = self.get_panes.get(socket).unwrap_or(panes);
+                let found = current.iter().find(|p| p["pane_id"] == *id)?;
                 let kind = if args[1] == "prompt" {
                     "agent_prompted"
                 } else {
@@ -476,6 +482,9 @@ fn native_wake_keeps_owner_and_human_prompt_attribution_in_both_hooks() {
         let submit = |turn: &str, prompt: &str, now: f64| {
             let mut output = Vec::new();
             match provider {
+                Provider::Pi => {
+                    unreachable!("Pi is independent and has no routed lane or provider hook")
+                }
                 Provider::Claude => {
                     crate::bridge::claude::deliver_on_prompt_at(
                         &keep,
@@ -772,12 +781,18 @@ fn wake_addressed_verifies_idle_agy_pane_and_enforces_uniqueness_and_idle_state(
 
     let exact_done = agy_pane("wB:p1", "wB:t1", Some("agy-target"), CWD);
 
+    // Agy has no native no-Herdr transport; never guess a terminal or inject raw TTY input.
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent, &Fake::default(), 102.),
+        "no_verified_target"
+    );
+
     let mut focused = exact_done.clone();
     focused["focused"] = json!(true);
     let focused_herdr = Fake::default().with("one", vec![focused]);
     assert_eq!(
         wake_addressed(dir.path(), &db, &sent, &focused_herdr, 102.),
-        "target_not_idle"
+        "target_focused"
     );
     assert!(focused_herdr
         .asked
@@ -794,6 +809,74 @@ fn wake_addressed_verifies_idle_agy_pane_and_enforces_uniqueness_and_idle_state(
         "target_not_idle"
     );
     assert!(working_herdr
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|x| !x.starts_with("agent prompt")));
+
+    // Herdr list can lag a completed turn; fresh get and prompt screen are idle and empty.
+    let sent_stale = db
+        .publish(
+            PublishRequest {
+                room: room.into(),
+                origin: origin(Provider::Claude, "sender"),
+                kind: ItemKind::Ask,
+                summary: "agy stale list test".into(),
+                data: json!({}),
+                to: Some("agy-target".into()),
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::AgentReported,
+                event_key: "agy-stale-list".into(),
+                caused_by: None,
+                observed_at: 101.,
+                ttl_secs: None,
+            },
+            None,
+        )
+        .unwrap();
+    let mut stale_working = exact_done.clone();
+    stale_working["agent_status"] = json!("working");
+    let stale_list = Fake::default()
+        .with("one", vec![stale_working])
+        .with_get("one", vec![exact_done.clone()]);
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent_stale, &stale_list, 102.),
+        "submitted"
+    );
+
+    // The inverse is fail-closed: a fresh busy state blocks even when the list says idle.
+    let sent_busy = db
+        .publish(
+            PublishRequest {
+                room: room.into(),
+                origin: origin(Provider::Claude, "sender"),
+                kind: ItemKind::Ask,
+                summary: "agy fresh busy test".into(),
+                data: json!({}),
+                to: Some("agy-target".into()),
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::AgentReported,
+                event_key: "agy-fresh-busy".into(),
+                caused_by: None,
+                observed_at: 101.,
+                ttl_secs: None,
+            },
+            None,
+        )
+        .unwrap();
+    let mut fresh_busy = exact_done.clone();
+    fresh_busy["agent_status"] = json!("working");
+    let idle_stale = Fake::default()
+        .with("one", vec![exact_done.clone()])
+        .with_get("one", vec![fresh_busy]);
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent_busy, &idle_stale, 102.),
+        "target_not_idle"
+    );
+    assert!(idle_stale
         .asked
         .lock()
         .unwrap()
@@ -877,6 +960,133 @@ fn wake_addressed_verifies_idle_agy_pane_and_enforces_uniqueness_and_idle_state(
     );
     drop(calls);
     assert!(db.has_pending_addressed("agy-target", 103.).unwrap());
+}
+
+#[test]
+fn bound_codex_wake_uses_fresh_idle_and_focused_state() {
+    use crate::bridge::{
+        item::{ItemKind, Origin, Trust},
+        pane_binding::{self, CodexPaneBinding},
+        store::{explicit_join, PublishRequest},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    super::super::scope::set_enabled(
+        dir.path(),
+        true,
+        "test",
+        &[Provider::Claude, Provider::Codex],
+    )
+    .unwrap();
+    let db = BridgeStore::open(&dir.path().join("bridge.db")).unwrap();
+    let room = "r_c0decafe0001";
+    let origin = |provider, session: &str| Origin {
+        provider,
+        session: session.into(),
+        worktree: CWD.into(),
+    };
+    let sender = origin(Provider::Claude, "sender");
+    let target = origin(Provider::Codex, "codex-target");
+    explicit_join(&db, room, &sender, None, 100.).unwrap();
+    explicit_join(&db, room, &target, None, 100.).unwrap();
+    let exact = pane(
+        "wC:p1",
+        "wC:t1",
+        Some(("codex", Some("codex-target"))),
+        CWD,
+        None,
+    );
+    pane_binding::bind(
+        &db,
+        &CodexPaneBinding {
+            session: target.session.clone(),
+            socket: sock("one"),
+            pane_id: "wC:p1".into(),
+            terminal_id: "term_wC:p1".into(),
+            terminal_title: String::new(),
+            cwd: CWD.into(),
+            bound_at: 100.,
+        },
+    )
+    .unwrap();
+    let publish = |key: &str| {
+        db.publish(
+            PublishRequest {
+                room: room.into(),
+                origin: sender.clone(),
+                kind: ItemKind::Ask,
+                summary: "codex readiness test".into(),
+                data: json!({}),
+                to: Some(target.session.clone()),
+                body: None,
+                enforce_body_cap: true,
+                trust: Trust::AgentReported,
+                event_key: key.into(),
+                caused_by: None,
+                observed_at: 101.,
+                ttl_secs: None,
+            },
+            None,
+        )
+        .unwrap()
+    };
+
+    let sent_stale = publish("codex-stale-list");
+    let mut stale_working = exact.clone();
+    stale_working["agent_status"] = json!("working");
+    let idle_now = Fake::default()
+        .with("one", vec![stale_working])
+        .with_get("one", vec![exact.clone()]);
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent_stale, &idle_now, 102.),
+        "submitted"
+    );
+
+    let sent_busy = publish("codex-fresh-busy");
+    let mut fresh_busy = exact.clone();
+    fresh_busy["agent_status"] = json!("working");
+    let idle_stale = Fake::default()
+        .with("one", vec![exact.clone()])
+        .with_get("one", vec![fresh_busy]);
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent_busy, &idle_stale, 102.),
+        "target_not_idle"
+    );
+    assert!(idle_stale
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|x| !x.starts_with("agent prompt")));
+
+    // A focused list snapshot is stale once the fresh exact pane reports unfocused.
+    let sent_stale_focus = publish("codex-stale-focus");
+    let mut stale_focused = exact.clone();
+    stale_focused["focused"] = json!(true);
+    let unfocused_now = Fake::default()
+        .with("one", vec![stale_focused])
+        .with_get("one", vec![exact.clone()]);
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent_stale_focus, &unfocused_now, 102.),
+        "submitted"
+    );
+
+    let sent_focused = publish("codex-fresh-focused");
+    let mut focused_now = exact.clone();
+    focused_now["focused"] = json!(true);
+    let focused = Fake::default()
+        .with("one", vec![exact])
+        .with_get("one", vec![focused_now]);
+    assert_eq!(
+        wake_addressed(dir.path(), &db, &sent_focused, &focused, 102.),
+        "target_focused"
+    );
+    assert!(focused
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|x| !x.starts_with("agent prompt")));
 }
 
 #[test]
@@ -1091,6 +1301,94 @@ fn a_daemons_env_is_ignored_when_the_agent_process_has_no_tty() {
         "never the driver's pane from the daemon's env"
     );
     assert_eq!(seat.socket, sock("a"));
+}
+
+#[test]
+fn shared_codex_compact_rebind_uses_native_sid_not_inherited_pane_env() {
+    use crate::bridge::{
+        item::Origin,
+        pane_binding::{self, CodexPaneBinding},
+        store::{self, explicit_join},
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let keep = home.path();
+    let db = BridgeStore::open(&store::default_path(keep)).unwrap();
+    let caller_sid = "01a2be52";
+    let other_sid = "01a2c9be";
+    explicit_join(
+        &db,
+        "room",
+        &Origin {
+            provider: Provider::Codex,
+            session: caller_sid.into(),
+            worktree: CWD.into(),
+        },
+        None,
+        100.,
+    )
+    .unwrap();
+    explicit_join(
+        &db,
+        "room",
+        &Origin {
+            provider: Provider::Codex,
+            session: other_sid.into(),
+            worktree: CWD.into(),
+        },
+        None,
+        100.,
+    )
+    .unwrap();
+    let other_binding = CodexPaneBinding {
+        session: other_sid.into(),
+        socket: sock("one"),
+        pane_id: "w1D:p1".into(),
+        terminal_id: "term_w1D:p1".into(),
+        terminal_title: String::new(),
+        cwd: CWD.into(),
+        bound_at: 99.,
+    };
+    pane_binding::bind(&db, &other_binding).unwrap();
+
+    // The shared daemon inherited another pane's env, but Herdr reports each root SID exactly.
+    let herdr = Fake::default()
+        .with_env("HERDR_PANE_ID", "w1D:p1")
+        .with_env("HERDR_SOCKET_PATH", sock("one").to_str().unwrap())
+        .with(
+            "one",
+            vec![
+                pane(
+                    "w13:p1",
+                    "w13:t1",
+                    Some(("codex", Some(caller_sid))),
+                    CWD,
+                    None,
+                ),
+                pane(
+                    "w1D:p1",
+                    "w1D:t1",
+                    Some(("codex", Some(other_sid))),
+                    CWD,
+                    None,
+                ),
+            ],
+        );
+    assert!(bind_codex_session_from_herdr(
+        &db,
+        caller_sid,
+        &herdr,
+        101.,
+        Instant::now() + HOOK_HERDR_BUDGET,
+    ));
+    assert_eq!(
+        pane_binding::get(&db, caller_sid).unwrap().unwrap().pane_id,
+        "w13:p1"
+    );
+    assert_eq!(
+        pane_binding::get(&db, other_sid).unwrap(),
+        Some(other_binding)
+    );
 }
 
 #[test]

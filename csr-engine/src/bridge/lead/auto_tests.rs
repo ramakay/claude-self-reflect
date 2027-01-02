@@ -97,6 +97,9 @@ impl Room {
             .note_verified_human(&peer.session, store::Mode::Interactive, true, self.now)
             .unwrap();
         let model = match provider {
+            Provider::Pi => {
+                unreachable!("Pi is independent and has no routed lane or provider hook")
+            }
             Provider::Claude => "claude-opus-5-5",
             Provider::Codex => "gpt-6.2-astra",
             Provider::Agy => "gemini-4-neon-high",

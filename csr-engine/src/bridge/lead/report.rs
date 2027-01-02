@@ -59,6 +59,7 @@ pub(super) fn quota_group(provider: Provider, model: Option<&str>) -> &'static s
     match provider {
         Provider::Claude => "Claude",
         Provider::Codex => "Codex",
+        Provider::Pi => "Pi",
         Provider::Agy => model
             .and_then(super::super::budget::agy_group)
             .unwrap_or(gates::AGY_GEMINI),
@@ -325,6 +326,7 @@ fn quotas_with(
                         && match provider {
                             Provider::Claude => group == "Claude",
                             Provider::Codex => group == "Codex",
+                            Provider::Pi => false,
                             Provider::Agy => group == agy_group,
                         }
                 }

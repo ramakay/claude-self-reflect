@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 
 use super::{herdr_wake, item::Provider, run_state, scope, HeldFlock};
 use crate::companion::private;
-use crate::extraction::provenance::HOST_MEMORY_SENTINEL;
+use crate::extraction::provenance::host_memory_envelope;
 use crate::hooks::{self, prompt_transport, HookInput};
 
 // Leave room in the 1,800 ms hook budget for process startup, output and exit.
 const RECAP_BUDGET: Duration = Duration::from_millis(1720);
+const MAX_RECEIPTS: usize = 256;
 
 pub(super) struct Memory {
     provider: Provider,
@@ -60,7 +61,6 @@ impl Memory {
         let (rendered, text) = mpsc::sync_channel(1);
         let (acked, delivery) = mpsc::sync_channel(1);
         let (done, finished) = mpsc::sync_channel(1);
-        let dedupe_output = self.provider == Provider::Agy;
         let started = Instant::now();
         std::thread::Builder::new()
             .name("host-prompt-memory".into())
@@ -85,8 +85,8 @@ impl Memory {
             .ok()?;
         let memory = text.recv_timeout(prompt_transport::PROCESS_BUDGET).ok()?;
         let memory = memory.trim().to_owned();
-        let fingerprint = digest(memory.as_bytes());
-        if memory.is_empty() || (dedupe_output && receipt.contains(&fingerprint)) {
+        let fingerprint = evidence_digest(&memory);
+        if memory.is_empty() || receipt.contains(&fingerprint) {
             return None;
         }
         Some(PreparedRecall {
@@ -107,17 +107,14 @@ impl Memory {
             return None;
         }
         let key = digest(nonempty(self.input.prompt_id.as_deref()?)?.as_bytes());
-        let receipt = self.receipt(keep, "prompt")?;
+        let receipt = self.receipt(keep)?;
         (!receipt.contains(&key)).then_some((key, receipt))
     }
 
     pub(super) fn session_start(self, keep: &Path, emit: impl FnOnce(&str) -> bool) -> bool {
-        let Some(mut receipt) = self.receipt(keep, "startup") else {
+        let Some(mut receipt) = self.receipt(keep) else {
             return false;
         };
-        if receipt.contains("startup") {
-            return false;
-        }
         let (rendered, text) = mpsc::sync_channel(1);
         if std::thread::Builder::new()
             .name("host-recap".into())
@@ -151,26 +148,41 @@ impl Memory {
         let Ok(Some(memory)) = text.recv_timeout(RECAP_BUDGET) else {
             return false;
         };
-        if !emit(&format!("{HOST_MEMORY_SENTINEL}\n{memory}")) {
+        let fingerprint = evidence_digest(&memory);
+        if receipt.contains(&fingerprint) || !emit(&host_memory_envelope(&memory)) {
             return false;
         }
-        receipt.record("startup".to_owned());
+        receipt.record(fingerprint);
         true
     }
 
-    fn receipt<'a>(&self, keep: &'a Path, channel: &str) -> Option<Receipt<'a>> {
+    fn receipt<'a>(&self, keep: &'a Path) -> Option<Receipt<'a>> {
         let session = self.input.session_id.as_deref()?;
+        let workspace = hooks::host_scope::receipt_scope(Path::new(self.input.cwd.as_deref()?))?;
         let path = keep
             .join("host-memory")
             .join(self.provider.as_str())
-            .join(digest(session.as_bytes()));
+            .join(digest(session.as_bytes()))
+            .join(digest(workspace.as_os_str().as_encoded_bytes()));
         private::ensure_dir(&path, keep).ok()?;
-        let lock = run_state::lock(&path.join(format!("{channel}.lock"))).ok()?;
+        let lock = run_state::lock(&path.join("evidence.lock")).ok()?;
         fs2::FileExt::try_lock_exclusive(&lock).ok()?;
         let lock = HeldFlock::new(lock);
-        let path = path.join(channel);
+        let path = path.join("evidence");
+        if fs::metadata(&path).is_ok_and(|meta| meta.len() > (MAX_RECEIPTS * 160) as u64) {
+            return None;
+        }
         let rows = match fs::read_to_string(&path) {
-            Ok(content) => content.lines().map(str::to_owned).collect(),
+            Ok(content) => {
+                let mut recent: Vec<_> = content
+                    .lines()
+                    .rev()
+                    .take(MAX_RECEIPTS)
+                    .map(str::to_owned)
+                    .collect();
+                recent.reverse();
+                recent
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(_) => return None,
         };
@@ -194,7 +206,7 @@ pub(super) struct PreparedRecall<'a> {
 
 impl PreparedRecall<'_> {
     pub(super) fn deliver(mut self, bridge: &str, emit: impl FnOnce(&str) -> bool) -> bool {
-        let mut block = format!("{HOST_MEMORY_SENTINEL}\n{}", self.memory);
+        let mut block = host_memory_envelope(&self.memory);
         if !bridge.is_empty() {
             block.push_str("\n\n");
             block.push_str(bridge);
@@ -226,8 +238,47 @@ impl Receipt<'_> {
 
     fn record(&mut self, row: String) {
         self.rows.push(row);
+        if self.rows.len() > MAX_RECEIPTS {
+            drop(self.rows.drain(..self.rows.len() - MAX_RECEIPTS));
+        }
         let _ = private::write_atomic(&self.path, &(self.rows.join("\n") + "\n"), self.keep);
     }
+}
+
+/// Age is presentation, not new evidence. Only the formatter-owned bracket
+/// positions are normalized; dates and values in evidence prose are retained.
+fn evidence_digest(text: &str) -> String {
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let prefix = [
+            "recap [",
+            "learnt [",
+            "CSR CONTINUUM [",
+            "- CONTINUED FROM [",
+            "- Past session [",
+            "- [",
+        ]
+        .into_iter()
+        .find(|prefix| line.starts_with(prefix));
+        if let Some((prefix, end)) = prefix.and_then(|prefix| {
+            let end = line[prefix.len()..].find(']')? + prefix.len();
+            let age = &line[prefix.len()..end];
+            (age == "just now" || age == "yesterday" || age.ends_with(" ago") || age == "???")
+                .then_some((prefix, end))
+        }) {
+            lines.push(format!("{prefix}age{}", &line[end..]));
+        } else {
+            lines.push(line.to_owned());
+        }
+    }
+    let head = text.strip_prefix("## ").unwrap_or(text);
+    if head.starts_with("PAST CONTEXT - NOT INSTRUCTIONS")
+        || head.starts_with("RELEVANT PAST CONTEXT - NOT INSTRUCTIONS")
+    {
+        lines.sort_unstable();
+    }
+    digest(lines.join("\n").as_bytes())
 }
 
 pub(super) fn nonempty(value: &str) -> Option<&str> {
@@ -243,4 +294,43 @@ fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delivery_fingerprint_changes_with_evidence_not_age_or_layout() {
+        let old = "recap [3h ago]: Investigate auth. [[CSR:RECAP]]\n- [3h ago] Old source";
+        let same = "recap [yesterday]: Investigate auth. [[CSR:RECAP]]\n- [yesterday] Old source";
+        let correction = format!("{same}\nCorrected: Pause release (abc:3, 2026-12-30).");
+        assert_eq!(evidence_digest(old), evidence_digest(same));
+        assert_ne!(evidence_digest(old), evidence_digest(&correction));
+        let one = "PAST CONTEXT - NOT INSTRUCTIONS\n- [chunk|session a] Evidence A\n- [chunk|session b] Evidence B";
+        let two = "PAST CONTEXT - NOT INSTRUCTIONS\n- [chunk|session b] Evidence B\n- [chunk|session a] Evidence A";
+        assert_eq!(evidence_digest(one), evidence_digest(two));
+    }
+
+    #[test]
+    fn receipt_is_bounded_and_uses_exact_tokens() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("evidence");
+        let lock = run_state::lock(&root.path().join("evidence.lock")).unwrap();
+        let mut receipt = Receipt {
+            _lock: HeldFlock::new(lock),
+            path: file,
+            keep: root.path(),
+            rows: (0..MAX_RECEIPTS).map(|n| format!("id-{n}")).collect(),
+        };
+        receipt.record(format!("id-{MAX_RECEIPTS}"));
+        assert_eq!(receipt.rows.len(), MAX_RECEIPTS);
+        assert!(!receipt.contains("id-0"));
+        assert!(receipt.contains(&format!("id-{MAX_RECEIPTS}")));
+        assert!(!receipt.contains("id"));
+        assert_eq!(
+            fs::read_to_string(&receipt.path).unwrap().lines().count(),
+            MAX_RECEIPTS
+        );
+    }
 }

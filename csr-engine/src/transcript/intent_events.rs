@@ -1045,17 +1045,25 @@ fn mask_bulleted_lines(text: &str, masked: &mut [u8]) {
     }
 }
 
-/// `text` with the CSR-authored span of every pasted handoff draft blanked, byte for byte (the
-/// receipts index the raw text). A draft's summary is CSR's stored prose: a sentence in it that
-/// opens "No," or "Don't ..." is not the person's correction. What the person typed around the
-/// draft is untouched.
+/// Mask attributable generated spans byte for byte, so correction receipts
+/// still address the person's original transcript bytes.
 fn without_csr_drafts(text: &str) -> String {
+    use crate::import::contamination::ContaminationReason as R;
     let mut masked = text.as_bytes().to_vec();
-    if text.contains(crate::storage::handoff_marker::HANDOFF_MARKER_PREFIX) {
-        for hit in crate::import::contamination::detect(text) {
-            if hit.reason == crate::import::contamination::ContaminationReason::HandoffDraft {
-                blank_range_preserving_lines(&mut masked, hit.start_byte, hit.end_byte);
-            }
+    if crate::extraction::provenance::legacy_host_memory(text) {
+        blank_range_preserving_lines(&mut masked, 0, text.len());
+    }
+    for hit in crate::import::contamination::detect(text) {
+        if matches!(
+            hit.reason,
+            R::HandoffDraft
+                | R::HostMemory
+                | R::BridgeItem
+                | R::BridgeBrief
+                | R::Recap
+                | R::CompactReceipt
+        ) {
+            blank_range_preserving_lines(&mut masked, hit.start_byte, hit.end_byte);
         }
     }
     String::from_utf8(masked).expect("masking preserves UTF-8")
@@ -1204,11 +1212,12 @@ fn classification_plan(
         if source.role != Role::User || source.is_injected {
             continue;
         }
-        if source.turn > min_turn_exclusive && is_classifiable_user(&source.decoded, &prior_user) {
-            texts.push(without_csr_drafts(&source.decoded));
+        let text = without_csr_drafts(&source.decoded);
+        if source.turn > min_turn_exclusive && is_classifiable_user(&text, &prior_user) {
+            texts.push(text.clone());
             turns.insert(source.turn);
         }
-        prior_user = source.decoded.clone();
+        prior_user = text;
     }
     (texts, turns)
 }
@@ -1417,7 +1426,8 @@ fn extract_from_sources(
                 if source.is_injected {
                     continue;
                 }
-                let text = &source.decoded;
+                let masked = without_csr_drafts(&source.decoded);
+                let text = &masked;
                 if classifiable_turns.contains(&source.turn) {
                     let evidence = classify(text, &prior_user);
                     let lexical = lexical_reaction_sentence(text);
@@ -1476,7 +1486,8 @@ fn extract_from_sources(
                 if source.is_injected {
                     continue;
                 }
-                let text = &source.decoded;
+                let masked = without_csr_drafts(&source.decoded);
+                let text = &masked;
                 if source.turn > context.min_turn_exclusive
                     && !crate::extraction::provenance::is_csr_emission(text)
                     && crate::extraction::provenance::extractable(text).is_some()

@@ -160,7 +160,25 @@ fn mode_words(mode: DuckMode) -> &'static str {
     }
 }
 
-pub(super) fn summary(s: &State, w: f32, h: f32, p: Palette, reduced: bool) -> El {
+fn suppress_duplicate_ready(words: &mut Says, active_dream: bool) {
+    if active_dream && words.metric == "Ready for the next dream" {
+        words.metric.clear();
+    }
+}
+
+/// Duck's controls and status inside the Dream card. Its parent owns the shared card surface.
+pub(super) fn embedded_summary(
+    s: &State,
+    w: f32,
+    h: f32,
+    p: Palette,
+    reduced: bool,
+    active_dream: bool,
+) -> El {
+    summary_inner(s, w, h, p, reduced, active_dream).key("embedded-rsi")
+}
+
+fn summary_inner(s: &State, w: f32, h: f32, p: Palette, reduced: bool, active_dream: bool) -> El {
     let stamp = s.stamp;
     let next = s.pane.native_duck_next();
     let step = next
@@ -188,10 +206,9 @@ pub(super) fn summary(s: &State, w: f32, h: f32, p: Palette, reduced: bool) -> E
     );
     if there && !explicit {
         words.desc = score.unwrap_or_default();
-        if counts.is_some() {
-            words.metric.clear();
-        }
+        words.metric.clear();
     }
+    suppress_duplicate_ready(&mut words, active_dream);
     let counts = counts.filter(|_| !there);
     let Says { mode, metric, desc } = words;
     // Low, it gives a line back to the rows over it: the arrow stands beside the last words.
@@ -210,31 +227,33 @@ pub(super) fn summary(s: &State, w: f32, h: f32, p: Palette, reduced: bool) -> E
     // The card is one button, to the Duck page. The setting on it is a switch of its own.
     let beside = 27. + letters::width("Duck", set_in(typeface::HEADING));
     let switch = auto_switch(s, [beside, 2.], p, reduced);
-    let card = button(
-        face(w, h, p).shadow(
-            3.,
-            10.,
-            c(0x071330, if p.look.light() { 0.09 } else { 0.24 }),
-        ),
-        &name,
-        p,
-        reduced,
-    )
-    .key("open-rsi")
-    .child(styled_label("Duck", typeface::HEADING, p.fg).absolute(17., 11.))
-    .children(
-        switch
-            .is_none()
-            .then(|| styled_label(mode, typeface::CAPTION, p.accent).absolute(beside, 15.)),
-    )
-    .on_press(move |s: &mut State| {
-        if s.stamp == stamp {
-            // This one settings read is part of opening the inspector, never a draw-time read.
-            s.evidence = Some(s.pane.native_latest_evidence());
-            s.notice = None;
-            s.draw("view evidence")
-        }
-    });
+    let base = el()
+        .size(w, h)
+        .role("button")
+        .label(&name)
+        .focusable(true)
+        .focus_ring(2., 0., c(p.accent, 1.));
+    let base = if reduced {
+        base.instant_changes()
+    } else {
+        base.press_scale(0.972)
+    };
+    let card = base
+        .key("open-rsi")
+        .child(styled_label("Duck", typeface::HEADING, p.fg).absolute(17., 11.))
+        .children(
+            switch
+                .is_none()
+                .then(|| styled_label(mode, typeface::CAPTION, p.accent).absolute(beside, 15.)),
+        )
+        .on_press(move |s: &mut State| {
+            if s.stamp == stamp {
+                // This one settings read is part of opening the inspector, never a draw-time read.
+                s.evidence = Some(s.pane.native_latest_evidence());
+                s.notice = None;
+                s.draw("view evidence")
+            }
+        });
     if let Some((dream, left)) = counts {
         // The countdown takes the place of the words and the drawing. Cancel lies over the card:
         // it is no part of the button that opens the page.
@@ -247,7 +266,16 @@ pub(super) fn summary(s: &State, w: f32, h: f32, p: Palette, reduced: bool) -> E
         let card = card
             .child(area(w - 43., 6., 26., 26.).child(duck))
             .children(queued);
-        return el().size(w, h).child(card).children(switch).child(row);
+        return el()
+            .size(w, h)
+            .child(card)
+            .children(switch)
+            .child(row)
+            .child(
+                area(16., 0., (w - 32.).max(0.), 1.)
+                    .key("duck-divider")
+                    .fill(c(p.dim, 0.28)),
+            );
     }
     let card = card
         .child(
@@ -272,7 +300,14 @@ pub(super) fn summary(s: &State, w: f32, h: f32, p: Palette, reduced: bool) -> E
                 .a11y_hidden()
                 .child(mood::duck(feels, side * 0.5, p, reduced)),
         );
-    el().size(w, h).child(card).children(switch)
+    let mut content = el().size(w, h).child(card).children(switch);
+    // A quiet divider keeps the two systems legible while sharing one surface.
+    content = content.child(
+        area(16., 0., (w - 32.).max(0.), 1.)
+            .key("duck-divider")
+            .fill(c(p.dim, 0.28)),
+    );
+    content
 }
 
 /// The switch on the card: "Auto" and whether it is on. None where the person cannot change it
@@ -443,6 +478,30 @@ fn mode_card(s: &State, width: f32, p: Palette, reduced: bool) -> El {
         52.,
         3,
     ))
+}
+
+#[cfg(test)]
+mod home_status_tests {
+    use super::{says, suppress_duplicate_ready, DuckMode, DuckStep};
+
+    #[test]
+    fn empty_home_has_one_ready_status_and_active_dream_has_its_own_status() {
+        let empty = says(DuckMode::Auto, 0, None, Some("3 accepted".into()));
+        assert_eq!(empty.metric, "Ready for the next dream");
+
+        let active = says(
+            DuckMode::Auto,
+            0,
+            Some(Some(DuckStep::Sent)),
+            Some("3 accepted".into()),
+        );
+        assert_eq!(active.metric, "Dream sent");
+        assert_ne!(active.metric, "Ready for the next dream");
+
+        let mut redundant = says(DuckMode::Auto, 0, None, None);
+        suppress_duplicate_ready(&mut redundant, true);
+        assert!(redundant.metric.is_empty());
+    }
 }
 
 fn recall_card(s: &State, width: f32, p: Palette) -> El {

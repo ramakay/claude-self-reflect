@@ -874,10 +874,18 @@ async fn look(
         outside
             .goal_check(&cwd, &session, cx.clock.now())
             .await
-            .map(|title| Dream {
-                line: format!("Which verifier check would settle “{title}”?"),
-                title: format!("Check “{title}”"),
-                text: format!("The shared goal “{title}” has no matching verifier receipt."),
+            .map(|check| {
+                let title = check.title;
+                (
+                    Dream {
+                        line: format!("Which verifier check would settle “{title}”?"),
+                        title: format!("Check “{title}”"),
+                        text: format!(
+                            "The shared goal “{title}” has no matching verifier receipt."
+                        ),
+                    },
+                    check.goal,
+                )
             })
     } else {
         None
@@ -887,9 +895,11 @@ async fn look(
         Some(log) if local.is_some() || suggested.is_some() => again::before_in(&log, &session),
         _ => Vec::new(),
     };
-    let found = local
-        .filter(|g| !again::repeats(g, &seen, &known, &before))
-        .or(suggested);
+    let local = local.filter(|(g, _)| !again::repeats(g, &seen, &known, &before));
+    let (found, goal_ref) = match local {
+        Some((dream, reference)) => (Some(dream), Some(reference)),
+        None => (suggested, None),
+    };
     // Its receipts are checked first: one that is not there is no new evidence.
     let found = match found {
         Some(found) => {
@@ -969,7 +979,10 @@ async fn look(
     };
     let text = text.unwrap_or_default();
     let at = cx.clock.now();
-    let note = note_of(cx, &found, &text, at, tokens_of(&dream_reply["usage"]));
+    let mut note = note_of(cx, &found, &text, at, tokens_of(&dream_reply["usage"]));
+    if let Some(reference) = &goal_ref {
+        note["goal_ref"] = json!(reference);
+    }
     if !tenure.owns().await {
         return Ok(());
     }
@@ -1037,6 +1050,9 @@ async fn look(
     put("line", json!(note["line"]));
     put("title", json!(note["title"]));
     put("text", json!(note["text"]));
+    if let Some(reference) = goal_ref {
+        put("goal_ref", json!(reference));
+    }
     put("tokens", int(used));
     for key in ["confusing_claude", "should_be"] {
         put(key, sections[key].clone());

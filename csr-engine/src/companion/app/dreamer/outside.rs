@@ -73,7 +73,12 @@ pub trait Outside: Send + Sync {
     fn keep(&self) -> Keep;
 
     /// Select a local suggestion after the model has already answered.
-    async fn goal_check(&self, _cwd: &str, _session: &str, _now: f64) -> Option<String> {
+    async fn goal_check(
+        &self,
+        _cwd: &str,
+        _session: &str,
+        _now: f64,
+    ) -> Option<crate::bridge::goals::lifecycle::GoalCheck> {
         None
     }
 
@@ -169,11 +174,16 @@ fn root() -> String {
 
 #[async_trait]
 impl Outside for Here {
-    async fn goal_check(&self, cwd: &str, session: &str, now: f64) -> Option<String> {
+    async fn goal_check(
+        &self,
+        cwd: &str,
+        session: &str,
+        now: f64,
+    ) -> Option<crate::bridge::goals::lifecycle::GoalCheck> {
         let paths = self.paths();
         let (cwd, session) = (cwd.to_string(), session.to_string());
         tokio::task::spawn_blocking(move || {
-            crate::bridge::goal_consumers::dream_title(
+            crate::bridge::goal_consumers::dream_check(
                 &paths.keep,
                 Path::new(&cwd),
                 &session,

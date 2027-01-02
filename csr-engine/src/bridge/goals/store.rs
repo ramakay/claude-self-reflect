@@ -23,6 +23,12 @@ CREATE TABLE IF NOT EXISTS goal_replay_errors(
  goal_id INTEGER NOT NULL REFERENCES goals(id), check_rev INTEGER NOT NULL, tip TEXT NOT NULL,
  reason TEXT NOT NULL, PRIMARY KEY(goal_id,check_rev,tip));
 CREATE TABLE IF NOT EXISTS goal_epochs(room TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS goal_lifecycle_migration(version INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS goal_scopes(room_key TEXT PRIMARY KEY,scope TEXT NOT NULL,revision INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS goal_scope_epochs(room TEXT NOT NULL,scope TEXT NOT NULL,revision INTEGER NOT NULL,
+ PRIMARY KEY(room,scope));
+CREATE TABLE IF NOT EXISTS goal_lifecycle_history(goal_id INTEGER NOT NULL REFERENCES goals(id),
+ revision INTEGER NOT NULL,at REAL NOT NULL,event TEXT NOT NULL,PRIMARY KEY(goal_id,revision));
 CREATE TRIGGER IF NOT EXISTS goal_added AFTER INSERT ON goals BEGIN
  INSERT INTO goal_epochs VALUES(NEW.room,1) ON CONFLICT(room) DO UPDATE SET revision=revision+1; END;
 CREATE TRIGGER IF NOT EXISTS goal_changed AFTER UPDATE ON goals BEGIN
@@ -32,7 +38,21 @@ CREATE TRIGGER IF NOT EXISTS goal_measured AFTER INSERT ON goal_receipts BEGIN
  ON CONFLICT(room) DO UPDATE SET revision=revision+1; END;
 CREATE TRIGGER IF NOT EXISTS goal_replay_failed AFTER INSERT ON goal_replay_errors BEGIN
  INSERT INTO goal_epochs SELECT room,1 FROM goals WHERE id=NEW.goal_id
- ON CONFLICT(room) DO UPDATE SET revision=revision+1; END;";
+ ON CONFLICT(room) DO UPDATE SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS goal_scope_added AFTER INSERT ON goals BEGIN
+ INSERT INTO goal_scope_epochs VALUES(NEW.room,NEW.scope,1)
+ ON CONFLICT(room,scope) DO UPDATE SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS goal_scope_changed AFTER UPDATE ON goals BEGIN
+ INSERT INTO goal_scope_epochs VALUES(NEW.room,NEW.scope,1)
+ ON CONFLICT(room,scope) DO UPDATE SET revision=revision+1;
+ INSERT INTO goal_scope_epochs SELECT OLD.room,OLD.scope,1 WHERE OLD.scope!=NEW.scope
+ ON CONFLICT(room,scope) DO UPDATE SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS goal_scope_measured AFTER INSERT ON goal_receipts BEGIN
+ INSERT INTO goal_scope_epochs SELECT room,scope,1 FROM goals WHERE id=NEW.goal_id
+ ON CONFLICT(room,scope) DO UPDATE SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS goal_scope_replay_failed AFTER INSERT ON goal_replay_errors BEGIN
+ INSERT INTO goal_scope_epochs SELECT room,scope,1 FROM goals WHERE id=NEW.goal_id
+ ON CONFLICT(room,scope) DO UPDATE SET revision=revision+1; END;";
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Goal {
@@ -46,6 +66,7 @@ pub struct Goal {
     pub criterion: String,
     pub check_rev: i64,
     pub revision: i64,
+    pub lifecycle: super::lifecycle::Lifecycle,
     pub status: Status,
     pub reason: String,
     pub observation: Option<super::measurement::Observation>,
@@ -85,6 +106,14 @@ pub(crate) fn propose(tx: &Transaction<'_>, room: &str, p: &Proposal<'_>) -> Res
         )
         .optional()?;
     if let Some(id) = existing {
+        let lifecycle = get(tx, room, id)?.lifecycle;
+        if !lifecycle.active_at(crate::bridge::store::now_secs()) {
+            ensure!(
+                p.actor == "Charter" && p.candidate,
+                "goal is retired; reopen it explicitly"
+            );
+            return Ok(id);
+        }
         if p.actor == "Owner" && !p.candidate {
             tx.execute(
                 "UPDATE goals SET title=?,feedback='accepted',shared=MAX(shared,?),revision=revision+1
@@ -100,6 +129,17 @@ pub(crate) fn propose(tx: &Transaction<'_>, room: &str, p: &Proposal<'_>) -> Res
             )?;
         }
         return Ok(id);
+    }
+    // Charter aliases are version-local. Other aliases name source material across scopes.
+    if p.actor != "Charter" {
+        let retired: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM goal_sources s JOIN goals g
+             ON g.id=s.goal_id WHERE s.room=?1 AND s.alias=?2 AND
+             (g.lifecycle!='active' OR g.expires_at<=?3))",
+            params![room, p.alias, crate::bridge::store::now_secs()],
+            |r| r.get(0),
+        )?;
+        ensure!(!retired, "goal source is retired; reopen it explicitly");
     }
     let criterion = if p.criterion.is_empty() {
         String::new()
@@ -120,8 +160,8 @@ pub(crate) fn propose(tx: &Transaction<'_>, room: &str, p: &Proposal<'_>) -> Res
     Ok(id)
 }
 
-const SELECT: &str =
-    "SELECT id,scope,title,actor,origin,shared,feedback,criterion,check_rev,revision FROM goals";
+const SELECT: &str = "SELECT id,scope,title,actor,origin,shared,feedback,criterion,check_rev,revision,
+    lifecycle,expires_at,successor,closure_reason,closure_evidence,lifecycle_actor,lifecycle_at FROM goals";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
     Ok(Goal {
@@ -135,13 +175,22 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
         criterion: r.get(7)?,
         check_rev: r.get(8)?,
         revision: r.get(9)?,
+        lifecycle: super::lifecycle::Lifecycle {
+            state: r.get(10)?,
+            expires_at: r.get(11)?,
+            successor: r.get(12)?,
+            reason: r.get(13)?,
+            evidence: r.get(14)?,
+            actor: r.get(15)?,
+            changed_at: r.get(16)?,
+        },
         status: Status::Unknown,
         reason: NO_RECEIPT.into(),
         observation: None,
     })
 }
 
-fn get(c: &Connection, room: &str, id: i64) -> Result<Goal> {
+pub(crate) fn get(c: &Connection, room: &str, id: i64) -> Result<Goal> {
     let goal = c.query_row(
         &format!("{SELECT} WHERE room=? AND id=?"),
         params![room, id],
@@ -176,15 +225,19 @@ pub enum Feedback<'a> {
 }
 
 impl BridgeStore {
-    pub(crate) fn goal_epoch(&self, room: &str) -> Result<i64> {
+    pub fn goal_epoch(&self, room: &str) -> Result<i64> {
+        self.with_conn(|c| super::lifecycle::epoch(c, room))
+    }
+
+    pub(crate) fn goal_view_revision(&self, room: &str, now: f64) -> Result<(i64, i64)> {
         self.with_conn(|c| {
-            Ok(c.query_row(
-                "SELECT revision FROM goal_epochs WHERE room=?",
-                [room],
+            let expired = c.query_row(
+                "SELECT COUNT(*) FROM goals WHERE room=? AND lifecycle='active'
+                AND expires_at<=?",
+                params![room, now],
                 |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0))
+            )?;
+            Ok((super::lifecycle::epoch(c, room)?, expired))
         })
     }
     pub fn goal_sources(&self, room: &str, scope: &str) -> Result<Vec<(String, String)>> {
@@ -218,14 +271,28 @@ impl BridgeStore {
 
     pub fn goals(&self, room: &str, scope: &str, shared_only: bool) -> Result<Vec<Goal>> {
         self.with_conn(|c| {
-            let mut q = c.prepare(&format!(
-                "{SELECT} WHERE room=? AND scope=? AND feedback!='rejected' AND shared>=?
-                 ORDER BY (criterion!='') DESC,id LIMIT 128"
-            ))?;
-            let items: Vec<Goal> = q
-                .query_map(params![room, scope, shared_only], row)?
-                .collect::<rusqlite::Result<_>>()?;
-            items.into_iter().map(|goal| measured(c, goal)).collect()
+            scoped(
+                c,
+                room,
+                scope,
+                shared_only,
+                crate::bridge::store::now_secs(),
+            )
+        })
+    }
+
+    /// Snapshot the selected scope and list together, including its revision for delivery checks.
+    pub fn selected_goals(
+        &self,
+        room: &str,
+        now: f64,
+    ) -> Result<(String, Vec<Goal>, super::lifecycle::ScopeVersion)> {
+        self.with_conn(|c| {
+            let tx = c.transaction()?;
+            let version = super::lifecycle::scope_version(&tx, room)?;
+            let items = scoped(&tx, room, &version.scope, false, now)?;
+            tx.commit()?;
+            Ok((version.scope.clone(), items, version))
         })
     }
 
@@ -244,8 +311,14 @@ impl BridgeStore {
     ) -> Result<Goal> {
         let said = self.goal_feedback(room, id, revision, feedback);
         let Err(why) = said else { return said };
+        let lifecycle_changed = self.with_conn(|c| Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM goal_lifecycle_history h JOIN goals g ON g.id=h.goal_id
+              WHERE g.room=?1 AND g.id=?2 AND h.revision>?3)", params![room,id,revision], |r| r.get::<_,bool>(0))?))?;
+        if lifecycle_changed {
+            return Err(why);
+        }
         let now = self.goal(room, id)?;
-        if holds(&now) {
+        if now.lifecycle.active_at(crate::bridge::store::now_secs()) && holds(&now) {
             return Ok(now);
         }
         if why.to_string() != STALE {
@@ -265,6 +338,7 @@ impl BridgeStore {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let goal = get(&tx, room, id)?;
             ensure!(goal.revision == revision, STALE);
+            ensure!(goal.lifecycle.active_at(crate::bridge::store::now_secs()), "goal is no longer active");
             ensure!(goal.feedback != "rejected", "goal was rejected");
             let reopen = matches!(feedback, Feedback::Reopen);
             ensure!(!reopen || goal.feedback == "accepted", "goal is not accepted");
@@ -301,4 +375,26 @@ impl BridgeStore {
             Ok(goal)
         })
     }
+}
+
+fn scoped(
+    c: &Connection,
+    room: &str,
+    scope: &str,
+    shared_only: bool,
+    now: f64,
+) -> Result<Vec<Goal>> {
+    let mut q = c.prepare(&format!(
+        "{SELECT} WHERE room=:room AND {} AND feedback!='rejected' AND shared>=:shared
+         ORDER BY (criterion!='') DESC,id LIMIT 128",
+        super::lifecycle::ACTIVE_SCOPE
+    ))?;
+    let items: Vec<Goal> = q
+        .query_map(
+            rusqlite::named_params! {":room":room, ":selected":scope,
+            ":project":false, ":now":now, ":shared":shared_only},
+            row,
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    items.into_iter().map(|goal| measured(c, goal)).collect()
 }

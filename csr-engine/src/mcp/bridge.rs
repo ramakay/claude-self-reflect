@@ -192,6 +192,7 @@ impl CsrServer {
         .map_err(|e| rmcp::ErrorData::invalid_params(store::safe_err(&e), None))?;
         tool_result(Ok(result))
     }
+
     #[tool(
         name = "csr_bridge_publish",
         description = "Publish a sanitized live bridge item (decision, file_changed, blocker, task, waiting_on, context_state, ask, or answer) to enrolled peer sessions in the same git repository. Caller identity is bound automatically.",

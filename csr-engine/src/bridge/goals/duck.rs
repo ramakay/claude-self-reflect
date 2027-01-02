@@ -65,6 +65,7 @@ pub(crate) struct Dream {
     pub line: String,
     pub title: String,
     pub text: String,
+    pub goal_ref: Option<super::lifecycle::GoalRef>,
 }
 
 /// A dream of the log's own row.
@@ -76,6 +77,14 @@ pub(crate) fn dream_of(card: &Value) -> Dream {
         line: text("line"),
         title: text("title"),
         text: text("text"),
+        goal_ref: serde_json::from_value(card["goal_ref"].clone()).ok(),
+    }
+}
+
+fn current_goal_dream(at: &Look, dream: &Dream) -> bool {
+    match &dream.goal_ref {
+        Some(reference) => at.db.goal_check_current(at.room, reference, (at.by_now)()),
+        None => !super::lifecycle::legacy_check(&dream.line, &dream.text),
     }
 }
 
@@ -463,6 +472,20 @@ pub(crate) fn settle(at: &Look) -> anyhow::Result<Option<(String, State)>> {
     let pending = delivery
         .as_ref()
         .is_some_and(|(state, _)| state == "pending");
+    let delivered = delivery
+        .as_ref()
+        .is_some_and(|(state, pushed)| *pushed || state == "pulled");
+    if !delivered && !db.current_goal_item(&waits.item, now) {
+        if pending {
+            withdraw(keep, db, session, &waits.item, now)?;
+        }
+        let seen = seen_key(session, &waits.dream);
+        if swap(db, room, &seen, "handed", "expired")? {
+            delivery::write(db, room, &key(session, "handed"), "")?;
+            (at.sent)(&waits.dream, "expired");
+            return Ok(Some((waits.dream, State::Expired)));
+        }
+    }
     if let Some((pid, start, worktree)) = &waits.process {
         let same = db.session_by_id(session)?.is_some_and(|peer| {
             peer.room == room
@@ -575,6 +598,9 @@ pub(crate) fn look(
     clear: &dyn Fn() -> bool,
     open: &dyn Fn() -> bool,
 ) -> anyhow::Result<State> {
+    if !current_goal_dream(at, dream) {
+        return Ok(State::Expired);
+    }
     let Look {
         keep,
         db,
@@ -822,6 +848,9 @@ fn send(
     way: Way,
     by_hand: bool,
 ) -> anyhow::Result<State> {
+    if !current_goal_dream(at, dream) {
+        return Ok(State::Expired);
+    }
     let Look {
         keep,
         db,
@@ -873,7 +902,16 @@ fn send(
         }
     };
     // From here on the hook may give it. The prompt is read once more directly before typing.
-    if way == Way::Typed && ready(db, peer, herdr).is_ok() {
+    if !db.current_goal_item(&sent.item.id, (at.by_now)()) {
+        withdraw(keep, db, session, &sent.item.id, now)?;
+        swap(db, room, &seen, "sending", "expired")?;
+        return Ok(State::Expired);
+    }
+    if way == Way::Typed
+        && ready(db, peer, herdr).is_ok()
+        && current_goal_dream(at, dream)
+        && db.current_goal_item(&sent.item.id, (at.by_now)())
+    {
         let word = pane_seat::wake_addressed(keep, db, &sent, herdr, now);
         if matches!(word, "submitted" | "submission_unconfirmed") {
             // It is there, or may be: the hook must not give it a second time.
@@ -920,6 +958,9 @@ pub(crate) fn ask_queued(at: &Look, dream: &Dream) -> anyhow::Result<Result<Stat
 }
 
 fn ask_way(at: &Look, dream: &Dream, queued: bool) -> anyhow::Result<Result<State, &'static str>> {
+    if !current_goal_dream(at, dream) {
+        return Ok(Err("The goal revision is no longer current"));
+    }
     let Look {
         db,
         room,
@@ -972,6 +1013,9 @@ pub(crate) fn draft(
     dream: &Dream,
     fill: impl FnOnce() -> Option<bool>,
 ) -> anyhow::Result<State> {
+    if !current_goal_dream(at, dream) {
+        return Ok(State::Expired);
+    }
     let Look {
         db,
         room,
@@ -1216,6 +1260,7 @@ fn item(peer: &SessionRecord, room: &str, dream: &Dream, ttl: f64, now: f64) -> 
         data: json!({
             "duck_review": true,
             "dream_id": dream.id,
+            "goal_ref": dream.goal_ref,
             "task": TASK,
             "untrusted_dream": {
                 "question": question,

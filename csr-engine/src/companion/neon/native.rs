@@ -6,6 +6,7 @@ use crate::companion::{agy, paths, private};
 pub(super) fn lane(sid: &str) -> Option<Lane> {
     match paths::vendor_session(sid)?.0 {
         Provider::Codex => Some(Lane::CodexSol),
+        Provider::Pi => None,
         Provider::Agy => Some(Lane::Neon),
         Provider::Claude => None,
     }
@@ -142,6 +143,14 @@ pub(crate) fn spawn_turn_end(provider: Provider, id: &str, cwd: &str) -> anyhow:
         return Ok(());
     }
     let mut command = Command::new(std::env::current_exe()?);
+    for key in [
+        "HERDR_PANE_ID",
+        "HERDR_SOCKET_PATH",
+        "HERDR_TAB_ID",
+        "HERDR_WORKSPACE_ID",
+    ] {
+        command.env_remove(key);
+    }
     command
         .args([
             "companion",

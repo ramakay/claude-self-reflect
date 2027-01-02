@@ -107,6 +107,11 @@ pub(in crate::bridge) fn facts_with_lookup(
     match origin.provider {
         Provider::Claude => claude_facts(keep, &origin.session, lookup),
         Provider::Codex => codex_facts(keep, db, origin, lookup),
+        Provider::Pi => ModelFacts {
+            model: None,
+            effort: None,
+            source: "Pi receiver only",
+        },
         Provider::Agy => agy_facts(db, origin, run_model),
     }
 }

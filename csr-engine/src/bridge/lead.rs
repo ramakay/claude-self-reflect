@@ -1901,7 +1901,7 @@ pub(crate) fn ended(keep: &Path, room: &str, sid: &str) -> Result<()> {
         } else {
             match state.lead.provider {
                 Provider::Claude => store::Mode::Interactive,
-                Provider::Codex | Provider::Agy => store::Mode::Headless,
+                Provider::Codex | Provider::Agy | Provider::Pi => store::Mode::Headless,
             }
         });
     state.ended = true;

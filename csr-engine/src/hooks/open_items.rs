@@ -58,14 +58,21 @@ pub(crate) fn summary_from_transcript(path: &Path) -> Option<String> {
     let rows: Vec<serde_json::Value> = text
         .lines()
         .skip(usize::from(start > 0))
-        .filter(|line| line.contains("\"isCompactSummary\":true") || line.contains("\"assistant\""))
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .collect();
     let at = rows
         .iter()
         .rposition(|row| row["isCompactSummary"].as_bool() == Some(true))?;
-    // An assistant turn after the summary may have closed what it left pending.
-    if rows[at + 1..].iter().any(|row| row["type"] == "assistant") {
+    // A newer typed directive or assistant reply may have closed or replaced
+    // what the compact summary left pending. Neither can be a new open item.
+    if rows[at + 1..].iter().any(|row| {
+        row["type"] == "assistant"
+            || (row["type"] == "user"
+                && row["isMeta"] != true
+                && row["isSidechain"] != true
+                && row["promptSource"] != "system"
+                && crate::extraction::provenance::extractable(&row_text(row)).is_some())
+    }) {
         return None;
     }
     Some(row_text(&rows[at])).filter(|text| !text.trim().is_empty())
@@ -95,8 +102,10 @@ pub(crate) fn items(summary: &str) -> Vec<String> {
         Some(at) if at == 0 || summary[..at].ends_with('\n') => &summary[..at],
         _ => summary,
     };
+    let own = crate::extraction::provenance::strip_host_memory(own);
+    let own = crate::import::contamination::strip_hits(&own);
     let mut out: Vec<String> = Vec::new();
-    for (head, _nested) in crate::companion::lost::summary_items(own) {
+    for (head, _nested) in crate::companion::lost::summary_items(&own) {
         let line = head.split_whitespace().collect::<Vec<_>>().join(" ");
         if line.chars().count() < 8
             || crate::import::contamination::has_csr_text(&line)

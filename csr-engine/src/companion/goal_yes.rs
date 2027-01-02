@@ -5,10 +5,7 @@
 //! the row says why.
 use super::pane::Pane;
 use crate::bridge::{
-    goals::{
-        derive::charter,
-        store::{Feedback, Goal},
-    },
+    goals::store::{Feedback, Goal},
     scope,
     store::{default_path, BridgeStore},
 };
@@ -217,11 +214,14 @@ fn write(job: &Job) -> Result<Goal> {
     let until = Instant::now() + Duration::from_secs(2);
     let room = scope::resolve_room_in(&job.keep, &job.root, until).map(|r| r.0);
     ensure!(
-        room.as_deref() == Some(job.room.as_str())
-            && charter::selected_scope(&job.keep, &job.room) == job.scope,
+        room.as_deref() == Some(job.room.as_str()),
         "This folder has other goals now."
     );
     let store = BridgeStore::open_with_busy(&default_path(&job.keep), BUSY)?;
+    ensure!(
+        store.selected_goal_scope(&job.room)? == job.scope,
+        "This folder has other goals now."
+    );
     let answer = job.answer;
     let at = (job.id, job.revision);
     let holds = |goal: &Goal| answer.holds(goal);

@@ -416,6 +416,7 @@ pub(super) fn load_room_context(
                 .unwrap_or(match provider {
                     Provider::Claude => "Claude",
                     Provider::Codex => "Codex",
+                    Provider::Pi => "Pi",
                     Provider::Agy => "Antigravity",
                 });
             let words = if let Some(c) = choice.filter(|c| c.model.is_some()) {

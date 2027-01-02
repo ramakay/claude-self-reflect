@@ -333,6 +333,7 @@ pub fn fallback_name(provider: Provider, session: &str) -> String {
     let (word, id) = match provider {
         Provider::Claude => ("claude", short4(session)),
         Provider::Codex => ("codex", tail4(session)),
+        Provider::Pi => ("pi", short4(session)),
         Provider::Agy => ("agy", short4(session)),
     };
     format!("{word}-{id}")
@@ -683,6 +684,7 @@ pub fn name_of(
     let found = match provider {
         Provider::Claude => release_claude_name(claude_registry_name(home, session), titles),
         Provider::Codex => codex_thread_name(home, session).map(|n| (n, "thread_name")),
+        Provider::Pi => None,
         Provider::Agy => agy_title(home, session),
     };
     name_with_fallback(home, provider, session, found)
@@ -1344,6 +1346,7 @@ fn roster_with_runs(
                     .map(|(_, p)| p.clamp(0., 100.).round() as u32),
                 None,
             ),
+            Provider::Pi => (None, None),
             Provider::Agy => (None, None),
         };
         Facts {

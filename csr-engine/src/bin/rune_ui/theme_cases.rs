@@ -354,7 +354,22 @@ fn bento_home_reaches_team_reviews_usage_and_full_pane(name: &str, flow: &str, l
                 .unwrap()
                 .rect;
             assert!(x >= 0. && x + w <= width, "{key} {:?}", [x, y, w, h]);
-            if y + h >= dock[1] && matches!(key, "open-2" | "open-3") {
+            if y + h >= dock[1]
+                && key == "open-1"
+                && std::env::var("CSR_RUNE_HOME").ok().as_deref() == Some("edition")
+            {
+                for child in ["helpful", "thought_of_it", "not_relevant", "ask_claude"] {
+                    let [_, child_y, _, child_h] = all
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(child))
+                        .unwrap()
+                        .rect;
+                    assert!(
+                        child_y + child_h <= dock[1],
+                        "{child} is below the Home dock"
+                    );
+                }
+            } else if y + h >= dock[1] && matches!(key, "open-0" | "open-2" | "open-3") {
                 reach_home_card(&mut rt, key, width);
                 rt.wheel_xy(width / 2., H / 2., 0., H);
                 settle(&mut rt);
@@ -411,6 +426,10 @@ fn bento_home_reaches_team_reviews_usage_and_full_pane(name: &str, flow: &str, l
                 assert!(choice[0] >= home[0] && choice[0] + choice[2] <= home[0] + home[2]);
                 assert!(choice[1] >= home[1] && choice[1] + choice[3] <= home[1] + home[3]);
                 assert!(choice[3] >= 40.);
+                assert!(
+                    choice[1] + choice[3] <= dock[1],
+                    "{key} is below the Home dock"
+                );
                 assert_eq!(
                     rt.elements()
                         .iter()
@@ -435,10 +454,17 @@ fn bento_home_reaches_team_reviews_usage_and_full_pane(name: &str, flow: &str, l
             assert!(bounds(&rt, "verdict-loop")[2] >= 110.);
             let first = bounds(&rt, "bridge-field");
             let duck = bounds(&rt, "open-rsi");
-            // Side by side in this look: the goals and the dream, and the Duck under them.
-            for second in [bounds(&rt, "open-0"), bounds(&rt, "open-1")] {
-                assert!(first[1] + first[3] <= second[1] && second[1] + second[3] <= duck[1]);
+            let dream = bounds(&rt, "open-1");
+            // Goals and Dream follow Bridge; Duck stays nested in Dream's shared card.
+            for second in [bounds(&rt, "open-0"), dream] {
+                assert!(first[1] + first[3] <= second[1]);
             }
+            assert!(duck[0] >= dream[0] && duck[0] + duck[2] <= dream[0] + dream[2]);
+            assert!(duck[1] >= dream[1] && duck[1] + duck[3] <= dream[1] + dream[3]);
+            assert!(
+                duck[1] + duck[3] <= dock[1],
+                "Duck section is below the Home dock"
+            );
             let prior_snapshot = std::env::var_os("CSR_RUNE_SNAPSHOT");
             std::env::set_var("CSR_RUNE_SNAPSHOT", "1");
             let before_dream_choice = std::fs::read(&dream_log).unwrap();

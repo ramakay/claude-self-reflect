@@ -195,6 +195,13 @@ fn repository(dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Recipient scope for a receipt. A project label alone is not a workspace
+/// identity; use the verified git common directory or the actual folder.
+pub(crate) fn receipt_scope(cwd: &Path) -> Option<PathBuf> {
+    let cwd = cwd.canonicalize().ok()?;
+    Some(repository(&cwd).unwrap_or(cwd))
+}
+
 /// `path` without its links, also when the folder itself is gone: a removed worktree or
 /// subfolder still lies in the repository that holds the place.
 fn real_place(path: &Path) -> Option<PathBuf> {

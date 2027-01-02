@@ -713,7 +713,11 @@ fn derived_goals_switch_sources() {
     r.frame(0.);
     let check = |s: &State, title: &str| {
         let (goals, _, open) = s.pane.native_goals();
-        assert!(!open);
+        assert!(
+            !open,
+            "goal sheet remained open before {title}; room={:?}",
+            s.pane.native_goal_room()
+        );
         assert_eq!(goals.unwrap().len(), 1, "expected {title}");
         assert_eq!(goals.unwrap()[0].title, title);
         assert!(!s.pane.editing_goal());
@@ -724,20 +728,16 @@ fn derived_goals_switch_sources() {
     r.state.key("down");
     r.state.key("enter");
     assert!(r.state.pane.editing_goal());
-    let selection = p.keep.join("goal-releases");
-    fs::create_dir_all(&selection).unwrap();
-    fs::write(
-        selection.join(blake3::hash(a.as_bytes()).to_hex().as_str()),
-        "2.0.0",
-    )
-    .unwrap();
+    csr_engine::bridge::goals::derive::charter::select(&db, &p.keep, &a, &parent, "2.0.0").unwrap();
     r.state.key("enter");
+    r.frame(0.);
     check(&r.state, "Next release");
     assert!(!r.state.lines.join(" ").contains("Old goal"));
     r.state.key("G");
     r.state.key("enter");
     fs::write(&rooms, child.to_str().unwrap()).unwrap();
     r.state.key("enter");
+    r.frame(0.);
     check(&r.state, "Other room");
     assert!(!r.state.lines.join(" ").contains("Next release"));
     r.state.key("G");

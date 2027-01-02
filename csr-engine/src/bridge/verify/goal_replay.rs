@@ -1,7 +1,7 @@
 use super::{builder, gates, Config, Recipe};
 use crate::bridge::{
     goals::{
-        derive::charter::{selected_scope, RETRIEVAL_CHECK, SIZE_CHECK},
+        derive::charter::{RETRIEVAL_CHECK, SIZE_CHECK},
         measurement::{Observation, Replay, MARKER, PRODUCER},
     },
     scope,
@@ -34,13 +34,12 @@ impl Targets {
         else {
             return Ok(None);
         };
-        let scope = selected_scope(keep, &room);
+        let db = BridgeStore::open_read_only(&path)?;
+        let (scope, goals, _) = db.selected_goals(&room, crate::bridge::store::now_secs())?;
         if scope != "release-10.1.6" {
             return Ok(None);
         }
-        let db = BridgeStore::open_read_only(&path)?;
-        let goals = db
-            .goals(&room, &scope, false)?
+        let goals = goals
             .into_iter()
             .filter(|g| matches!(g.criterion.as_str(), RETRIEVAL_CHECK | SIZE_CHECK))
             .map(|g| (g.id, g.check_rev, g.criterion))

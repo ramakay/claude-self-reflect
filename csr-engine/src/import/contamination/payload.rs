@@ -128,7 +128,12 @@ pub fn is_csr_tool_payload(text: &str) -> bool {
             return true;
         }
     }
-    is_why_result(text) || is_bare_csr_call(text)
+    is_why_result(text)
+        || is_bare_csr_call(text)
+        || (text.starts_with(crate::extraction::provenance::HOST_MEMORY_SENTINEL)
+            && crate::extraction::provenance::strip_host_memory(text)
+                .trim()
+                .is_empty())
 }
 
 // The only two notes the emitter may add under the results list.

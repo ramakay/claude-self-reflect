@@ -102,6 +102,7 @@ fn group_of(run: &Run) -> Option<&'static str> {
         return Some(super::capacity::API_GROUP);
     }
     match run.provider {
+        Provider::Pi => None,
         Provider::Agy => budget::agy_group(&run.model),
         Provider::Claude => Some("Claude"),
         Provider::Codex => Some("Codex"),

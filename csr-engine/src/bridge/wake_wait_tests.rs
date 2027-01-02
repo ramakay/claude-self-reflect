@@ -868,3 +868,109 @@ fn exact_rewake_wrappers_preserve_machine_attribution_for_both_pointers() {
         assert!(saw);
     }
 }
+
+fn agy_rig() -> Rig {
+    let r = Rig::for_provider(Provider::Agy);
+    scope::set_enabled(&r.keep, true, "test", &[Provider::Agy, Provider::Codex]).unwrap();
+    r
+}
+
+#[test]
+fn agy_no_herdr_native_wait_returns_only_one_id_never_acks() {
+    let r = agy_rig();
+    let sid = &r.target.session;
+    let (waiter, immediate) = agy::begin(&r.keep, &r.db, sid, &r.room, r.agent).unwrap();
+    assert!(immediate.is_none());
+    assert!(agy::begin(&r.keep, &r.db, sid, &r.room, r.agent).is_err());
+    let now = store::now_secs();
+    let sent = r.send(ItemKind::Ask, "agy-plain-terminal", now, true);
+    std::thread::scope(|tasks| {
+        let receiver = tasks.spawn(|| {
+            let db = BridgeStore::open_for_hook(&store::default_path(&r.keep)).unwrap();
+            agy::wait(
+                &waiter,
+                &db,
+                sid,
+                &r.room,
+                r.agent,
+                Instant::now() + Duration::from_secs(4),
+            )
+        });
+        let status =
+            super::super::native_wake::publish_wake(&r.keep, &r.db, &sent, None, &TestHerdr, now);
+        assert_eq!(status, Some("agy_wait_taken"));
+        assert_eq!(
+            receiver.join().unwrap().as_deref(),
+            Some(herdr_wake::pointer(&sent).as_str())
+        );
+    });
+    assert!(r.db.has_pending_addressed(sid, store::now_secs()).unwrap());
+    assert_ne!(
+        super::super::native_wake::publish_wake(
+            &r.keep,
+            &r.db,
+            &sent,
+            None,
+            &TestHerdr,
+            store::now_secs()
+        ),
+        Some("agy_wait_taken")
+    );
+    let (fresh, gap) = agy::begin(&r.keep, &r.db, sid, &r.room, r.agent).unwrap();
+    assert!(gap.is_none());
+    assert!(agy::wait(&fresh, &r.db, sid, &r.room, r.agent, Instant::now()).is_none());
+}
+
+#[test]
+fn agy_wait_rejects_ambiguous_or_reused_host_and_respects_no_wake() {
+    let r = agy_rig();
+    let sid = &r.target.session;
+    assert!(agy::begin(&r.keep, &r.db, sid, "other", r.agent).is_err());
+    assert!(agy::begin(&r.keep, &r.db, sid, &r.room, (r.agent.0, r.agent.1 + 1)).is_err());
+    r.send(ItemKind::Ask, "quiet", store::now_secs(), false);
+    let ask = r.send(ItemKind::Task, "raced", store::now_secs(), true);
+    let (waiter, pointer) = agy::begin(&r.keep, &r.db, sid, &r.room, r.agent).unwrap();
+    assert_eq!(pointer, Some(herdr_wake::pointer(&ask)));
+    drop(waiter);
+    let (next, pointer) = agy::begin(&r.keep, &r.db, sid, &r.room, r.agent).unwrap();
+    assert!(pointer.is_none());
+    let mut other = r.target.clone();
+    other.session = "other-agy".into();
+    explicit_join(&r.db, &r.room, &other, Some(r.agent), store::now_secs()).unwrap();
+    assert!(agy::wait(
+        &next,
+        &r.db,
+        sid,
+        &r.room,
+        r.agent,
+        Instant::now() + Duration::from_secs(2)
+    )
+    .is_none());
+    drop(next);
+    assert!(agy::begin(&r.keep, &r.db, sid, &r.room, r.agent).is_err());
+}
+
+#[test]
+fn agy_wait_stops_when_disabled_and_does_not_capture_claude() {
+    let r = agy_rig();
+    let sid = &r.target.session;
+    let (waiter, _) = agy::begin(&r.keep, &r.db, sid, &r.room, r.agent).unwrap();
+    let sent = r.send(ItemKind::Ask, "wrong-provider", store::now_secs(), true);
+    assert_eq!(
+        submit(&r.keep, &r.db, &sent, sid, store::now_secs(), true),
+        None
+    );
+    wake_setting::write(&r.keep, false).unwrap();
+    assert!(agy::wait(
+        &waiter,
+        &r.db,
+        sid,
+        &r.room,
+        r.agent,
+        Instant::now() + Duration::from_secs(3)
+    )
+    .is_none());
+    drop(waiter);
+    assert!(agy::begin(&r.keep, &r.db, sid, &r.room, r.agent).is_err());
+    assert!(r.db.has_pending_addressed(sid, store::now_secs()).unwrap());
+}

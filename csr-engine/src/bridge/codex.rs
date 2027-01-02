@@ -1023,7 +1023,22 @@ pub fn handle_hook_stdio(keep: &Path, event: &str, memory_enabled: bool) -> Resu
         return Ok(());
     }
     compact_hook(event, &input);
-    if matches!(event, "pre-compact" | "post-compact") || (!bridge && !memory_enabled) {
+    if event == "post-compact" {
+        // Codex runs these hooks in its shared app-server. HERDR_PANE_ID can name another
+        // attached thread, so refresh only from Herdr's unique native SID match; never report
+        // the inherited pane environment as this thread's identity.
+        if bridge {
+            refresh_codex_binding_after_compact(
+                keep,
+                event,
+                &input,
+                Some(&super::pane_seat::RealHerdr),
+                store::now_secs(),
+            );
+        }
+        return Ok(());
+    }
+    if event == "pre-compact" || (!bridge && !memory_enabled) {
         return Ok(());
     }
     if event == "session-start"
@@ -1216,6 +1231,29 @@ fn try_bind_codex_pane(
             }
             super::pane_seat::bind_codex_session_from_herdr(&db, sid, herdr, now, deadline);
         }
+    }
+}
+
+fn refresh_codex_binding_after_compact(
+    keep: &Path,
+    event: &str,
+    input: &CodexHookInput,
+    herdr: Option<&dyn super::pane_seat::Herdr>,
+    now: f64,
+) {
+    if event != "post-compact"
+        || input.agent_id.is_some()
+        || is_subagent_source(input.source.as_deref())
+        || host::mode(input) != store::Mode::Interactive
+    {
+        return;
+    }
+    if let Some(sid) = input
+        .session_id
+        .as_deref()
+        .filter(|sid| !sid.trim().is_empty())
+    {
+        try_bind_codex_pane(keep, None, sid, input.transcript_path.is_none(), herdr, now);
     }
 }
 

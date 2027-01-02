@@ -26,11 +26,14 @@ pub(super) fn manual_visible(
     conn: &rusqlite::Connection,
     item: &BridgeItem,
     session: &super::SessionRecord,
+    now: f64,
+    history: bool,
 ) -> bool {
-    item.data["manual_queue"] != true || (manual_target(item, session) && conn.query_row(
+    super::super::goals::lifecycle::current_item(conn, item, now, history) &&
+    (item.data["manual_queue"] != true || (manual_target(item, session) && conn.query_row(
         "SELECT pushed_at IS NOT NULL FROM bridge_inbox WHERE recipient=?1 AND item_id=?2",
         params![session.session, item.id], |r| r.get::<_, bool>(0),
-    ).unwrap_or(false))
+    ).unwrap_or(false)))
 }
 
 pub(super) const TARGETED_TO_SESSION_SQL: &str = "(i.to_session = ?1 OR (i.to_session IS NULL AND i.kind = 'decision' AND json_type(i.data, '$.notify_sessions') = 'array' AND EXISTS (SELECT 1 FROM json_each(i.data, '$.notify_sessions') WHERE value = ?1)))";
@@ -133,6 +136,7 @@ pub(super) fn filter_live_context_state(
     }
     Ok(candidates
         .into_iter()
+        .filter(|item| super::super::goals::lifecycle::current_item(conn, item, now, false))
         .filter(|item| {
             if item.kind != ItemKind::ContextState
                 || (item.trust == Trust::Observed && item.data["local_weekly_gate"] == true)
@@ -147,6 +151,14 @@ pub(super) fn filter_live_context_state(
 }
 
 impl BridgeStore {
+    pub(crate) fn current_goal_item(&self, item_id: &str, now: f64) -> bool {
+        self.with_conn(|c| {
+            Ok(super::load_item_by_id(c, item_id)?.is_some_and(|item| {
+                super::super::goals::lifecycle::current_item(c, &item, now, false)
+            }))
+        })
+        .unwrap_or(false)
+    }
     pub(crate) fn addressed_receipt(&self, recipient: &str, item: &str) -> Result<(String, bool)> {
         self.with_conn(|conn| Ok(conn.query_row(
             "SELECT state, pushed_at IS NOT NULL FROM bridge_inbox WHERE recipient=?1 AND item_id=?2",
@@ -496,7 +508,8 @@ impl BridgeStore {
             Ok(candidates
                 .into_iter()
                 // A dream whose line the person must see goes with a prompt only.
-                .find(|item| item.data["with_prompt"] != true && !is_chain_echo_for(item, recipient)))
+                .find(|item| item.data["with_prompt"] != true && !is_chain_echo_for(item, recipient)
+                    && super::super::goals::lifecycle::current_item(conn, item, now, false)))
         })?;
         let Some(item) = item else {
             return Ok(None);

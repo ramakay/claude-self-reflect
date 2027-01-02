@@ -237,20 +237,22 @@ pub(super) fn page(s: &State, w: f32, p: Palette, reduced: bool, page: &EditionP
     let mut root = col()
         .w(w)
         .gap(11.)
-        .child(super::heading(w, p, 8, &page.title, ""));
+        .child(super::heading(w, p, 8, &page.title, "").key("edition-page-heading"));
     if !page.note.is_empty() {
-        root = root.child(super::words(&page.note, typeface::BODY, p.dim));
+        root = root.child(super::words(&page.note, typeface::BODY, p.dim).key("edition-page-note"));
     }
     let bare = page.rows.iter().all(|(head, _)| head.is_empty());
     if bare && !page.rows.is_empty() {
         let mut sheet = super::paper(w, p);
-        for (_, body) in &page.rows {
-            sheet = sheet.child(super::words(body, typeface::BODY, p.fg));
+        for (i, (_, body)) in page.rows.iter().enumerate() {
+            sheet = sheet.child(
+                super::words(body, typeface::BODY, p.fg).key(format!("edition-page-item-{i}")),
+            );
         }
-        root = root.child(sheet);
+        root = root.child(sheet.key("edition-page-body"));
     } else {
-        for (head, body) in &page.rows {
-            let mut sheet = super::paper(w, p);
+        for (i, (head, body)) in page.rows.iter().enumerate() {
+            let mut sheet = super::paper(w, p).key(format!("edition-page-row-{i}"));
             if !head.is_empty() {
                 sheet = sheet.child(super::words(head, typeface::VALUE, p.fg));
             }
@@ -265,6 +267,7 @@ pub(super) fn page(s: &State, w: f32, p: Palette, reduced: bool, page: &EditionP
         let half = (w - 8.) / 2.;
         root = root.child(
             rune::row()
+                .key("edition-page-work-actions")
                 .w(w)
                 .gap(8.)
                 .child(super::action(
@@ -298,14 +301,16 @@ pub(super) fn menu(s: &State, w: f32, p: Palette, reduced: bool) -> El {
     let mut root = col()
         .w(w)
         .gap(11.)
-        .child(super::heading(w, p, 8, "More", ""));
+        .child(super::heading(w, p, 8, "More", "").key("more-menu-heading"));
     for (name, rows) in groups(s) {
         root = root.child(
             styled_label(name, typeface::HEADING, p.fg)
+                .key(format!("more-menu-group-{name}"))
                 .size(w, 22.)
                 .truncate(),
         );
-        let mut sheet = super::row_face(w, ROW * rows.len() as f32, p);
+        let mut sheet =
+            super::row_face(w, ROW * rows.len() as f32, p).key(format!("more-menu-sheet-{name}"));
         for (i, row) in rows.into_iter().enumerate() {
             let y = ROW * i as f32;
             if i > 0 {

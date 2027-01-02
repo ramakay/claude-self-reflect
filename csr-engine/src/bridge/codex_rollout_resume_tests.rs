@@ -1,5 +1,30 @@
 use super::*;
 
+struct CompactIdentityHerdr {
+    socket: PathBuf,
+    inherited_pane: String,
+    agents: Vec<Value>,
+}
+
+impl crate::bridge::pane_seat::Herdr for CompactIdentityHerdr {
+    fn env(&self, name: &str) -> Option<String> {
+        match name {
+            "HERDR_PANE_ID" => Some(self.inherited_pane.clone()),
+            "HERDR_SOCKET_PATH" => Some(self.socket.display().to_string()),
+            _ => None,
+        }
+    }
+
+    fn sockets(&self) -> Vec<PathBuf> {
+        vec![self.socket.clone()]
+    }
+
+    fn run(&self, _socket: &Path, args: &[&str]) -> Option<String> {
+        (args == ["agent", "list"])
+            .then(|| json!({"result":{"agents":self.agents.clone()}}).to_string())
+    }
+}
+
 #[test]
 fn main_rollout_turn_aborted_ends_the_open_turn_without_a_new_prompt() {
     let tmp = tempfile::tempdir().unwrap();
@@ -185,4 +210,87 @@ fn tail_restores_only_a_new_task_for_the_exact_reaped_writer() {
     .unwrap();
     assert_eq!(row().left_at, Some(now + 5.));
     assert_eq!(open_turn().as_deref(), Some("valid"));
+}
+
+#[test]
+fn post_compact_refresh_binds_current_thread_despite_other_inherited_pane() {
+    use crate::bridge::{
+        item::{Origin, Provider},
+        pane_binding,
+        store::{self, explicit_join, BridgeStore},
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let keep = tmp.path().join("keep");
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&repo)
+        .status()
+        .unwrap()
+        .success());
+    let db = BridgeStore::open(&store::default_path(&keep)).unwrap();
+    let (room, worktree) =
+        scope::resolve_room_in(&keep, &repo, Instant::now() + Duration::from_secs(2)).unwrap();
+    let caller_sid = "01a2be52";
+    let other_sid = "01a2c9be";
+    for sid in [caller_sid, other_sid] {
+        explicit_join(
+            &db,
+            &room,
+            &Origin {
+                provider: Provider::Codex,
+                session: sid.into(),
+                worktree: worktree.clone(),
+            },
+            None,
+            100.,
+        )
+        .unwrap();
+    }
+    let rollout = repo.join("rollout-current.jsonl");
+    fs::write(
+        &rollout,
+        format!(
+            "{}\n",
+            json!({"type":"session_meta","payload":{
+                "id": caller_sid, "cwd": repo, "originator": "codex-tui"
+            }})
+        ),
+    )
+    .unwrap();
+    let herdr = CompactIdentityHerdr {
+        socket: tmp.path().join("herdr.sock"),
+        inherited_pane: "w1D:p1".into(),
+        agents: vec![
+            json!({
+                "agent":"codex", "pane_id":"w13:p1", "terminal_id":"term-w13",
+                "cwd":repo, "agent_session":{"agent":"codex","kind":"id",
+                    "source":"herdr:codex","value":caller_sid}
+            }),
+            json!({
+                "agent":"codex", "pane_id":"w1D:p1", "terminal_id":"term-w1D",
+                "cwd":repo, "agent_session":{"agent":"codex","kind":"id",
+                    "source":"herdr:codex","value":other_sid}
+            }),
+        ],
+    };
+    let input = CodexHookInput {
+        session_id: Some(caller_sid.into()),
+        transcript_path: Some(rollout.display().to_string()),
+        cwd: Some(repo.display().to_string()),
+        ..Default::default()
+    };
+
+    refresh_codex_binding_after_compact(&keep, "post-compact", &input, Some(&herdr), 101.);
+
+    let binding = pane_binding::get(&db, caller_sid).unwrap().unwrap();
+    assert_eq!(binding.pane_id, "w13:p1");
+    assert!(pane_binding::get(&db, other_sid).unwrap().is_none());
+    refresh_codex_binding_after_compact(&keep, "pre-compact", &input, Some(&herdr), 102.);
+    assert_eq!(
+        pane_binding::get(&db, caller_sid).unwrap().unwrap(),
+        binding
+    );
 }

@@ -19,9 +19,32 @@ pub(super) fn retain_host_results(
         .map(str::to_owned)
         .collect();
     let local = crate::hooks::host_scope::verified(storage, cwd, &ids);
+    let chunk_ids: Vec<_> = results
+        .iter()
+        .filter(|r| r.source == "chunk")
+        .filter_map(|r| r.memory_id.clone())
+        .collect();
+    let Ok(excluded) = storage.with_connection(|conn| {
+        crate::storage::recap_feeds::automatic_exclusions(conn, &chunk_ids)
+    }) else {
+        results.clear();
+        return;
+    };
     results.retain(|result| {
         let mut sessions = sessions(result).peekable();
-        sessions.peek().is_some() && sessions.all(|sid| local.contains(sid))
+        sessions.peek().is_some()
+            && sessions.all(|sid| local.contains(sid))
+            && result
+                .memory_id
+                .as_ref()
+                .is_some_and(|id| !excluded.contains(id))
+            && (result.source == "chunk"
+                || !result.tags.iter().any(|tag| {
+                    matches!(
+                        tag.as_str(),
+                        "session_story" | "session_episode" | "narrative_extracted_v3"
+                    )
+                }))
     });
 }
 
