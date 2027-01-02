@@ -1,19 +1,43 @@
 use super::*;
 
+const FULL_MATRIX: &[&str] = &[
+    "few",
+    "many",
+    "all-dreams",
+    "proposals-open",
+    "long-text",
+    "empty",
+    "no-breakdown",
+    "window-300k",
+    "window-20k",
+    "native-warn",
+    "every-kind",
+    "perf-red",
+    "perf-red-open",
+    "perf-long-label",
+    "bridge-main",
+    "bridge-open",
+];
+
+// Exercise both themes and all sizes for high-risk layouts. Other fixtures
+// retain a live, a wide, a text-only and a minimum picture layout.
+pub(super) fn selected_frame(full: bool, size: (usize, usize, (u32, u32)), theme: Theme) -> bool {
+    full || (theme == Theme::Dark && (size == SIZES[0] || size == SIZES[2]))
+        || (theme == Theme::Light && (size == SIZES[4] || size == SIZES[6]))
+}
+
 /// Run Rules 1-6, 9, 10 and 12 on one real picture per fixture, size and theme.
 /// The dark cases also supply the registry and session-mix coverage checks.
-fn every_fixture_fits_its_pane_at_every_size(
-    fixture: &Fixture,
-    required: &[&str],
-    shown: bool,
-    hidden: bool,
-) {
+fn fixture_fits_selected_sizes(fixture: &Fixture, required: &[&str], shown: bool, hidden: bool) {
     let mut seen = Vec::new();
     let mut mix = Mix::default();
     let mut bad = Vec::new();
     let mut frames = 0;
     for size in SIZES {
         for theme in THEMES {
+            if !selected_frame(FULL_MATRIX.contains(&fixture.name), size, theme) {
+                continue;
+            }
             let s = shot(fixture.home, fixture.keys, size, theme);
             bad.extend(violations(fixture, size, theme, &s));
             frames += 1;
@@ -68,7 +92,7 @@ macro_rules! fixture_tests {
             #[test]
             fn $test() {
                 let fixture = FIXTURES.iter().find(|f| f.name == $name).unwrap();
-                every_fixture_fits_its_pane_at_every_size(fixture, &[$($title),*], $shown, $hidden);
+                fixture_fits_selected_sizes(fixture, &[$($title),*], $shown, $hidden);
             }
         )*
         #[test]

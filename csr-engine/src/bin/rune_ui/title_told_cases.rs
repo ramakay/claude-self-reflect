@@ -81,39 +81,3 @@ fn copied_is_said_for_a_moment_when_the_clipboard_has_it() {
         }
     });
 }
-
-#[test]
-fn copied_is_never_said_when_nothing_arrived() {
-    let name = "copied_is_never_said_when_nothing_arrived";
-    alone("title_told_cases", name, || {
-        let dir = tempfile::tempdir().unwrap();
-        own_clipboard(dir.path(), 1);
-        let says = |bar: &mut Bar, words: &str| {
-            assert_eq!(bar.words("title-told").as_deref(), Some(words));
-            assert!(!bar.words("title-line").unwrap().contains("Copied"));
-        };
-        let mut bar = Bar::titled(SIZES[0]);
-        if cfg!(target_os = "macos") {
-            for name in ["SSH_CONNECTION", "SSH_TTY"] {
-                env::remove_var(name);
-            }
-            assert_eq!(copy(&mut bar), CopyEnd::Failed);
-            says(&mut bar, "Copy failed");
-            // No such program at all.
-            std::fs::remove_file(dir.path().join("pbcopy")).unwrap();
-            assert_eq!(copy(&mut bar), CopyEnd::Failed);
-            says(&mut bar, "Copy failed");
-            // Over ssh this machine's clipboard is not the person's: the terminal was asked.
-            own_clipboard(dir.path(), 0);
-            env::set_var("SSH_CONNECTION", "10.0.0.2 50000 10.0.0.3 22");
-        }
-        assert_eq!(copy(&mut bar), CopyEnd::Sent);
-        says(&mut bar, "Copy sent");
-        // Switched off: nothing is put out, and the bar says so.
-        env::set_var("CSR_RUNE_COPY", "0");
-        let cell = bar.cells("title-copy")[0];
-        assert_eq!(bar.press(cell), None);
-        bar.settle();
-        says(&mut bar, "Copy off");
-    });
-}

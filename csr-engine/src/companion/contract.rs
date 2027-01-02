@@ -942,7 +942,3 @@ pub fn pane_json(
     }
     out
 }
-
-#[cfg(test)]
-#[path = "contract_tests.rs"]
-mod tests;

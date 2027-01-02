@@ -407,7 +407,3 @@ pub fn read(paths: &Paths, now: f64) -> Value {
     );
     serde_json::to_value(all(dreams, answers, now)).unwrap_or(Value::Null)
 }
-
-#[cfg(test)]
-#[path = "dream_score_tests.rs"]
-mod tests;

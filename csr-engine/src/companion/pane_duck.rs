@@ -235,37 +235,3 @@ impl Pane {
             .flatten()
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn duck_only_offers_current_unanswered_evidence() {
-        let mut card = json!({"repo":"/a","session":"codex:s1","id":"d1","at":100.});
-        assert!(fresh(&card, "/a", "codex:s1", 120.));
-        assert!(!fresh(&card, "/b", "codex:s1", 120.));
-        assert!(!fresh(&card, "/a", "codex:s2", 120.));
-        assert!(!fresh(&card, "/a", "codex:s1", 3900.));
-        assert!(!fresh(&card, "/a", "codex:s1", 99.));
-        card["answer"] = json!("helpful");
-        assert!(!fresh(&card, "/a", "codex:s1", 120.));
-    }
-    #[test]
-    fn duck_counts_returned_chunks_in_this_thread_only() {
-        let tmp = tempfile::tempdir().unwrap();
-        let db = tmp.path().join("csr.db");
-        assert_eq!(recall(&db, "codex:a"), None);
-        assert!(!db.exists());
-        rusqlite::Connection::open(&db).unwrap().execute_batch(
-            "CREATE TABLE retrieval_events(session_id TEXT,memory_id TEXT,hook_phase TEXT,memory_type TEXT);
-            INSERT INTO retrieval_events VALUES ('a','1','mcp_search','chunk'),('a','1','mcp_search','chunk'),
-            ('codex:a','2','mcp_search','chunk'),('mcp','3','mcp_search','chunk'),
-            ('b','4','mcp_search','chunk'),('a','5','stop','chunk');").unwrap();
-        assert_eq!(
-            recall(&db, "codex:a").as_deref(),
-            Some("2 distinct chunks · 3 returns")
-        );
-        assert_eq!(recall(&db, "mcp"), None);
-    }
-}

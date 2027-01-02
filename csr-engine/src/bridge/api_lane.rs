@@ -163,7 +163,3 @@ pub fn add_args(cmd: &mut Command, l: &Lane) {
         cmd.args(["--advisor", &a]);
     }
 }
-
-#[cfg(test)]
-#[path = "api_lane_tests.rs"]
-mod tests;

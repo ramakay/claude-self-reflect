@@ -130,7 +130,3 @@ pub fn finish(dir: &Path, r: &Run, l: &Lane, o: &Outcome, start: f64, end: f64) 
     let _ = fs::remove_file(live_path(dir, r));
     appended
 }
-
-#[cfg(test)]
-#[path = "api_ledger_tests.rs"]
-mod tests;

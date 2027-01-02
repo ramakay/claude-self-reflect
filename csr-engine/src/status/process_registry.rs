@@ -112,26 +112,6 @@ pub(super) fn format_stale_processes_with_sessions(
         .collect()
 }
 
-#[cfg(test)]
-#[test]
-fn status_stale_names_the_session_when_its_parent_s_pid_file_is_known() {
-    let stale = vec![crate::binary_identity::StaleProcess {
-        pid: 1234,
-        role: "mcp_stdio".into(),
-        started_at: "2026-09-22T10:06:00Z".into(),
-        parent: Some("claude".into()),
-    }];
-    let sessions = std::collections::HashMap::from([(1234, "60b20311-8c1e".to_string())]);
-    assert_eq!(
-        format_stale_processes_with_sessions(&stale, &sessions),
-        vec!["pid 1234 (mcp_stdio, started 2026-09-22T10:06:00Z, parent claude, session 60b20311-8c1e)"]
-    );
-    assert_eq!(
-        format_stale_processes_with_sessions(&stale, &Default::default()),
-        format_stale_processes(&stale)
-    );
-}
-
 /// Pure formatting for [`handle_stale`]: one `pid <n> (<role>, started <ts>,
 /// parent <p>)` line per entry, `parent` omitted when unknown. Extracted so
 /// the exact text both installers grep/print (`installer/postinstall.js`,

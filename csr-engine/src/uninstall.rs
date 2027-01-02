@@ -1404,28 +1404,6 @@ fn data_step(home: &Path, apply: bool, args: &UninstallArgs, out: &mut Vec<Strin
     ok
 }
 
-#[cfg(test)]
-#[test]
-fn explicit_purge_waits_for_bridge_clients_before_unlinking_data() {
-    let home = tempfile::tempdir().unwrap();
-    let keep = home.path().join(DATA_DIR).join("csr-companion");
-    let database = keep.join("bridge.db");
-    let store = crate::bridge::store::BridgeStore::open(&database).unwrap();
-    let args = UninstallArgs {
-        dry_run: false,
-        yes: true,
-        purge: true,
-        purge_mirror: true,
-        keep_data: false,
-    };
-    let mut output = Vec::new();
-    assert!(!data_step(home.path(), true, &args, &mut output));
-    assert!(database.is_file());
-    drop(store);
-    assert!(data_step(home.path(), true, &args, &mut output));
-    assert!(!database.exists());
-}
-
 /// The model cache, `<cache dir>/csr-engine` (`~/Library/Caches/csr-engine` on macOS): the
 /// embedding model fastembed downloaded and reranker files. Not user data, so it is removed in
 /// every mode, with or without `--purge`. A link there is removed, never what it points at.

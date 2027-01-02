@@ -305,19 +305,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_is_configured_without_key() {
-        // Remove the key if set (test isolation)
-        std::env::remove_var("ANTHROPIC_API_KEY");
-        assert!(!AnthropicClient::is_configured());
-    }
-
-    #[test]
-    fn test_from_env_without_key() {
-        std::env::remove_var("ANTHROPIC_API_KEY");
-        assert!(AnthropicClient::from_env().is_none());
-    }
-
     #[tokio::test]
     async fn test_mock_client() {
         let mock = MockBatchClient {

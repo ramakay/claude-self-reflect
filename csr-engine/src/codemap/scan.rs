@@ -168,15 +168,6 @@ impl FileStat {
     }
 }
 
-#[cfg(test)]
-pub(super) fn test_stat(secs: u32, nsecs: u32, size: u64) -> FileStat {
-    FileStat {
-        size,
-        mtime_secs: secs,
-        mtime_nsecs: nsecs,
-    }
-}
-
 /// Stat of a regular file (symlinks and directories are `None`).
 fn stat_regular(abs: &Path) -> Option<FileStat> {
     use std::os::unix::fs::MetadataExt;
@@ -1459,20 +1450,8 @@ pub(super) mod test_hooks {
         LSTATS.with(|l| l.borrow_mut().push(path.to_path_buf()));
     }
 
-    pub(crate) fn take_lstats() -> Vec<std::path::PathBuf> {
-        LSTATS.with(|l| std::mem::take(&mut *l.borrow_mut()))
-    }
-
     pub(super) fn record_walk(files: usize, visited: usize, stopped: bool) {
         LAST_WALK.with(|w| w.set(Some((files, visited, stopped))));
-    }
-
-    pub(crate) fn last_walk() -> Option<(usize, usize, bool)> {
-        LAST_WALK.with(Cell::get)
-    }
-
-    pub(crate) fn set_after_collect(hook: impl Fn() + 'static) {
-        AFTER_COLLECT.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
     }
 
     pub(super) fn after_collect() {

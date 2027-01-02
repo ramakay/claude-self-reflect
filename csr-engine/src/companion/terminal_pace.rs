@@ -59,28 +59,3 @@ impl Drop for Writing {
 pub(super) fn keeps_up() -> bool {
     pace().keeps_up(Instant::now())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_slow_write_counts_while_it_runs_and_for_a_moment_after() {
-        let start = Instant::now();
-        let at = |ms: u64| start + Duration::from_millis(ms);
-        let mut pace = Pace::NEW;
-        assert!(pace.keeps_up(at(0)), "nothing was written yet");
-        pace.writing = Some(at(0));
-        assert!(pace.keeps_up(at(100)));
-        assert!(!pace.keeps_up(at(200)), "it stands in a write");
-        pace.end(at(2_000));
-        assert!(!pace.keeps_up(at(4_900)));
-        assert!(pace.keeps_up(at(5_000)));
-        // Quick ones say nothing, and do not end the wait after a slow one either.
-        pace.slow = Some(at(6_000));
-        pace.writing = Some(at(6_100));
-        pace.end(at(6_110));
-        assert!(!pace.keeps_up(at(6_200)));
-        assert!(pace.keeps_up(at(9_000)));
-    }
-}

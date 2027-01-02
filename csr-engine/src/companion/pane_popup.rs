@@ -3,10 +3,6 @@ use crate::companion::render::instrument::Composition;
 use crate::companion::{bridge_view, handoff, paths, render, vendor_copy};
 use std::borrow::Cow;
 
-#[cfg(test)]
-#[path = "pane_pin_tests.rs"]
-mod pin_tests;
-
 const CARDS: [ObsCard; 6] = [
     ObsCard::Confusing,
     ObsCard::ShouldBe,

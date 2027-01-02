@@ -111,8 +111,6 @@ pub(crate) fn count(conn: &Connection, sql: &str) -> i64 {
 pub(crate) struct MapFixture {
     pub fx: Fx,
     pub main: PathBuf,
-    pub same: PathBuf,
-    pub diff: PathBuf,
 }
 
 pub(crate) fn map_fixture() -> MapFixture {
@@ -131,19 +129,14 @@ pub(crate) fn map_fixture() -> MapFixture {
         );
     }
     fx.commit_all(&main, "init");
-    let same = fx.add_worktree(&main, &fx.root.join("mapfx-same"), "same");
+    fx.add_worktree(&main, &fx.root.join("mapfx-same"), "same");
     let diff = fx.add_worktree(&main, &fx.root.join("mapfx-diff"), "diff");
     write(
         &diff,
         "src/radio.py",
         &py(&["alpha_one", "beta_two", "delta_four"]),
     );
-    MapFixture {
-        fx,
-        main,
-        same,
-        diff,
-    }
+    MapFixture { fx, main }
 }
 
 /// Scan every view of the repo whose main checkout is `repo` into `conn`.
@@ -157,31 +150,6 @@ pub(crate) fn scan_repo_into(conn: &Connection, fx: &Fx, repo: &Path) {
         },
     )
     .unwrap();
-}
-
-/// Makes a directory unreadable (mode 000) until dropped, so a test proves a
-/// protected folder was not opened: any read of it fails loudly. The mode is
-/// restored on drop so tempdir cleanup works.
-pub(crate) struct Locked {
-    path: PathBuf,
-}
-
-impl Locked {
-    pub fn new(path: &Path) -> Self {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::create_dir_all(path).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        Self {
-            path: path.to_path_buf(),
-        }
-    }
-}
-
-impl Drop for Locked {
-    fn drop(&mut self) {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o755));
-    }
 }
 
 /// A Python source defining the given functions.

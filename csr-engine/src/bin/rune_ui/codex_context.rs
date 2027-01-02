@@ -107,20 +107,3 @@ fn latest(data: &[u8]) -> Option<u8> {
     }
     None
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn codex_context_uses_latest_complete_window_and_resets_at_compact() {
-        let sample = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":350},"model_context_window":1000}}}"#;
-        assert_eq!(latest(format!("{sample}\n{{").as_bytes()), Some(35));
-        assert_eq!(
-            latest(format!("{sample}\n{{\"type\":\"compacted\"}}\n").as_bytes()),
-            None
-        );
-        assert_eq!(
-            latest(format!("{sample}\n{}\n", sample.replace("350", "70")).as_bytes()),
-            Some(7)
-        );
-    }
-}

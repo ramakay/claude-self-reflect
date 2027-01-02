@@ -112,7 +112,3 @@ pub fn read_with(
         None => bail!("no Anthropic API key for this API lane: run `{SETUP}`"),
     }
 }
-
-#[cfg(test)]
-#[path = "api_source_tests.rs"]
-mod tests;

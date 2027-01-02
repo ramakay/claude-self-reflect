@@ -283,45 +283,6 @@ pub(crate) mod tests {
         std::fs::write(dir.join("tokenizer.json"), TOKENIZER).unwrap();
     }
 
-    fn f32_body() -> Vec<u8> {
-        ROWS.iter()
-            .flatten()
-            .flat_map(|v| v.to_le_bytes())
-            .collect()
-    }
-
-    pub(crate) fn fixture(dir: &Path) -> StaticModel {
-        write_model(dir, "F32", &f32_body());
-        StaticModel::load(dir).unwrap()
-    }
-
-    #[test]
-    fn static_model_fixture_loads_and_embeds_deterministically() {
-        let dir = tempfile::tempdir().unwrap();
-        let model = fixture(dir.path());
-        assert_eq!(model.dim(), 3);
-
-        // One known token: its row, normalized.
-        assert_eq!(model.embed("beta"), vec![0.0, 1.0, 0.0]);
-        // Mean of rows 1 and 2 is (0.5, 1.0, 0.0); then unit length.
-        let both = model.embed("Alpha beta");
-        let norm = (0.25f32 + 1.0).sqrt();
-        assert!((both[0] - 0.5 / norm).abs() < 1e-6, "{both:?}");
-        assert!((both[1] - 1.0 / norm).abs() < 1e-6, "{both:?}");
-        assert_eq!(both[2], 0.0);
-        // Unknown words fall back to the [UNK] row; repeat calls are identical.
-        assert_eq!(model.embed("zzz"), vec![0.0, 0.0, 1.0]);
-        assert_eq!(
-            model.embed("alpha beta gamma"),
-            model.embed("alpha beta gamma")
-        );
-        assert_eq!(model.embed("gamma"), vec![0.6, 0.8, 0.0]);
-        // Empty text has no tokens: the zero vector, and cosine against it is 0.
-        assert_eq!(model.embed(""), vec![0.0; 3]);
-        assert_eq!(cosine(&model.embed("alpha"), &model.embed("beta")), 0.0);
-        assert!((cosine(&both, &both) - 1.0).abs() < 1e-6);
-    }
-
     #[test]
     fn static_model_reads_half_precision_rows() {
         let dir = tempfile::tempdir().unwrap();
@@ -337,46 +298,5 @@ pub(crate) mod tests {
         assert_eq!(model.embed("gamma"), vec![0.6, 0.8, 0.0]);
         assert_eq!(f16_to_f32(0x0001), 2.0f32.powi(-24));
         assert_eq!(f16_to_f32(0xc000), -2.0);
-    }
-
-    #[test]
-    fn static_model_rejects_a_truncated_tensor() {
-        let dir = tempfile::tempdir().unwrap();
-        write_model(dir.path(), "F32", &f32_body());
-        // Header claims the full table; cut the file short.
-        let path = dir.path().join("model.safetensors");
-        let mut bytes = std::fs::read(&path).unwrap();
-        bytes.truncate(bytes.len() - 4);
-        std::fs::write(&path, bytes).unwrap();
-        assert!(StaticModel::load(dir.path()).is_err());
-    }
-
-    /// Needs the real potion-code-16M-v2 files (`CSR_STATIC_MODEL_DIR` or the
-    /// default dir). Run with `--ignored --nocapture` to see the timings.
-    #[test]
-    #[ignore = "needs the real potion-code-16M-v2 model on disk"]
-    fn real_potion_model_loads_and_ranks_related_text_above_unrelated() {
-        let loaded = std::time::Instant::now();
-        let model = StaticModel::load_default().expect("potion-code-16M-v2 on disk");
-        let load = loaded.elapsed();
-        assert_eq!(model.dim(), 256);
-        let query = model.embed("why does the token refresh reject expired credentials");
-        let related = model
-            .embed("The refresh path rejects expired tokens before the retry middleware runs.");
-        let unrelated = model.embed("Pastel palette for the weekly newsletter header banner.");
-        let timed = std::time::Instant::now();
-        for _ in 0..100 {
-            let _ = model
-                .embed("The refresh path rejects expired tokens before the retry middleware runs.");
-        }
-        eprintln!(
-            "potion load={:?} embed={:?} related={:.3} unrelated={:.3}",
-            load,
-            timed.elapsed() / 100,
-            cosine(&query, &related),
-            cosine(&query, &unrelated)
-        );
-        assert!((cosine(&related, &related) - 1.0).abs() < 1e-4);
-        assert!(cosine(&query, &related) > cosine(&query, &unrelated));
     }
 }

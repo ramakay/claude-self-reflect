@@ -6,19 +6,13 @@
 use crate::companion::{
     app::compactor::{
         compact_band,
-        flow::Out,
-        on_press_with,
         outside::{Outside, Redact},
         register_with,
         rules::Running,
     },
     relay::{
         dispatch::{testing::fixture_in, Ctx, Table},
-        host::{
-            fake::{FakeClock, World as FakeWorld},
-            Call, Detached, Host,
-        },
-        manifest,
+        host::{fake::World as FakeWorld, Call, Detached, Host},
         timers::fake::FakeTimers,
     },
 };
@@ -38,27 +32,14 @@ use std::{
 pub const NOW: f64 = 1_791_806_400_000.;
 pub const HOME: &str = "/home/u";
 pub const PLAN_FILE: &str = "/home/u/.claude-self-reflect/csr-companion/compact-plan/sess-1.json";
-pub const MARKER: &str = "/home/u/.claude-self-reflect/csr-companion/compacting/sess-1.json";
-pub const LANDED: &str = "Done. Codex committed 6369e6b on the study branch; the gates are green.";
+
 pub const DREAMER_SAID: &str = "CSR's dreamer asked this while you worked";
 pub const AUTO_KEY: &str = "csr-companion.autoCompact";
 pub const GO_ON: &str = "go on";
 pub const KEEP_GOING: &str = "keep going";
 
-pub fn agent() -> Running {
-    Running::new("subagent", "a427c126", "Explore CapCut draft automation")
-}
-
 pub fn some(text: &str) -> Option<String> {
     Some(text.to_string())
-}
-
-pub fn strings(items: &[&str]) -> Vec<String> {
-    items.iter().map(|item| item.to_string()).collect()
-}
-
-pub fn width(text: &str) -> usize {
-    text.encode_utf16().count()
 }
 
 /// The Stop hook's row for a task, as Claude Code lists it.
@@ -91,40 +72,8 @@ pub fn ask_claude(line: &str, title: &str, text: &str) -> String {
     rows.join("\n")
 }
 
-pub fn forward() -> String {
-    ask_claude(
-        "What if we migrated the queue first?",
-        "Migrate the queue first",
-        "* We must disable retries before migrating.\n* Never run both queues at once.",
-    )
-}
-
-/// Whether every key of `want` is in `actual` with an equal value (`expect.objectContaining`).
-pub fn has(actual: &Value, want: Value) -> bool {
-    let Some(want) = want.as_object() else {
-        return same(actual, &want);
-    };
-    want.iter()
-        .all(|(key, value)| actual.get(key).is_some_and(|got| same(got, value)))
-}
-
-/// Deep equality where numbers compare by value (`17` is `17.0`).
-pub fn same(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
-        }
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| same(v, w)))
-        }
-        _ => a == b,
-    }
-}
-
 // ---------------------------------------------------------------- the world
 
-pub type Said = Arc<dyn Fn(&Value) -> String + Send + Sync>;
 pub type Fails = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 /// What the test's Claude Code and outside do (the TypeScript's `World`, and the setting).
@@ -145,8 +94,6 @@ pub struct Setup {
     /// A hook vetoes the compaction.
     pub skip: Option<&'static str>,
     pub compact_fails: bool,
-    /// What a tool call answers.
-    pub said: Option<Said>,
     /// The engine's private writer fails for these.
     pub private_fails: Option<Fails>,
     /// `rm` takes the file away (it did not in the TypeScript's `world()`).
@@ -169,7 +116,6 @@ impl Setup {
             git: Vec::new(),
             skip: None,
             compact_fails: false,
-            said: None,
             private_fails: None,
             rm_removes: false,
         }
@@ -485,10 +431,6 @@ impl Band {
         let re = regex::Regex::new(pattern).unwrap();
         self.texts.iter().any(|shown| re.is_match(shown))
     }
-
-    pub fn has_button(&self, label: &str) -> bool {
-        self.labels.iter().any(|shown| shown == label)
-    }
 }
 
 #[derive(Clone)]
@@ -498,10 +440,6 @@ pub struct Kit {
     pub out: Arc<FakeOutside>,
     pub host: TestHost,
     pub timers: Arc<FakeTimers>,
-    pub clock: Arc<FakeClock>,
-    said: Option<Said>,
-    /// The marker file as each `session.compact` ran.
-    pub markers: Arc<Mutex<Vec<Option<String>>>>,
     _dir: Arc<tempfile::TempDir>,
 }
 
@@ -510,7 +448,6 @@ impl Kit {
         let fx = fixture_in(FakeWorld::default(), "sess-1");
         fx.clock.set(NOW);
         let host = TestHost::new(&setup);
-        let said = setup.said.clone();
         let headless = setup.headless;
         let out = Arc::new(FakeOutside::new(setup));
         let mut table = Table::new();
@@ -529,15 +466,8 @@ impl Kit {
             out,
             host,
             timers: fx.timers,
-            clock: fx.clock,
-            said,
-            markers: Arc::default(),
             _dir: Arc::new(fx.dir),
         }
-    }
-
-    pub fn auto(ctx: f64) -> Self {
-        Self::new(Setup::auto(ctx))
     }
 
     pub fn set_ctx(&self, ctx: f64) {
@@ -582,33 +512,6 @@ impl Kit {
         result
     }
 
-    /// `$.session.compact(args)` through the hooks that match its trigger, as the engine makes the
-    /// call: the marker's gate around the call itself. A failure is the call's `Err`.
-    pub async fn compact(&self, args: Value) -> Result<Value, String> {
-        let trigger = args["trigger"].as_str().unwrap_or("").to_string();
-        let (host, out, markers) = (self.host.clone(), self.out.clone(), self.markers.clone());
-        let call = args.clone();
-        let inner = async move {
-            locked(&markers).push(out.file(MARKER));
-            match host.call("session.compact", vec![call]).await {
-                Ok(done) => done,
-                Err(error) => json!({ "deny": error.to_string() }),
-            }
-        };
-        let matcher = manifest::find("marker")
-            .and_then(|hook| hook.matcher)
-            .unwrap_or("");
-        let done = if matcher.contains(&format!("'{trigger}'")) {
-            self.gate("marker", args, inner).await
-        } else {
-            inner.await
-        };
-        match done.get("deny").and_then(Value::as_str) {
-            Some(error) => Err(error.to_string()),
-            None => Ok(done),
-        }
-    }
-
     pub async fn submitted(&self, kind: &str, text: &str) {
         self.notify("seen", json!({ "text": text, "origin": { "kind": kind } }))
             .await;
@@ -644,22 +547,6 @@ impl Kit {
             .await;
     }
 
-    /// The end of a subagent's turn.
-    pub async fn turn_of(&self, answer: &str, agent_id: &str) {
-        let done = json!({ "answer": answer, "durationMs": 1000, "isAborted": false,
-            "turnId": "t", "reason": "answer", "agentId": agent_id });
-        self.notify("turn_complete", done).await;
-    }
-
-    /// A tool call, answered with what the test's `said` makes of it.
-    pub async fn tool(&self, e: Value) {
-        let text = self.said.as_ref().map(|said| said(&e)).unwrap_or_default();
-        self.gate("watched", e, async {
-            json!({ "result": text, "text": text })
-        })
-        .await;
-    }
-
     pub async fn edit(&self, e: Value) {
         self.notify("edit", e).await;
     }
@@ -669,12 +556,6 @@ impl Kit {
         let e = json!({ "key": AUTO_KEY, "value": value });
         self.gate("config", e, async { json!({ "value": value }) })
             .await;
-    }
-
-    pub async fn start(&self) {
-        let e = json!({ "cwd": "/repo", "surface": "terminal", "isInteractive": true,
-            "startedAt": 0 });
-        self.notify("start", e).await;
     }
 
     /// The clock moves on, and what falls due runs.
@@ -693,11 +574,6 @@ impl Kit {
         band
     }
 
-    pub async fn press(&self, key: &str) {
-        let out: Out = self.out.clone();
-        on_press_with(&self.cx, &out, key).await.unwrap();
-    }
-
     /// The instructions of each compaction that ran.
     pub fn compacted(&self) -> Vec<Option<String>> {
         let state = self.host.state();
@@ -707,10 +583,6 @@ impl Kit {
 
     pub fn compactions(&self) -> usize {
         self.host.state().compacted.len()
-    }
-
-    pub fn appended(&self) -> Vec<String> {
-        self.host.state().appended.clone()
     }
 
     /// The rows of the dream log of kind `compact`.

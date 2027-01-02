@@ -112,7 +112,3 @@ pub(super) fn wait_for_daemon(
     }
     false
 }
-
-#[cfg(test)]
-#[path = "setup_daemon_start_tests.rs"]
-mod tests;

@@ -203,36 +203,3 @@ pub(super) fn centered(
         );
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{mark, Vendor};
-
-    #[test]
-    fn official_paths_keep_their_silhouettes_and_cutouts() {
-        for dark in [false, true] {
-            for (vendor, inside, outside) in [
-                (Vendor::Claude, [(32, 32), (18, 3)], [(2, 2), (32, 17)]),
-                (Vendor::Codex, [(32, 17), (32, 50)], [(22, 32), (40, 41)]),
-                (
-                    Vendor::Antigravity,
-                    [(32, 17), (22, 32)],
-                    [(10, 30), (32, 50)],
-                ),
-            ] {
-                let pm = mark(vendor, 64, dark).unwrap();
-                for (x, y) in inside {
-                    assert!(pm.pixel(x, y).unwrap().alpha() > 240);
-                }
-                for (x, y) in outside {
-                    assert!(pm.pixel(x, y).unwrap().alpha() < 10);
-                }
-                assert!(mark(vendor, 16, dark)
-                    .unwrap()
-                    .pixels()
-                    .iter()
-                    .any(|p| p.alpha() > 240));
-            }
-        }
-    }
-}

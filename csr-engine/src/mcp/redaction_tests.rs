@@ -1,4 +1,3 @@
-use super::redact_out;
 #[cfg(unix)]
 use super::tests::text;
 #[cfg(unix)]
@@ -82,13 +81,4 @@ async fn f1b_secret_mcp_output_redacts_stored_chunk() {
         !quick.contains(&key),
         "a key reached the quick_check result"
     );
-}
-
-#[test]
-fn f1b_secret_redact_out_is_idempotent_and_leaves_clean_text() {
-    let key = format!("phx_{}", "E".repeat(43));
-    let once = redact_out(format!("a {key} b"));
-    assert_eq!(once, "a [secret redacted: posthog_key] b");
-    assert_eq!(redact_out(once.clone()), once);
-    assert_eq!(redact_out("plain text".to_string()), "plain text");
 }

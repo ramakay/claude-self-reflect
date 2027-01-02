@@ -45,19 +45,6 @@ pub(crate) struct RolloutFile {
     pub mtime: String,
 }
 
-#[cfg(test)]
-#[derive(Debug)]
-pub(crate) struct ParsedRollout {
-    pub conversation_id: String,
-    pub project_name: String,
-    pub timestamp: String,
-    pub messages: Vec<serde_json::Value>,
-    pub schema_misses: usize,
-    pub suppression: CsrSuppressionStats,
-    pub harness_context_stripped: usize,
-    pub is_subagent: bool,
-}
-
 #[derive(Debug, Clone)]
 struct RolloutMetadata {
     parent: Option<String>,
@@ -178,29 +165,6 @@ where
     visit(root, stored_mtime, &mut out, include_archives)?;
     out.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(out)
-}
-
-/// Parse one rollout. `Ok(None)` means it vanished between discovery and open.
-#[cfg(test)]
-pub(crate) fn parse_rollout(path: &Path) -> Result<Option<ParsedRollout>> {
-    let mut messages = Vec::new();
-    let Some((metadata, outcome)) = visit_rollout_messages(path, |message| {
-        messages.push(message);
-        Ok(())
-    })?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(ParsedRollout {
-        conversation_id: metadata.conversation_id,
-        project_name: metadata.project_name,
-        timestamp: metadata.timestamp,
-        messages,
-        schema_misses: outcome.schema_misses,
-        suppression: outcome.suppression,
-        harness_context_stripped: outcome.harness_context_stripped,
-        is_subagent: metadata.is_subagent,
-    }))
 }
 
 pub(super) fn mirror_messages(
@@ -961,43 +925,6 @@ fn rollout_preview(message: &serde_json::Value) -> Option<String> {
         return Some(format!("{}...", &text[..text.floor_char_boundary(200)]));
     }
     (!text.is_empty()).then_some(text)
-}
-
-#[cfg(test)]
-fn rollout_chunks(parsed: &ParsedRollout) -> Vec<ConversationChunk> {
-    let metadata = RolloutMetadata {
-        parent: None,
-        verified: None,
-        conversation_id: parsed.conversation_id.clone(),
-        project_name: parsed.project_name.clone(),
-        timestamp: parsed.timestamp.clone(),
-        summary: parsed
-            .messages
-            .iter()
-            .find(|message| message.get("type").and_then(serde_json::Value::as_str) == Some("user"))
-            .and_then(rollout_preview),
-        is_subagent: parsed.is_subagent,
-    };
-    let mut chunks = Vec::new();
-    let mut next_seq = 0;
-    let mut tool_names = std::collections::HashMap::new();
-    let mut floor = None;
-    for (event_seq, message) in parsed.messages.iter().enumerate() {
-        visit_rollout_message_chunks(
-            &metadata,
-            message,
-            &mut next_seq,
-            event_seq,
-            &mut tool_names,
-            &mut floor,
-            |chunk, _| {
-                chunks.push(chunk);
-                Ok(())
-            },
-        )
-        .expect("collecting rollout chunks cannot fail");
-    }
-    chunks
 }
 
 fn scan_rollout_metadata(path: &Path) -> Result<Option<RolloutMetadata>> {

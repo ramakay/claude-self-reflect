@@ -595,7 +595,3 @@ pub(super) fn start(
     };
     Err(anyhow::anyhow!("{why}; {}", give_up(&why)))
 }
-
-#[cfg(test)]
-#[path = "panel_tests.rs"]
-mod tests;

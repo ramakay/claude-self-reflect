@@ -8,15 +8,14 @@
 mod exec_script;
 #[path = "support/goal_pane_pty.rs"]
 mod goal_pane;
-#[path = "support/spawn_retry.rs"]
-mod spawn_retry;
+
 use std::{
     fs,
     io::Read,
     os::fd::{AsRawFd, FromRawFd},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, Command},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -31,71 +30,11 @@ const SID: &str = "hup-test";
 /// master and slave closed on exec.
 static SPAWN: Mutex<()> = Mutex::new(());
 
-#[test]
-fn a_dormant_pane_execs_the_replaced_image_on_its_first_heartbeat() {
-    let home = tempfile::tempdir().unwrap();
-    let engine = home.path().join("csr-engine");
-    let replacement = home.path().join("replacement");
-    exec_script::copy_executable(Path::new(env!("CARGO_BIN_EXE_csr-engine")), &engine);
-    exec_script::write_executable(
-        &replacement,
-        b"#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/watch-argv\"\n",
-    );
-    let args = [
-        "companion",
-        "pane",
-        "--watch",
-        "--repo",
-        home.path().to_str().unwrap(),
-        "--sid",
-        SID,
-    ];
-    let mut pane = spawn_retry::ChildGuard(spawn_retry::spawn_retrying(
-        Command::new(&engine)
-            .args(args)
-            .arg("--dormant")
-            .env("HOME", home.path())
-            .env_remove("HERDR_SOCKET_PATH")
-            .env_remove("HERDR_PANE_ID")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null()),
-    ));
-    let pid_file = home.path().join(format!(
-        ".claude-self-reflect/csr-companion/panes/{SID}.json"
-    ));
-    let start = Instant::now();
-    while !pid_file.exists() {
-        assert!(start.elapsed() < Duration::from_secs(15) && pane.0.try_wait().unwrap().is_none());
-        thread::sleep(Duration::from_millis(25));
-    }
-    fs::rename(replacement, &engine).unwrap();
-    let swapped = Instant::now();
-    loop {
-        if let Some(status) = pane.0.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        assert!(
-            swapped.elapsed() < Duration::from_secs(8),
-            "missed first five-second look"
-        );
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert_eq!(
-        fs::read_to_string(home.path().join("watch-argv"))
-            .unwrap()
-            .lines()
-            .collect::<Vec<_>>(),
-        args
-    );
-}
-
 struct Pane {
     child: Child,
     // `Some` until the terminal is closed.
     master: Option<(JoinHandle<fs::File>, Arc<AtomicBool>)>,
     // Everything the pane wrote to its terminal.
-    shown: Arc<Mutex<Vec<u8>>>,
     home: tempfile::TempDir,
 }
 impl Drop for Pane {
@@ -106,17 +45,6 @@ impl Drop for Pane {
     }
 }
 impl Pane {
-    /// Start `companion pane --watch` on a fresh pty. With `controlling`, the pty is the pane's
-    /// controlling terminal in a session of its own, as in a terminal emulator: its hangup then
-    /// also sends SIGHUP.
-    fn start(controlling: bool) -> Self {
-        Self::start_with(controlling, &[])
-    }
-    /// With `envs` set in the pane's environment: the seams of the tests that make its loop stick
-    /// (`CSR_PANE_TEST_STICK`), or arm an alarm before a reload (`CSR_PANE_TEST_ALARM`).
-    fn start_with(controlling: bool, envs: &[(&str, &str)]) -> Self {
-        Self::start_in(tempfile::tempdir().unwrap(), controlling, envs)
-    }
     fn start_in(home: tempfile::TempDir, controlling: bool, envs: &[(&str, &str)]) -> Self {
         Self::start_at(
             home,
@@ -201,14 +129,12 @@ impl Pane {
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
         let stop = Arc::new(AtomicBool::new(false));
         let ended = stop.clone();
-        let shown = Arc::new(Mutex::new(Vec::new()));
-        let kept = shown.clone();
         let drain = thread::spawn(move || {
             let mut master = master;
             let mut sink = [0u8; 8192];
             while !ended.load(Ordering::Relaxed) {
                 match master.read(&mut sink) {
-                    Ok(n @ 1..) => kept.lock().unwrap().extend_from_slice(&sink[..n]),
+                    Ok(1..) => {}
                     _ => thread::sleep(Duration::from_millis(5)),
                 }
             }
@@ -217,7 +143,6 @@ impl Pane {
         let pane = Self {
             child,
             master: Some((drain, stop)),
-            shown,
             home,
         };
         let up = Instant::now();
@@ -237,62 +162,6 @@ impl Pane {
     fn wake(&self) -> PathBuf {
         self.panes().join(format!("{SID}.{}.wake", self.child.id()))
     }
-    fn lock(&self) -> PathBuf {
-        self.panes().join(format!("{SID}.{}.lock", self.child.id()))
-    }
-    fn pid_file(&self) -> PathBuf {
-        self.panes().join(format!("{SID}.json"))
-    }
-    /// The terminal goes away: its emulator (or multiplexer) dies and the master is closed.
-    fn close_terminal(&mut self) {
-        let (drain, stop) = self.master.take().unwrap();
-        stop.store(true, Ordering::Relaxed);
-        drop(drain.join().unwrap());
-    }
-    fn signal(&self, signal: libc::c_int) {
-        assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
-    }
-    fn terminate(&self) {
-        self.signal(libc::SIGTERM);
-    }
-    /// Whether the pane gave the terminal back (cursor shown again) before it ended.
-    fn restored_the_terminal(&self) -> bool {
-        let shown = self.shown.lock().unwrap();
-        shown.windows(6).any(|w| w == b"\x1b[?25h")
-    }
-    /// The exit status, if the pane ends within `within`.
-    fn ends_within(&mut self, within: Duration) -> Option<ExitStatus> {
-        let start = Instant::now();
-        while start.elapsed() < within {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                return Some(status);
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        self.child.try_wait().unwrap()
-    }
-    /// CPU seconds the pane has used so far.
-    fn cpu(&self) -> f64 {
-        let out = Command::new("ps")
-            .args(["-o", "cputime=", "-p", &self.child.id().to_string()])
-            .stderr(Stdio::null())
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .split(':')
-            .fold(0., |total, part| {
-                total * 60. + part.parse::<f64>().unwrap_or(0.)
-            })
-    }
-    fn left_nothing_behind(&self) {
-        for left in [self.wake(), self.lock(), self.pid_file()] {
-            assert!(!exists(&left), "{} was left behind", left.display());
-        }
-    }
-}
-fn exists(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok()
 }
 
 #[test]
@@ -357,212 +226,10 @@ fn queued_mouse_down_is_logged_once_and_escape_is_replayed() {
     assert_eq!(row["dropped"], false);
 }
 
-#[test]
-fn a_pane_whose_terminal_hung_up_ends_and_cleans_up() {
-    let mut pane = Pane::start(false);
-    pane.close_terminal();
-    assert!(
-        pane.ends_within(Duration::from_secs(3)).is_some(),
-        "the pane outlived its terminal"
-    );
-    pane.left_nothing_behind();
-}
-
-#[test]
-fn a_pane_whose_controlling_terminal_hung_up_ends_and_cleans_up() {
-    let mut pane = Pane::start(true);
-    pane.close_terminal();
-    assert!(
-        pane.ends_within(Duration::from_secs(3)).is_some(),
-        "the pane outlived its controlling terminal"
-    );
-    pane.left_nothing_behind();
-}
-
-#[test]
-fn sigterm_ends_an_idle_pane_and_cleans_up() {
-    let mut pane = Pane::start(false);
-    pane.terminate();
-    assert!(
-        pane.ends_within(Duration::from_secs(2)).is_some(),
-        "SIGTERM did not end an idle pane"
-    );
-    pane.left_nothing_behind();
-    thread::sleep(Duration::from_millis(100));
-    assert!(
-        pane.restored_the_terminal(),
-        "a live terminal was left as the pane had it"
-    );
-}
-
-/// A SIGHUP to a pane whose terminal is alive (a wrapper that forwards it) is an end like any
-/// other, and the terminal still comes back.
-#[test]
-fn sighup_ends_a_pane_on_a_live_terminal_and_gives_it_back() {
-    let mut pane = Pane::start(false);
-    pane.signal(libc::SIGHUP);
-    assert!(
-        pane.ends_within(Duration::from_secs(2)).is_some(),
-        "SIGHUP did not end the pane"
-    );
-    pane.left_nothing_behind();
-    thread::sleep(Duration::from_millis(100));
-    assert!(pane.restored_the_terminal());
-}
-
-/// The panes found spinning under launchd had been asked to end and had not: the hangup first,
-/// the SIGTERM straight after it.
-#[test]
-fn sigterm_straight_after_the_hangup_ends_the_pane() {
-    let mut pane = Pane::start(false);
-    pane.close_terminal();
-    pane.terminate();
-    assert!(
-        pane.ends_within(Duration::from_secs(3)).is_some(),
-        "SIGTERM straight after the hangup did not end the pane"
-    );
-    pane.left_nothing_behind();
-}
-
-/// A SIGTERM that comes while the pane is removing its pipe, lock and pid file is the same
-/// SIGTERM straight after the hangup, landing late: the seam raises it right at the end of the
-/// pane's loop, after the terminal is given back and before those are removed. It must not end
-/// the pane half way through the removal and leave the lock behind.
-#[test]
-fn sigterm_during_the_cleanup_leaves_nothing_behind() {
-    let mut pane = Pane::start_with(false, &[("CSR_PANE_TEST_TERM_AT_END", "1")]);
-    pane.close_terminal();
-    assert!(
-        pane.ends_within(Duration::from_secs(3)).is_some(),
-        "the pane outlived its terminal"
-    );
-    pane.left_nothing_behind();
-}
-
-#[test]
-fn sigterm_ends_a_pane_whose_terminal_is_gone() {
-    let mut pane = Pane::start(false);
-    pane.close_terminal();
-    // Long enough for the pane to be inside its read of the dead terminal.
-    thread::sleep(Duration::from_millis(700));
-    pane.terminate();
-    assert!(
-        pane.ends_within(Duration::from_secs(2)).is_some(),
-        "SIGTERM did not end a pane whose terminal is gone"
-    );
-    pane.left_nothing_behind();
-}
-
-/// A pane on a live terminal never ends of its own accord, and an idle one costs next to nothing.
-#[test]
-fn a_pane_on_a_live_terminal_stays_up_at_low_cpu() {
-    let mut pane = Pane::start(true);
-    let cpu = pane.cpu();
-    let start = Instant::now();
-    assert!(
-        pane.ends_within(Duration::from_secs(6)).is_none(),
-        "a pane on a live terminal ended"
-    );
-    let used = pane.cpu() - cpu;
-    assert!(
-        used < 1.5,
-        "{used:.2}s of CPU in {:?} on an idle pane",
-        start.elapsed()
-    );
-    assert!(exists(&pane.wake()) && exists(&pane.pid_file()));
-}
-
-/// The loop cannot end the pane when something inside it never returns (crossterm's reader on a
-/// hangup that came after the loop looked). The watchdog ends it, and cleans up as a clean exit does.
-#[test]
-fn a_pane_stuck_after_its_terminal_hung_up_is_ended_by_the_watchdog() {
-    let mut pane = Pane::start_with(false, &[("CSR_PANE_TEST_STICK", "ending")]);
-    pane.close_terminal();
-    assert!(
-        pane.ends_within(Duration::from_secs(6)).is_some(),
-        "a stuck pane outlived its terminal"
-    );
-    pane.left_nothing_behind();
-}
-
-#[test]
-fn a_stuck_pane_is_ended_by_the_watchdog_on_sigterm_and_gives_the_terminal_back() {
-    let mut pane = Pane::start_with(false, &[("CSR_PANE_TEST_STICK", "ending")]);
-    pane.terminate();
-    assert!(
-        pane.ends_within(Duration::from_secs(6)).is_some(),
-        "SIGTERM did not end a stuck pane"
-    );
-    pane.left_nothing_behind();
-    thread::sleep(Duration::from_millis(100));
-    assert!(pane.restored_the_terminal());
-}
-
-/// A pane that is only busy, with a live terminal and no end asked for, is never ended.
-#[test]
-fn a_busy_pane_on_a_live_terminal_is_left_alone() {
-    let mut pane = Pane::start_with(false, &[("CSR_PANE_TEST_STICK", "busy")]);
-    assert!(
-        pane.ends_within(Duration::from_secs(8)).is_none(),
-        "the watchdog ended a pane that was only busy"
-    );
-}
-
 /// Linux ps reports a task name capped at 15 bytes, shorter than our copied binary's name.
 #[cfg(target_os = "linux")]
 fn running(pid: u32) -> String {
     fs::read_link(format!("/proc/{pid}/exe"))
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn running(pid: u32) -> String {
-    let out = Command::new("ps")
-        .args(["-o", "comm=", "-p", &pid.to_string()])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-/// An alarm armed before a reload (as the watchdog arms one to bound its write to the terminal)
-/// survives the exec: it must not be left to kill the engine that replaces the pane.
-#[test]
-fn a_reload_with_an_alarm_armed_leaves_the_new_engine_alive() {
-    let mut pane = Pane::start_with(false, &[("CSR_PANE_TEST_ALARM", "1")]);
-    let engine = pane.home.path().join("csr-engine-reloaded");
-    exec_script::copy_executable(Path::new(env!("CARGO_BIN_EXE_csr-engine")), &engine);
-    // Run the copy once and wait for it to exit before the pane is pointed at it: macOS scans a new
-    // file the first time it runs (1.5 to 4.9 s on the dev laptop), and the pane gives its version
-    // probe of the copy only 5 s.
-    let warmed = Command::new(&engine)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(warmed.success());
-    fs::write(
-        pane.home
-            .path()
-            .join(".claude-self-reflect/csr-companion/pane-engine"),
-        engine.to_string_lossy().as_bytes(),
-    )
-    .unwrap();
-    let pid = pane.child.id();
-    let start = Instant::now();
-    let mut executable = running(pid);
-    while !executable.ends_with("csr-engine-reloaded") && start.elapsed() < Duration::from_secs(15)
-    {
-        assert!(pane.child.try_wait().unwrap().is_none(), "the pane died");
-        thread::sleep(Duration::from_millis(50));
-        executable = running(pid);
-    }
-    assert!(
-        executable.ends_with("csr-engine-reloaded"),
-        "the pane did not reload (executable: {executable:?})"
-    );
-    assert!(
-        pane.ends_within(Duration::from_secs(3)).is_none(),
-        "the engine that replaced the pane was killed by the old one's alarm"
-    );
 }

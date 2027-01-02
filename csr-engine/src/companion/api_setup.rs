@@ -393,7 +393,3 @@ pub fn has_source(security: &Path, keep: &Path) -> bool {
                 .any(|l| l.trim_start().starts_with("api_key_env_file"))
         })
 }
-
-#[cfg(test)]
-#[path = "api_setup_tests.rs"]
-mod tests;

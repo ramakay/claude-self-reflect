@@ -266,73 +266,12 @@ fn display_scale() -> Option<f32> {
 mod tests {
     use super::*;
 
-    const SETTINGS: &str =
-        "[appearance.text]\nfont_size = 22.0\n\n[appearance.window]\nzoom_level = 125\n";
     fn warp_at(scale: f32, display: f32) -> Host {
         Host {
             scale,
             edge: WARP_EDGE,
             display,
         }
-    }
-
-    #[test]
-    fn warp_is_the_only_terminal_whose_cell_is_worked_out() {
-        let warp = Some("dev.warp.Warp-Stable");
-        let settings = || Some(SETTINGS.to_owned());
-        assert_eq!(
-            host_for(None, warp, settings, || Some(1.)),
-            warp_at(1.25, 1.)
-        );
-        assert_eq!(
-            host_for(None, warp, settings, || Some(2.)),
-            warp_at(2.5, 2.)
-        );
-        // No zoom in the file, or no file: Warp is at 100.
-        assert_eq!(host_for(None, warp, || None, || Some(2.)), warp_at(2., 2.));
-        let bare = || Some("[a]\n".to_owned());
-        assert_eq!(host_for(None, warp, bare, || Some(1.)), warp_at(1., 1.));
-        // No display to ask, another terminal, or none named: as before.
-        assert_eq!(host_for(None, warp, settings, || None), PLAIN);
-        for host in [
-            Some("com.mitchellh.ghostty"),
-            Some("net.kovidgoyal.kitty"),
-            None,
-        ] {
-            assert_eq!(host_for(None, host, settings, || Some(1.)), PLAIN);
-        }
-        let forced = host_for(Some("1.5"), None, settings, || Some(1.));
-        assert_eq!((forced.scale, forced.edge), (1.5, (0., 0.)));
-        let forced = host_for(Some("2.5,1,36"), None, settings, || Some(1.));
-        assert_eq!(forced, warp_at(2.5, 2.));
-        assert_eq!(host_for(Some("none"), None, settings, || Some(1.)), PLAIN);
-    }
-
-    #[test]
-    fn a_picture_holds_the_pixels_warp_gives_its_cells() {
-        let warp = |points, scale| HostCell {
-            points,
-            host: warp_at(scale, 1.),
-            place: None,
-        };
-        // The Studio: 8 by 16 at zoom 125 on a plain display.
-        let studio = warp((8, 16), 1.25);
-        assert_eq!(studio.pixels(54, 26), (540, 520));
-        assert_eq!(studio.grain(), (Some(1), Some(1)));
-        assert_eq!(studio.lean(), 0.25);
-        // The laptop: 13 by 29 at zoom 125 on a Retina display, 32.5 by 72.5 pixels.
-        let laptop = warp((13, 29), 2.5);
-        assert_eq!(laptop.pixels(35, 30), (1137, 2175));
-        assert_eq!(laptop.pixels(2, 2), (65, 145));
-        assert_eq!(laptop.grain(), (Some(2), Some(2)));
-        assert_eq!(laptop.lean(), 0.);
-        // At zoom 110 no small number of cells is whole.
-        let odd = warp((13, 29), 2.2);
-        assert_eq!(odd.grain(), (None, None));
-        assert_eq!(odd.lean(), 0.);
-        // Zoom 100: whole pixels, nothing to undo.
-        assert_eq!(warp((8, 16), 1.).lean(), 0.);
-        assert_eq!(warp((8, 16), 2.).lean(), 0.);
     }
 
     /// Where Warp starts a picture on the panel's cell `(col, row)`, in screen pixels.

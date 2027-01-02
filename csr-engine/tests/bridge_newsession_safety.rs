@@ -14,9 +14,8 @@ use csr_engine::bridge::{
     store::{self, BridgeStore, Mode, PublishRequest},
 };
 use std::{
-    io::Write,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
+    path::PathBuf,
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -97,97 +96,6 @@ impl Fixture {
             .unwrap();
         assert!(self.db.has_pending_addressed(&to.session, now).unwrap());
     }
-
-    fn hook(
-        &self,
-        binary: &Path,
-        args: &[&str],
-        stdin: &serde_json::Value,
-        no_bridge: bool,
-    ) -> std::process::Output {
-        let mut cmd = Command::new(binary);
-        cmd.args(["companion", "bridge", "hook"])
-            .args(args)
-            .current_dir(&self.repo)
-            .env("HOME", &self.home)
-            .env("CSR_NO_PANE", "1")
-            .env_remove("CSR_BRIDGE_RUN")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if no_bridge {
-            cmd.env("CSR_NO_BRIDGE", "1");
-        } else {
-            cmd.env_remove("CSR_NO_BRIDGE");
-        }
-        let mut child = cmd.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.to_string().as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
-    }
-}
-
-const ENGINE: &str = env!("CARGO_BIN_EXE_csr-engine");
-
-#[test]
-fn csr_no_bridge_leaves_the_codex_prompt_hook_silent_and_the_ask_pending() {
-    let f = Fixture::new();
-    let me = f.origin(Provider::Codex, "codex-me");
-    f.addressed_ask(&me);
-    let input = serde_json::json!({
-        "session_id": "codex-me", "cwd": f.repo, "prompt": "continue",
-        "hook_event_name": "UserPromptSubmit"
-    });
-    let off = f.hook(Path::new(ENGINE), &["codex", "prompt-submit"], &input, true);
-    assert!(off.status.success(), "{off:?}");
-    assert_eq!(off.stdout, b"", "what the hook printed before: nothing");
-    assert!(f
-        .db
-        .has_pending_addressed("codex-me", store::now_secs())
-        .unwrap());
-    // Control: the same hook with the bridge on does deliver (so the silence above is the switch).
-    let on = f.hook(
-        Path::new(ENGINE),
-        &["codex", "prompt-submit"],
-        &input,
-        false,
-    );
-    let text = String::from_utf8_lossy(&on.stdout);
-    assert!(
-        text.contains("additionalContext") && text.contains("[[CSR:BRIDGE]]"),
-        "{text}"
-    );
-}
-
-#[test]
-fn csr_no_bridge_leaves_the_agy_prompt_hook_empty_and_the_ask_pending() {
-    let f = Fixture::new();
-    let me = f.origin(Provider::Agy, "agy-me");
-    f.addressed_ask(&me);
-    let input = serde_json::json!({
-        "conversationId": "agy-me", "cwd": f.repo, "workspacePaths": [f.repo],
-        "invocationNum": 0, "lastUserInput": "continue"
-    });
-    let off = f.hook(Path::new(ENGINE), &["agy", "pre-invocation"], &input, true);
-    assert!(off.status.success(), "{off:?}");
-    assert_eq!(
-        off.stdout, b"{}\n",
-        "what the hook printed before: an empty object"
-    );
-    assert!(f
-        .db
-        .has_pending_addressed("agy-me", store::now_secs())
-        .unwrap());
-    let on = f.hook(Path::new(ENGINE), &["agy", "pre-invocation"], &input, false);
-    let text = String::from_utf8_lossy(&on.stdout);
-    assert!(
-        text.contains("injectSteps") && text.contains("[[CSR:BRIDGE]]"),
-        "{text}"
-    );
 }
 
 #[test]

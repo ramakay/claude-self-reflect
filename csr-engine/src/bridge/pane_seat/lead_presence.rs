@@ -23,16 +23,6 @@ fn binding_path(keep: &Path, origin: &Origin) -> PathBuf {
         .join(blake3::hash(id.as_bytes()).to_hex().as_str())
 }
 
-#[cfg(test)]
-pub(in crate::bridge) fn confirmed_gone(
-    keep: &Path,
-    db: &BridgeStore,
-    origin: &Origin,
-    herdr: &dyn Herdr,
-) -> bool {
-    confirmed_gone_at(keep, db, origin, herdr, crate::bridge::store::now_secs())
-}
-
 pub(in crate::bridge) fn confirmed_gone_at(
     keep: &Path,
     db: &BridgeStore,

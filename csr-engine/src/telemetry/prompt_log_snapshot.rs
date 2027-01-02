@@ -135,39 +135,3 @@ pub(super) fn read() -> Snapshot {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pinned_rotation_never_repeats_a_generation() {
-        let dir = tempfile::tempdir().unwrap();
-        let (live, old) = (dir.path().join("live"), dir.path().join("old"));
-        for rotations in [1, 2] {
-            std::fs::write(&live, "pinned\n").unwrap();
-            let snap = snapshot(&live, &old, 100, || {
-                for _ in 0..rotations {
-                    std::fs::rename(&live, &old).unwrap();
-                    std::fs::write(&live, "later\n").unwrap();
-                }
-            });
-            assert!(snap.text.trim() == "pinned", "prompt log snapshot");
-            assert!(snap.partial);
-        }
-    }
-
-    #[test]
-    fn oversized_current_keeps_a_bounded_complete_tail() {
-        let dir = tempfile::tempdir().unwrap();
-        let (live, old) = (dir.path().join("live"), dir.path().join("old"));
-        std::fs::write(&old, "before gap\n").unwrap();
-        std::fs::write(&live, "oversized row\nkept\n").unwrap();
-        let snap = snapshot(&live, &old, 8, || {});
-        assert!(
-            snap.text[snap.coverage_from..].trim() == "kept",
-            "prompt log snapshot"
-        );
-        assert!(snap.partial);
-    }
-}

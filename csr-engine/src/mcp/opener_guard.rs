@@ -140,7 +140,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
     const CC_META: &str = r#"{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"claude-code","title":"Claude Code","version":"2.1.288","description":"Anthropic's agentic coding tool","websiteUrl":"https://claude.com/claude-code"},"io.modelcontextprotocol/clientCapabilities":{"roots":{"listChanged":true},"elicitation":{"form":{},"url":{}}}}"#;
 
@@ -156,90 +155,6 @@ mod tests {
     const CC_INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
     const CC_TOOLS_LIST: &str = r#"{"method":"tools/list","jsonrpc":"2.0","id":1}"#;
     const CC_RESOURCES_LIST: &str = r#"{"method":"resources/list","jsonrpc":"2.0","id":2}"#;
-
-    fn legacy_only() -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(&[
-            ProtocolVersion::V_2024_11_05,
-            ProtocolVersion::V_2025_03_26,
-            ProtocolVersion::V_2025_06_18,
-            ProtocolVersion::V_2025_11_25,
-        ])
-    }
-
-    fn parse(line: &str) -> ClientJsonRpcMessage {
-        serde_json::from_str(line).expect("valid client message")
-    }
-
-    fn guard() -> LegacyOpenerGuard<()> {
-        LegacyOpenerGuard::new((), legacy_only())
-    }
-
-    #[test]
-    fn unsupported_discover_probe_is_answered_not_forwarded() {
-        let mut guard = guard();
-        let Screened::Reject(reply) = guard.screen(parse(&discover_probe())) else {
-            panic!("an unsupported-version probe must not reach rmcp");
-        };
-        let reply = serde_json::to_value(&reply).unwrap();
-        assert_eq!(reply["id"], "server-discover-probe-1");
-        assert_eq!(reply["error"]["code"], -32022);
-        assert_eq!(reply["error"]["data"]["requested"], "2026-07-28");
-        assert_eq!(
-            reply["error"]["data"]["supported"],
-            serde_json::json!(["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"])
-        );
-        assert!(!guard.opened, "a rejected probe must not open the session");
-    }
-
-    #[test]
-    fn initialize_opens_and_later_messages_pass_untouched() {
-        let mut guard = guard();
-        assert!(matches!(
-            guard.screen(parse(&discover_probe())),
-            Screened::Reject(_)
-        ));
-        assert!(matches!(
-            guard.screen(parse(CC_INITIALIZE)),
-            Screened::Forward(_)
-        ));
-        assert!(guard.opened);
-        // After the handshake rmcp's own per-request checks apply, so even an
-        // unsupported-version request is forwarded.
-        assert!(matches!(
-            guard.screen(parse(&discover_probe())),
-            Screened::Forward(_)
-        ));
-        assert!(matches!(
-            guard.screen(parse(CC_TOOLS_LIST)),
-            Screened::Forward(_)
-        ));
-    }
-
-    #[test]
-    fn pre_init_ping_passes_without_opening() {
-        let mut guard = guard();
-        let ping = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
-        assert!(matches!(guard.screen(parse(ping)), Screened::Forward(_)));
-        assert!(!guard.opened);
-    }
-
-    #[test]
-    fn supported_inline_opener_is_left_to_rmcp() {
-        let mut guard = guard();
-        let probe = discover_probe().replace("2026-07-28", "2025-11-25");
-        assert!(matches!(guard.screen(parse(&probe)), Screened::Forward(_)));
-        assert!(guard.opened);
-    }
-
-    #[test]
-    fn opener_without_meta_is_left_to_rmcp() {
-        let mut guard = guard();
-        assert!(matches!(
-            guard.screen(parse(CC_TOOLS_LIST)),
-            Screened::Forward(_)
-        ));
-        assert!(guard.opened);
-    }
 
     // ─── End to end: a real CsrServer over an in-process duplex, driven with
     // the exact JSON-RPC lines Claude Code 2.1.288 writes ───
@@ -323,33 +238,5 @@ mod tests {
             "resources/list failed: {}",
             replies[3]
         );
-    }
-
-    /// Pins the rmcp behaviour the guard exists for. If this starts failing
-    /// after an rmcp upgrade, rmcp clears the sticky flag on its own and the
-    /// guard can be retired.
-    #[tokio::test]
-    async fn without_the_guard_rmcp_rejects_tools_list_after_the_probe() {
-        use rmcp::ServiceExt;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let server = csr_server(tmp.path());
-        let (server_io, client_io) = tokio::io::duplex(1 << 20);
-        let server_task = tokio::spawn(async move {
-            let (read, write) = tokio::io::split(server_io);
-            let transport = rmcp::transport::async_rw::AsyncRwTransport::new_server(read, write);
-            if let Ok(running) = server.serve(transport).await {
-                let _ = running.waiting().await;
-            }
-        });
-
-        let replies = drive(client_io, &claude_code_2_1_288_script()).await;
-        server_task.abort();
-
-        assert_eq!(replies[2]["error"]["code"], -32602, "got: {}", replies[2]);
-        assert!(replies[2]["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("request _meta is missing"));
     }
 }

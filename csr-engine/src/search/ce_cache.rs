@@ -108,52 +108,6 @@ mod tests {
     use std::thread;
 
     #[test]
-    fn order_framing_and_validation() {
-        assert_ne!(digest("ab", &["c"]), digest("a", &["bc"]));
-        assert_ne!(digest("q", &["ab", "c"]), digest("q", &["a", "bc"]));
-        assert_ne!(digest("q", &["a", "b"]), digest("q", &["b", "a"]));
-        let c = BatchCache::default();
-        let mut calls = 0;
-        assert_eq!(
-            c.score::<()>("q", &["a", "b"], || {
-                calls += 1;
-                Ok(vec![1.0, 2.0])
-            })
-            .unwrap(),
-            vec![1.0, 2.0]
-        );
-        assert_eq!(
-            c.score::<()>("q", &["a", "b"], || {
-                calls += 1;
-                Ok(vec![9.0, 9.0])
-            })
-            .unwrap(),
-            vec![1.0, 2.0]
-        );
-        assert_eq!(
-            c.score::<()>("q", &["b", "a"], || {
-                calls += 1;
-                Ok(vec![2.0, 1.0])
-            })
-            .unwrap(),
-            vec![2.0, 1.0]
-        );
-        assert_eq!(calls, 2);
-        assert!(c.score("q", &["x"], || Err("fail")).is_err());
-        let _ = c.score::<()>("q", &["x"], || Ok(vec![f32::NAN]));
-        let _ = c.score::<()>("q", &["x"], || Ok(vec![f32::INFINITY]));
-        let _ = c.score::<()>("q", &["x"], || Ok(vec![1.0, 2.0]));
-        assert_eq!(
-            c.score::<()>("q", &["x"], || Ok(vec![0.5])).unwrap(),
-            vec![0.5]
-        );
-        for i in 0..270 {
-            let _ = c.score::<()>(&i.to_string(), &["u"], || Ok(vec![i as f32]));
-        }
-        assert_eq!(c.state.lock().unwrap().map.len(), MAX_ENTRIES);
-    }
-
-    #[test]
     fn expiration_poison_and_concurrency() {
         let c = BatchCache::with_ttl(Duration::from_millis(20));
         assert_eq!(

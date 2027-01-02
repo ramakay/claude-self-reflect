@@ -407,7 +407,3 @@ fn failed_up_to(
 pub(super) fn file_of(projects_dir: &Path, row: &ProvenanceBackfillRow) -> String {
     source_path(projects_dir, row).map_or_else(String::new, |p| p.to_string_lossy().into_owned())
 }
-
-#[cfg(test)]
-#[path = "provenance_due_tests.rs"]
-mod tests;

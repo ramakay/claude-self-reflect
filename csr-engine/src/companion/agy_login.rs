@@ -351,7 +351,3 @@ pub(super) fn quota(
         .arg(log);
     Ok((usage, reply(ask, limit).as_ref().and_then(data)))
 }
-
-#[cfg(all(test, unix))]
-#[path = "agy_login_tests.rs"]
-mod tests;

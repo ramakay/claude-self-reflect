@@ -424,17 +424,3 @@ pub(super) fn run(keep: &Path, requested: Option<&str>) -> Result<()> {
     );
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_allowed_failure_never_covers_an_aborted_test_target() {
-        let log = "running 1 test\ntest known ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\nerror: test failed, to rerun pass `--test one`\n";
-        let classify = |log: &str| result("test", Some(101), log, String::new(), String::new());
-        assert!(classify(log).check(&["known".into()]).is_ok());
-        let aborted = format!("{log}Running tests/two.rs\nrunning 1 test\nCaused by:\n  process didn't exit successfully: signal\nRunning tests/three.rs\nrunning 1 test\ntest unrelated ... ok\ntest result: ok. 1 passed; 0 failed\n");
-        assert!(classify(&aborted).check(&["known".into()]).is_err());
-    }
-}

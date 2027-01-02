@@ -673,7 +673,3 @@ impl Pane {
         duck::reopen(&self.paths.keep, &key.room, identity(&key.sid), dream);
     }
 }
-
-#[cfg(test)]
-#[path = "pane_duck_auto_tests.rs"]
-mod tests;

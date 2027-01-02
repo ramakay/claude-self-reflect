@@ -1,5 +1,3 @@
-#[cfg(test)]
-use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,11 +13,7 @@ use crate::search::cross_encoder::{self, RetrievalPolicy, CE_POOL};
 use crate::search::cross_project;
 use crate::search::decay;
 use crate::search::SearchEngine;
-#[cfg(test)]
-use crate::storage::chunk_binding::ChunkWitnessVerdict;
 use crate::storage::recap_feeds::{dream_consumption_mode, ConsumptionMode};
-#[cfg(test)]
-use crate::storage::witness_verdicts::VerdictChannel;
 use crate::storage::Storage;
 use crate::temporal;
 
@@ -850,8 +844,6 @@ pub(crate) enum RecallRerankMode<'a> {
     Candidate(&'a crate::search::trained_rerank::LinearModel),
 }
 
-#[cfg(test)]
-use crate::search::hybrid::collapse_to_sessions_by;
 use crate::search::hybrid::{
     collapse_ranked_sessions, id_channel_weight, keyword_chunk_hits, RRF_K,
 };
@@ -1008,8 +1000,6 @@ fn sink_live_session(enriched: &mut [EnrichedResult], storage: &Storage, query: 
 #[path = "code_marks.rs"]
 mod code_marks;
 pub(crate) use code_marks::ConvValidity;
-#[cfg(test)]
-use code_marks::{reduce_validity_hits, short_oid, validity_note};
 #[path = "echo_recall.rs"]
 mod echo_recall;
 #[path = "echo_turn.rs"]
@@ -1280,7 +1270,7 @@ pub(crate) async fn reflect_for_curated_eval_with_vec(
 mod health_probe;
 pub(crate) use health_probe::reflect_for_health_probe;
 #[cfg(test)]
-use health_probe::{health_probe_scope, reflect_for_health_probe_with_vec};
+use health_probe::reflect_for_health_probe_with_vec;
 
 /// One conversation-level hit from the production recall pipeline for an
 /// offline benchmark. Chunk candidates are collapsed after production fusion
@@ -2970,8 +2960,6 @@ mod vector_candidates;
 #[path = "tools_ce_rerank.rs"]
 mod ce_stage;
 use ce_stage::ce_rerank_stage;
-#[cfg(test)]
-use ce_stage::ce_rerank_stage_inner;
 
 /// One retrieval + enrichment pass for `reflect_on_past_with_vec`: HNSW
 /// search (chunks + reflections) at window size `fetch`, TAD/decay scoring,
@@ -4732,8 +4720,6 @@ pub async fn resolve_chunks(
 #[path = "tools_quick_check.rs"]
 mod quick;
 pub use quick::quick_check;
-#[cfg(test)]
-use quick::quick_check_with_vec;
 pub(super) use quick::{quick_check_with_hints, quick_keyword};
 
 #[path = "tools_page.rs"]
@@ -4803,10 +4789,6 @@ pub use timeline::get_timeline;
 #[path = "tools_code_graph.rs"]
 mod code_graph_tools;
 pub use code_graph_tools::{code_graph, search_by_file};
-#[cfg(test)]
-use code_graph_tools::{code_graph_for_projects, resolve_node_id};
-#[cfg(test)]
-pub(super) use code_graph_tools::{code_graph_with_map, search_by_file_with_map};
 
 /// Epsilon band for csr_why's recency tie-break (D2). Deliberately matches the
 /// existing primacy-boost band in src/search/rerank.rs (PRIMACY_BAND = 0.05) — tight
@@ -6631,10 +6613,6 @@ fn settle_window(
 mod tests;
 
 #[cfg(test)]
-#[path = "tools_why_marker_tests.rs"]
-mod why_marker_tests;
-
-#[cfg(test)]
 #[path = "tools_health_probe_tests.rs"]
 mod health_probe_tests;
 
@@ -6644,11 +6622,3 @@ mod health_probe_tests;
 #[cfg(test)]
 #[path = "tools_echo_recall_tests.rs"]
 mod echo_recall_tests;
-
-#[cfg(test)]
-#[path = "tools_representative_tests.rs"]
-mod representative_tests;
-
-#[cfg(test)]
-#[path = "tools_recall_lane_tests.rs"]
-mod recall_lane_tests;

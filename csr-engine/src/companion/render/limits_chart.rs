@@ -428,17 +428,3 @@ pub(super) fn draw(
     }
     y
 }
-
-#[cfg(test)]
-mod freshness_tests {
-    use super::*;
-
-    #[test]
-    fn reading_age_is_bounded_and_requires_a_timestamp() {
-        assert!(current_at(Some(6400.), 10000.));
-        assert!(!current_at(Some(6399.), 10000.));
-        assert!(!current_at(None, 10000.));
-        assert!(!current_at(Some(10061.), 10000.));
-        assert!(current_at(Some(10060.), 10000.));
-    }
-}

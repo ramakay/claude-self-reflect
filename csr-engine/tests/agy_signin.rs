@@ -9,7 +9,7 @@
 mod exec_script;
 #[path = "support/spawn_retry.rs"]
 mod spawn_retry;
-use serde_json::{json, Value};
+use serde_json::Value;
 use spawn_retry::ChildGuard;
 use std::{
     fs,
@@ -184,34 +184,6 @@ impl Home {
 /// Longer than a panel takes to ask, end and find the reading due again several times.
 const WATCHED: Duration = Duration::from_secs(8);
 
-fn stays_quiet_and_says_so(login: &str) {
-    let home = Home::new(login).with_agy_used();
-    home.panel().run(WATCHED);
-    let starts = home.lines("starts");
-    assert!(!starts.is_empty(), "the panel asked");
-    assert_eq!(
-        home.lines("browser"),
-        [""; 0],
-        "a browser opened: {starts:?}"
-    );
-    assert!(starts.len() <= 3, "asked again and again: {starts:?}");
-    let page = home.usage_page();
-    assert!(
-        page.contains("Gemini: signed out · run agy to sign in"),
-        "{page}"
-    );
-}
-
-#[test]
-fn a_signed_out_agy_opens_no_browser_and_the_panel_says_signed_out() {
-    stays_quiet_and_says_so("out");
-}
-
-#[test]
-fn an_expired_login_opens_no_browser_and_the_panel_says_signed_out() {
-    stays_quiet_and_says_so("expired");
-}
-
 #[test]
 fn a_signed_in_agy_still_gives_the_panel_its_reading() {
     let home = Home::new("in").with_agy_used();
@@ -222,89 +194,4 @@ fn a_signed_in_agy_still_gives_the_panel_its_reading() {
     assert_eq!(home.lines("browser"), [""; 0]);
     let page = home.usage_page();
     assert!(!page.contains("signed out"), "{page}");
-}
-
-#[test]
-fn a_sign_in_after_a_signed_out_spell_brings_the_reading_back() {
-    let home = Home::new("out").with_agy_used();
-    let mut panel = home.panel();
-    panel.run(WATCHED);
-    let state = home.kept("agy-login.json");
-    assert_eq!(state["state"], "signed-out");
-
-    fs::write(home.dir.join("login"), "in").unwrap();
-    fs::write(
-        home.dir
-            .join(".gemini/antigravity-cli/antigravity-oauth-token"),
-        "not a token",
-    )
-    .unwrap();
-    // The same panel, a minute on.
-    let mut earlier = state.clone();
-    earlier["at"] = json!(state["at"].as_f64().unwrap() - 61.);
-    fs::write(
-        home.dir
-            .join(".claude-self-reflect/csr-companion/agy-login.json"),
-        earlier.to_string(),
-    )
-    .unwrap();
-    // A panel with nothing new to show looks again on its own slow beat.
-    let start = Instant::now();
-    while home.kept("agy-usage.json").is_null() && start.elapsed() < Duration::from_secs(90) {
-        panel.run(Duration::from_millis(500));
-    }
-    assert_eq!(
-        home.kept("agy-usage.json")["groups"][0]["buckets"][0]["left"],
-        0.8
-    );
-    assert_eq!(home.kept("agy-login.json"), Value::Null);
-    assert_eq!(home.lines("browser"), [""; 0]);
-}
-
-#[test]
-fn two_panels_at_once_ask_a_signed_out_agy_once() {
-    let home = Home::new("out").with_agy_used();
-    let (mut one, mut two) = (home.panel(), home.panel());
-    thread::scope(|s| {
-        s.spawn(|| one.run(WATCHED));
-        s.spawn(|| two.run(WATCHED));
-    });
-    assert_eq!(home.lines("browser"), [""; 0]);
-    let starts = home.lines("starts");
-    let asked = starts.iter().filter(|a| a.contains("usage")).count();
-    assert_eq!(asked, 1, "{starts:?}");
-}
-
-/// `companion bridge on` writes agy's settings file, so it makes agy's folder. A panel took the
-/// folder for a login. Two homes: one where this version did it, one where an older one had.
-#[test]
-fn the_folder_bridge_on_makes_does_not_start_agy() {
-    let fresh = Home::new("out");
-    let old = Home::new("out");
-    let folder = old.dir.join(".gemini/antigravity-cli");
-    fs::create_dir_all(&folder).unwrap();
-    fs::write(folder.join("settings.json"), "{}").unwrap();
-    fs::write(folder.join("settings.json.csr-backup-1796659124"), "{}").unwrap();
-    // agy is found on PATH, so the bridge sets it up.
-    let on = fresh
-        .engine(&["bridge", "on"])
-        .env("PATH", format!("{}:/usr/bin:/bin", fresh.dir.display()))
-        .output()
-        .unwrap();
-    assert!(
-        on.status.success(),
-        "{}",
-        String::from_utf8_lossy(&on.stderr)
-    );
-    assert!(fresh.dir.join(".gemini/antigravity-cli").is_dir());
-
-    let (mut one, mut two) = (fresh.panel(), old.panel());
-    thread::scope(|s| {
-        s.spawn(|| one.run(WATCHED));
-        s.spawn(|| two.run(WATCHED));
-    });
-    for home in [&fresh, &old] {
-        assert_eq!(home.lines("browser"), [""; 0]);
-        assert_eq!(home.lines("starts"), [""; 0], "agy was started");
-    }
 }

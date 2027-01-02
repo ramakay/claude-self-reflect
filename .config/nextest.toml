@@ -42,13 +42,16 @@ test(=codemap::fresh::tests::watcher_batch_rescans_an_edited_file_and_ignores_bu
 """
 test-group = "serial-timing"
 
-# The three checks that hold a hook to 25 ms at the 99th percentile. They measure our code, so
+# The 20 ms bounded log read and three checks that hold a hook to 25 ms at p99.
+# The log read missed its limit on ARM in run 53242970836 and passed on the same build.
+# These checks measure our code, so
 # nothing else runs beside them: on 24 Dec 2026 a host that slowed down during the run gave 43.9,
 # 25.7 and 25.0 ms beside seven other tests, and each passed 5 of 5 alone on that same host. The
 # 25 ms limit stays and there is no retry, so code that is too slow still fails.
 [[profile.ci.overrides]]
 filter = """
 test(=thousand_run_latency_miss_path_and_hit_path_under_25ms_p99)
+| test(=companion::faults::tests::bounded_tail_read_ignores_bytes_beyond_256kib_and_runs_under_20ms)
 | test(=thousand_event_latency_source_to_pane_and_hook_budget)
 | test(=retained_latency::thousand_event_latency_with_retained_history_decisions)
 """

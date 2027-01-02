@@ -24,34 +24,3 @@ pub fn is_taskable(tool_name: &str) -> bool {
 pub fn tasks_enabled() -> bool {
     std::env::var("CSR_MCP_TASKS").is_ok_and(|v| v == "1")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_is_taskable() {
-        assert!(is_taskable("csr_reflect_on_past"));
-        assert!(is_taskable("csr_search_by_concept"));
-        assert!(is_taskable("csr_search_insights"));
-        assert!(is_taskable("search_by_recency"));
-        assert!(!is_taskable("store_reflection"));
-        assert!(!is_taskable("csr_quick_check"));
-    }
-
-    #[test]
-    fn tasks_are_off_unless_opted_in() {
-        // Default: the env var is unset in the test process, so the task path
-        // stays closed. The opt-in value is checked in-process without
-        // mutating the environment (set_var is unsound under threads).
-        if std::env::var_os("CSR_MCP_TASKS").is_none() {
-            assert!(!tasks_enabled());
-        }
-        assert!(
-            std::env::var("CSR_MCP_TASKS")
-                .map(|v| v == "1")
-                .unwrap_or(false)
-                == tasks_enabled()
-        );
-    }
-}

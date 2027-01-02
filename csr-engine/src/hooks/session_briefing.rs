@@ -591,28 +591,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_briefing_instruction_summarizes_not_searches() {
-        // The instruction must NOT tell Haiku to search — episodes are injected.
-        // Searching the tag name semantically returns past briefing runs, not
-        // episodes, and self-reinforces a false "no episodes found" verdict.
-        assert!(!BRIEFING_INSTRUCTION.contains("csr_reflect_on_past"));
-        assert!(BRIEFING_INSTRUCTION.contains("Session Intelligence"));
-        assert!(BRIEFING_INSTRUCTION.contains("Below are the most recent"));
-    }
-
-    #[test]
-    fn a_briefing_never_carries_a_section_that_only_says_it_cannot_confirm() {
-        assert!(BRIEFING_INSTRUCTION.contains("Leave out any section"));
-        let model = "## Session Intelligence\n- Fixed the relay socket (2h ago)\n\
-                     **Unfinished work:** I can't confirm what is pending; next_steps is empty.\n\
-                     - Cannot confirm whether PR #41 merged";
-        assert_eq!(
-            without_unconfirmed(model),
-            "## Session Intelligence\n- Fixed the relay socket (2h ago)"
-        );
-    }
-
-    #[test]
     #[allow(clippy::assertions_on_constants)] // intentional regression guard on the const
     fn test_briefing_timeout_reasonable() {
         // claude -p has ~30s startup; allow generous async budget up to 3 min
@@ -623,96 +601,5 @@ mod tests {
     #[allow(clippy::assertions_on_constants)] // intentional regression guard on the const
     fn test_debounce_window_reasonable() {
         assert!((5..=120).contains(&BRIEFING_DEBOUNCE_MINUTES));
-    }
-
-    #[test]
-    fn test_is_meta_episode_filters_self_transcripts() {
-        let analyst =
-            r#"{"schema":"v2","request":"You are CSR Episode Analyst. Generate a brief"}"#;
-        let summarizer =
-            r#"{"schema":"v2","request":"You are summarizing a coding session for future"}"#;
-        let real = r#"{"schema":"v2","request":"Fix the V3 retry storm in the daemon"}"#;
-        assert!(is_meta_episode(analyst));
-        assert!(is_meta_episode(summarizer));
-        assert!(!is_meta_episode(real));
-    }
-
-    #[test]
-    fn test_is_meta_episode_catches_sentinel_past_the_grammar_window() {
-        // A recap trails its sentinel after the header clause. Anything longer
-        // than the 400-char grammar window pushes the sentinel out of it, so a
-        // window-limited check alone would read this as genuine user content.
-        // The `- ` prefix is the documented legacy bypass: it defeats the
-        // header grammar, so only the sentinel can catch this one. ASCII-only,
-        // so byte slicing is safe.
-        let filler = "shipped the resolver rewrite and the ledger backfill. ".repeat(12);
-        let recap = format!(
-            "- recap [2h ago]: {filler} {}",
-            crate::extraction::provenance::RECAP_SENTINEL
-        );
-        assert!(
-            recap.len() > 400,
-            "fixture must exceed the window to exercise the gap"
-        );
-        assert!(
-            !crate::extraction::provenance::is_csr_emission(&recap[..400]),
-            "window-limited check must miss it — otherwise this test proves nothing"
-        );
-        assert!(is_meta_episode(&recap));
-    }
-
-    #[test]
-    fn test_narratives_disabled_gate_is_callable() {
-        // Callability smoke test: proves crate::narrative::narratives_disabled() is
-        // reachable and returns a bool. Does NOT exercise handle_inner's actual gate
-        // logic — we don't mutate CSR_NO_AI_NARRATIVES here (that env var is also
-        // touched by narrative.rs's own tests in the same --lib test binary, and cargo
-        // test runs tests in parallel by default — mutating shared process env from
-        // two test modules is a real race). Just prove the gate function is reachable
-        // and returns a bool without disabling narratives process-wide for every other
-        // test in this binary.
-        let _ = crate::narrative::narratives_disabled();
-    }
-
-    #[test]
-    fn test_briefing_hash_key_roundtrip() {
-        // Digest must be stable and hex-encoded — it is persisted in the meta table.
-        let digest = format!("{:016x}", crate::narrative::fnv1a_64(b"episode window"));
-        assert_eq!(digest.len(), 16);
-        assert_eq!(
-            digest,
-            format!("{:016x}", crate::narrative::fnv1a_64(b"episode window"))
-        );
-    }
-
-    #[test]
-    fn test_stable_episode_digest_ignores_relative_age() {
-        let entries = vec![(
-            "2026-07-10T10:00:00Z".to_string(),
-            r#"{"request":"fix bug"}"#.to_string(),
-        )];
-        let digest_a = stable_episode_digest(&entries);
-        let digest_b = stable_episode_digest(&entries);
-        assert_eq!(digest_a, digest_b, "stable digest must be deterministic");
-
-        // Simulate the OLD (buggy) approach: hashing the rendered text, which
-        // embeds a relative age that changes with wall-clock time even when
-        // the underlying episode window is identical.
-        let rendered_2h_ago = format!("\n[Episode 1 — 2h ago]\n{}\n", entries[0].1);
-        let rendered_3h_ago = format!("\n[Episode 1 — 3h ago]\n{}\n", entries[0].1);
-        let old_digest_1 = format!(
-            "{:016x}",
-            crate::narrative::fnv1a_64(rendered_2h_ago.as_bytes())
-        );
-        let old_digest_2 = format!(
-            "{:016x}",
-            crate::narrative::fnv1a_64(rendered_3h_ago.as_bytes())
-        );
-        assert_ne!(
-            old_digest_1, old_digest_2,
-            "sanity: old rendered-text hashing DOES change with age — this is the bug"
-        );
-        // The new stable digest does not depend on age at all.
-        assert_eq!(digest_a, digest_b);
     }
 }

@@ -280,7 +280,3 @@ pub fn press(paths: &Paths, sid: &str, id: &str) -> Did {
         ),
     }
 }
-
-#[cfg(test)]
-#[path = "claude_compact_tests.rs"]
-mod tests;

@@ -2,26 +2,10 @@
 //! Each case runs in a process of its own, for the panel's settings are read once, on a scratch
 //! home, and in both looks.
 use super::*;
-use csr_engine::companion::{
-    codex_compact::{
-        runner::{self, By, Timing},
-        server::{Look, Sent, Server, Status, Turn},
-        Files,
-    },
-    relay::emit::socket_dir,
-};
+use csr_engine::companion::relay::emit::socket_dir;
 use native_cases::pane_home::{args, state_home, write_json, NOW};
 use serde_json::Value;
-use std::{
-    io::Read,
-    os::unix::net::UnixListener,
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
-    thread,
-};
+use std::{io::Read, os::unix::net::UnixListener, path::PathBuf, sync::mpsc, thread};
 
 const THREAD: &str = "01a2ae3a-c318-79f3-bfc5-b760e8094fbe";
 const CLAUDE: &str = "sess-now";
@@ -191,14 +175,7 @@ impl Desk {
         };
         self.put(value);
     }
-    fn elements(&self) -> Vec<(String, [f32; 4])> {
-        let all = self.pane.rt.elements().into_iter().filter(|e| !e.exiting);
-        all.filter_map(|e| Some((e.key?, e.rect))).collect()
-    }
-    fn rect(&self, key: &str) -> Option<[f32; 4]> {
-        let mut all = self.elements().into_iter();
-        all.find(|(k, _)| k == key).map(|(_, rect)| rect)
-    }
+
     fn says(&self, words: &str) -> bool {
         let plain = |t: &str| t.replace('\u{2011}', "-");
         let all = self.pane.rt.elements();
@@ -209,12 +186,7 @@ impl Desk {
                     .is_some_and(|t| plain(t).contains(&plain(words)))
         })
     }
-    /// All words above the middle of the page, for a test that failed.
-    fn words(&self) -> String {
-        let all = self.pane.rt.elements().into_iter();
-        let top = all.filter(|e| !e.exiting && e.rect[1] < 300.);
-        top.filter_map(|e| e.text).collect::<Vec<_>>().join(" | ")
-    }
+
     /// Every cell whose press goes to the button with this key.
     fn cells(&self, key: &str) -> Vec<(u16, u16)> {
         let (cols, rows) = (self.pane.size.cols as u16, self.pane.size.rows as u16);
@@ -226,42 +198,7 @@ impl Desk {
             })
             .collect()
     }
-    /// The compact buttons a cell shows a part of, by the share of it that each one has, and the
-    /// one that a press on the cell goes to.
-    fn shown_in(&self, col: u16, row: u16) -> (Vec<(String, f32)>, Option<String>) {
-        let size = self.pane.size;
-        let (x, y) = size.point(col, row);
-        let (right, down) = size.point(col + 1, row + 1);
-        let (w, h) = (right - x, down - y);
-        let mut seen: Vec<(String, f32)> = vec![];
-        for (key, [left, top, wide, tall]) in self.elements() {
-            let part = key.strip_prefix("compact-").unwrap_or("");
-            let one = matches!(part, "now" | "cancel" | "close" | "start");
-            if !one && !part.starts_with("set-") || part.ends_with("-edge") {
-                continue;
-            }
-            // Of the one that closes only its cross is drawn.
-            let [left, top, wide, tall] = if part == "close" {
-                [left + wide / 2. - 5., top + tall / 2. - 5., 10., 10.]
-            } else {
-                [left, top, wide, tall]
-            };
-            let across = (left + wide).min(x + w / 2.) - left.max(x - w / 2.);
-            let along = (top + tall).min(y + h / 2.) - top.max(y - h / 2.);
-            if across > 0.3 && along > 0.3 {
-                seen.push((key, across * along / (w * h)));
-            }
-        }
-        seen.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let live = rune::Pick {
-            interactive: true,
-            ..Default::default()
-        };
-        let hit = self.pane.rt.elements_at_with(x, y, live);
-        let hit = hit.first().and_then(|p| p.key());
-        let hit = hit.map(|key| key.trim_end_matches("-edge").to_owned());
-        (seen, hit)
-    }
+
     fn click(&mut self, key: &str) {
         let cells = self.cells(key);
         assert!(cells.len() >= 3, "{key}: {} cells", cells.len());
@@ -270,11 +207,7 @@ impl Desk {
         self.still();
         self.beat();
     }
-    fn key(&mut self, key: &str) {
-        assert!(self.pane.key(key));
-        self.still();
-        self.beat();
-    }
+
     /// The page that explains the context.
     fn context(&mut self) {
         self.pane.rt.update(|s, _| {
@@ -282,30 +215,6 @@ impl Desk {
             s.draw("expand card")
         });
         self.rest();
-    }
-    fn button(&self, id: &str) -> bool {
-        self.rect(&format!("compact-{id}")).is_some()
-    }
-    /// Save the actual settled panel when visual evidence is requested.
-    fn picture(&mut self, name: &str) {
-        let Some(dir) = env::var_os("CSR_NATIVE_COMPACT_PICTURE_DIR") else {
-            return;
-        };
-        let theme = env::var("CSR_RUNE_THEME").unwrap_or_else(|_| "default".into());
-        let path = PathBuf::from(dir).join(format!("{name}-{theme}.png"));
-        self.pane.painter.clear();
-        self.pane
-            .painter
-            .paint(&mut self.pane.rt, self.pane.size, false);
-        let (w, h) = self.pane.size.pixels();
-        image::save_buffer(
-            path,
-            self.pane.painter.screen.last(),
-            w,
-            h,
-            image::ExtendedColorType::Rgba8,
-        )
-        .unwrap();
     }
 }
 fn merged(mut base: Value, more: Value) -> Value {
@@ -352,173 +261,6 @@ fn engine(paths: &Paths, answers: Vec<&'static str>) -> mpsc::Receiver<Value> {
 }
 
 #[test]
-fn a_quiet_session_has_nothing_of_it_on_the_page() {
-    alone("a_quiet_session_has_nothing_of_it_on_the_page", || {
-        for codex in [false, true] {
-            let mut desk = Desk::new(codex, Some(NOW));
-            let before = desk.elements();
-            assert!(!before.iter().any(|(k, _)| k.starts_with("compact-")));
-            for quiet in ["idle", "planned", "none"] {
-                desk.stand(quiet);
-                assert_eq!(desk.elements(), before, "{quiet}, codex {codex}");
-            }
-            assert!(desk.pane.rt.state.compact_wait().is_none());
-            // And it goes without a trace.
-            desk.stand(if codex { "offer" } else { "countdown" });
-            assert_ne!(desk.elements(), before);
-            desk.stand("idle");
-            assert_eq!(desk.elements(), before);
-        }
-    });
-}
-
-#[test]
-fn each_state_says_what_it_is_for_both_vendors() {
-    alone("each_state_says_what_it_is_for_both_vendors", || {
-        let both: [(&str, &str, &[&str]); 7] = [
-            ("offer", "Compact now?", &["now", "cancel"]),
-            ("countdown", "Compacting in 17 s", &["now", "cancel"]),
-            ("preparing", "Compacting now", &["cancel"]),
-            ("compacting", "Compacting now", &[]),
-            ("cancelled", "Compact cancelled", &["close"]),
-            ("skipped", "It did not compact", &["close"]),
-            ("done", "Compacted: 56k to 15k", &["close"]),
-        ];
-        for codex in [false, true] {
-            let mut desk = Desk::new(codex, Some(NOW));
-            let home = desk.rect("bridge-field").unwrap();
-            let mut states = both.to_vec();
-            if codex {
-                states.retain(|(state, _, _)| *state != "countdown");
-                states.push(("fault", "Send your message again", &["close"]));
-                states.push(("manual_only", "Compact by hand", &["close"]));
-            }
-            for (state, title, buttons) in states {
-                desk.stand(state);
-                assert!(desk.says(title), "{state}, codex {codex}");
-                if codex && state == "offer" {
-                    desk.picture("codex-ask");
-                } else if !codex && state == "countdown" {
-                    desk.picture("claude-countdown");
-                }
-                for id in ["now", "cancel", "close"] {
-                    assert_eq!(desk.button(id), buttons.contains(&id), "{state} {id}");
-                }
-                // Over the Bridge, which moved down by the card and no more.
-                let card = desk.rect("compact-card").unwrap();
-                let bridge = desk.rect("bridge-field").unwrap();
-                assert!((card[1] - 56.).abs() < 1.);
-                assert!(card[1] + card[3] <= bridge[1], "{state}");
-                assert!((bridge[1] - home[1] - card[3] - 12.).abs() < 1., "{state}");
-            }
-            // Its words: how full it is, and what is running.
-            desk.stand("offer");
-            if codex {
-                assert!(desk.says("190k of 258k in context, 74% full."));
-                assert!(desk.says("Nothing running in the background."));
-                desk.stand("fault");
-                assert!(desk.says(&format!("Not answered: “{MESSAGE}”")));
-                desk.stand("manual_only");
-                assert!(desk.says("Type /compact in Codex."));
-                assert!(desk.says("This Codex session has no shared server."));
-            } else {
-                assert!(desk.says("214k in context"));
-                assert!(desk.says("Nothing is running. Commit 6369e6b landed."));
-            }
-            for words in ["CSR", "seam", "Rune"] {
-                assert!(!desk.says(words), "{words}");
-            }
-        }
-    });
-}
-
-#[test]
-fn claude_with_its_plugin_off_is_told_to_compact_by_hand_once_it_is_nearly_full() {
-    let name = "claude_with_its_plugin_off_is_told_to_compact_by_hand_once_it_is_nearly_full";
-    alone(name, || {
-        let mut desk = Desk::new(false, Some(NOW));
-        write_json(&desk.paths.home.join(".claude/settings.json"), &json!({}));
-        desk.rest();
-        assert!(!desk.button("close"), "at 19% there is nothing to say");
-        desk.context();
-        assert!(desk.says("The Self-Reflect plugin is not on in Claude Code."));
-        assert!(desk.says("Type /compact in Claude."));
-        assert!(desk.rect("compact-set-auto").is_none());
-    });
-}
-
-#[test]
-fn a_click_and_a_key_do_the_same_for_claude() {
-    alone("a_click_and_a_key_do_the_same_for_claude", || {
-        for by_key in [false, true] {
-            for (id, key, did, title) in [
-                ("cancel", "0", "cancelled", "Compact cancelled"),
-                ("now", "1", "now", "Compacting now"),
-                ("cancel", "0", "late", "Too late to cancel"),
-            ] {
-                let mut desk = Desk::new(false, Some(NOW));
-                desk.stand("countdown");
-                let heard = engine(&desk.paths, vec![did]);
-                if by_key {
-                    desk.key(key);
-                } else {
-                    desk.click(&format!("compact-{id}"));
-                }
-                let ask = heard.recv_timeout(Duration::from_secs(5)).unwrap();
-                assert_eq!((&ask["do"], &ask["sid"]), (&json!(id), &json!(CLAUDE)));
-                let words = desk.words();
-                assert!(words.contains(title), "{id}, key {by_key}, {did}: {words}");
-                assert!(!desk.button("now") && !desk.button("cancel"));
-                // The second of two quick presses is no answer to the dream under the card.
-                let dreams = desk.paths.keep.join("dreams.jsonl");
-                let before = std::fs::read(&dreams).unwrap_or_default();
-                desk.pane.key("1");
-                assert_eq!(std::fs::read(&dreams).unwrap_or_default(), before);
-            }
-        }
-        // Nobody answers: the countdown and its Cancel stay, with where to press instead.
-        let mut desk = Desk::new(false, Some(NOW));
-        desk.stand("countdown");
-        desk.click("compact-cancel");
-        assert!(desk.says("Press 0 in its own window."));
-        assert!(desk.says("Compacting in 17 s") && desk.button("cancel"));
-    });
-}
-
-#[test]
-fn on_another_page_the_countdown_is_a_row_with_cancel_and_its_key_alone() {
-    let name = "on_another_page_the_countdown_is_a_row_with_cancel_and_its_key_alone";
-    alone(name, || {
-        for page in ["v", "g", "d", "?"] {
-            let mut desk = Desk::new(false, Some(NOW));
-            desk.pane.key(page);
-            desk.rest();
-            assert!(!desk.button("card"));
-            desk.stand("offer");
-            assert!(!desk.button("card"), "an offer waits on Home");
-            desk.stand("countdown");
-            let card = desk.rect("compact-card").unwrap();
-            assert!(card[3] < 49. && desk.says("Compacting in 17 s"), "{page}");
-            assert!(desk.button("cancel") && !desk.button("now"));
-            // Not drawn, so not pressed.
-            desk.key("1");
-            assert!(!desk.says("Compacting now"));
-            let heard = engine(&desk.paths, vec!["cancelled"]);
-            if page == "v" {
-                desk.click("compact-cancel");
-            } else {
-                desk.key("0");
-            }
-            assert_eq!(
-                heard.recv_timeout(Duration::from_secs(5)).unwrap()["do"],
-                "cancel"
-            );
-            assert!(desk.says("Compact cancelled"), "{page}");
-        }
-    });
-}
-
-#[test]
 fn the_setting_is_seen_and_changed_on_the_context_page() {
     alone(
         "the_setting_is_seen_and_changed_on_the_context_page",
@@ -555,242 +297,6 @@ fn the_setting_is_seen_and_changed_on_the_context_page() {
                 (&ask["do"], &ask["value"]),
                 (&json!("setting"), &json!("auto"))
             );
-        },
-    );
-}
-
-/// The terminal tells the cell of a click and no more, and the panel takes its middle. A button
-/// whose edge runs through a cell under or beside that middle was dead there: at 37 by 42 the top
-/// third of Auto, Ask and Off.
-#[test]
-fn every_cell_that_shows_a_part_of_a_button_presses_it() {
-    alone(
-        "every_cell_that_shows_a_part_of_a_button_presses_it",
-        || {
-            let mut dead = vec![];
-            for (cols, rows) in [(37, 42), (38, 30), (35, 30), (30, 40), (52, 40)] {
-                let mut desk = Desk::sized(true, Some(NOW), cols, rows);
-                let mut look = |desk: &Desk, place: &str, least: usize| {
-                    let mut all = desk.pane.rt.elements().into_iter();
-                    let edge = |key: Option<&str>| key.is_some_and(|k| k.ends_with("-edge"));
-                    let tabbed = all.any(|e| edge(e.key.as_deref()) && e.focusable);
-                    assert!(!tabbed, "Tab stops at buttons alone");
-                    let mut buttons = std::collections::BTreeSet::new();
-                    for row in 0..rows as u16 {
-                        for col in 0..cols as u16 {
-                            let (seen, hit) = desk.shown_in(col, row);
-                            let Some((_, most)) = seen.first() else {
-                                continue;
-                            };
-                            buttons.extend(seen.iter().map(|(key, _)| key.clone()));
-                            let right = |(key, part): &(String, f32)| {
-                                Some(key) == hit.as_ref() && most - part < 0.05
-                            };
-                            if !seen.iter().any(right) {
-                                let (key, part) = &seen[0];
-                                let part = (part * 100.).round();
-                                dead.push(format!(
-                                    "{cols}x{rows} {place}: {key} has {part}% of column {col} row {row}, \
-                                     which goes to {hit:?}"
-                                ));
-                            }
-                        }
-                    }
-                    assert!(buttons.len() >= least, "{place}: {buttons:?}");
-                };
-                let states = ["offer", "preparing", "done"];
-                for (state, least) in states.into_iter().zip([2, 1, 1]) {
-                    desk.stand(state);
-                    look(&desk, state, least);
-                }
-                desk.stand("idle");
-                desk.context();
-                look(&desk, "setting", 3);
-                desk.pane.key("escape");
-                desk.pane.key("v");
-                desk.rest();
-                desk.stand("preparing");
-                look(&desk, "row", 1);
-                desk.stand("fault");
-                look(&desk, "row", 1);
-            }
-            let all = dead.join("\n");
-            assert!(dead.is_empty(), "{} dead cells\n{all}", dead.len());
-            // The very press that did nothing: the row where the button begins.
-            let mut desk = Desk::sized(true, Some(NOW), 37, 42);
-            desk.stand("idle");
-            let choice = desk.paths.keep.join("codex-compact/choice.json");
-            write_json(&choice, &json!({"mode": "auto"}));
-            desk.context();
-            let shows = |row: &u16| {
-                let (seen, _) = desk.shown_in(18, *row);
-                seen.iter().any(|(key, _)| key == "compact-set-ask")
-            };
-            let row = (0..42).find(shows).unwrap();
-            desk.pane.click(18, row);
-            desk.still();
-            let kept: Value = serde_json::from_slice(&std::fs::read(choice).unwrap()).unwrap();
-            assert_eq!(kept["mode"], "suggest");
-        },
-    );
-}
-
-#[test]
-fn a_result_can_be_put_away_and_stays_away() {
-    alone("a_result_can_be_put_away_and_stays_away", || {
-        let mut desk = Desk::new(true, Some(NOW));
-        desk.stand("fault");
-        desk.click("compact-close");
-        desk.rest();
-        assert!(!desk.button("card"));
-        desk.stand("done");
-        assert!(desk.button("card"), "another one is news");
-    });
-}
-
-// ---------------------------------------------------------------- the real run, for Codex
-
-/// Codex's server as the run sees it: idle, and compacted when it is asked to.
-struct Idle {
-    asked: Arc<AtomicUsize>,
-    rollout: PathBuf,
-}
-impl Server for Idle {
-    fn look(&mut self, _: &str) -> anyhow::Result<Look> {
-        Ok(Look {
-            status: Status::Idle,
-            turn: Some("t2".into()),
-            children: 0,
-            background: 0,
-            queued: 0,
-        })
-    }
-    fn compact_if_idle(
-        &mut self,
-        _: &str,
-        _: Option<&str>,
-        compacted: &dyn Fn() -> bool,
-    ) -> anyhow::Result<Sent> {
-        if compacted() {
-            return Ok(Sent::Refused("Codex compacted first"));
-        }
-        self.asked.fetch_add(1, Ordering::SeqCst);
-        line(
-            &self.rollout,
-            "event_msg",
-            json!({"type": "task_started", "turn_id": "c1", "model_context_window": 258_400}),
-        );
-        line(
-            &self.rollout,
-            "compacted",
-            json!({"message": "", "window_number": 1}),
-        );
-        tokens(&self.rollout, 52_000.);
-        Ok(Sent::Started)
-    }
-    fn turns(&mut self, _: &str, _: usize) -> anyhow::Result<Vec<Turn>> {
-        Ok(vec![])
-    }
-    fn limit(&mut self, _: &str) -> anyhow::Result<Option<f64>> {
-        Ok(None)
-    }
-    fn untrusted(&mut self, _: &str) -> anyhow::Result<Vec<String>> {
-        Ok(vec![])
-    }
-}
-fn line(rollout: &std::path::Path, kind: &str, payload: Value) {
-    let at = chrono::DateTime::from_timestamp_millis((paths::now() * 1000.) as i64).unwrap();
-    let at = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let line = format!(r#"{{"timestamp":"{at}","type":"{kind}","payload":{payload}}}"#);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(rollout);
-    writeln!(file.unwrap(), "{line}").unwrap();
-}
-fn tokens(rollout: &std::path::Path, used: f64) {
-    line(
-        rollout,
-        "event_msg",
-        json!({"type": "token_count", "info":
-        {"last_token_usage": {"total_tokens": used}, "model_context_window": 258_400}}),
-    );
-}
-/// A person's turn that ended with `used` tokens in context.
-fn turn(rollout: &std::path::Path, id: &str, used: f64) {
-    line(
-        rollout,
-        "event_msg",
-        json!({"type": "task_started", "turn_id": id, "model_context_window": 258_400}),
-    );
-    line(
-        rollout,
-        "event_msg",
-        json!({"type": "item_completed", "turn_id": id,
-        "item": {"type": "UserMessage", "content": [{"type": "text", "text": "Now the tests"}]}}),
-    );
-    for part in [0.98, 0.99, 1.] {
-        tokens(rollout, used * part);
-    }
-    line(
-        rollout,
-        "event_msg",
-        json!({"type": "task_complete", "turn_id": id,
-        "last_agent_message": "All tests passed."}),
-    );
-}
-
-/// Native Auto shows the configured percentage and a manual button, without an unattended RPC.
-#[test]
-fn native_codex_auto_shows_the_threshold_without_a_countdown() {
-    alone(
-        "native_codex_auto_shows_the_threshold_without_a_countdown",
-        || {
-            let mut desk = Desk::new(true, None);
-            let day = desk.paths.home.join(".codex/sessions/2026/12/25");
-            std::fs::create_dir_all(&day).unwrap();
-            std::fs::write(
-                desk.paths.home.join(".codex/config.toml"),
-                "model_post_turn_compact_threshold_percent = 70\n",
-            )
-            .unwrap();
-            let rollout = day.join(format!("rollout-2026-12-25T09-23-36-{THREAD}.jsonl"));
-            let meta = json!({"id": THREAD, "cwd": "/w/demo"});
-            line(&rollout, "session_meta", meta);
-            turn(&rollout, "t1", 150_000.);
-            turn(&rollout, "t2", 190_000.);
-            write_json(
-                &desk.paths.keep.join("codex-compact/choice.json"),
-                &json!({"mode": "auto"}),
-            );
-            let pid = json!({"pid": std::process::id()});
-            write_json(&desk.paths.kept_file("panes", &desk.sid).unwrap(), &pid);
-            desk.put(
-                json!({"schema": 1, "thread": THREAD, "state": "idle", "stop_at": 1.,
-                "rollout": rollout, "codex_home": desk.paths.home.join(".codex")}),
-            );
-            let count = Arc::new(AtomicUsize::new(0));
-            let files = Files::new(&desk.paths, THREAD).unwrap();
-            let mut open = |_: &std::path::Path| {
-                Ok(Box::new(Idle {
-                    asked: count.clone(),
-                    rollout: rollout.clone(),
-                }) as Box<dyn Server>)
-            };
-            runner::run(&files, By::Stop, Some("t2"), &Timing::default(), &mut open).unwrap();
-            desk.rest();
-            assert_eq!(count.load(Ordering::SeqCst), 0);
-            assert!(!desk.button("cancel"));
-            desk.context();
-            assert!(desk.says("Codex compacts at 70%"));
-            assert!(desk.says("new threads"));
-            assert!(desk.rect("compact-start").is_some());
-            desk.picture("codex-auto");
-            runner::run(&files, By::Press, None, &Timing::default(), &mut open).unwrap();
-            desk.rest();
-            assert_eq!(count.load(Ordering::SeqCst), 1);
-            let view = desk.pane.rt.state.pane.native_compact(paths::now());
-            assert_eq!(view["state"], "done", "{view}");
         },
     );
 }

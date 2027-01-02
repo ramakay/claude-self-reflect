@@ -1453,18 +1453,6 @@ fn push_chunk(
     });
 }
 
-/// Extract searchable text from tool_result blocks (WebFetch/Read/Bash/Task/Agent
-/// outputs). This is where research substance and subagent reports live; without it
-/// recall collapses to the opening user prompt. Capped per result to bound logs.
-#[cfg(test)]
-fn extract_tool_results(msg: &serde_json::Value) -> String {
-    extract_tool_result_parts(msg, &HashMap::new())
-        .into_iter()
-        .map(|(_, body)| body)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// Parse a JSONL file into raw serde_json::Value messages (for extraction module).
 /// Returns all messages with their original structure intact.
 pub fn parse_jsonl_messages(path: &Path) -> Result<Vec<serde_json::Value>> {

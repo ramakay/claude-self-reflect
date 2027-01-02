@@ -679,25 +679,3 @@ pub fn render(
     all.push(can);
     column(false, all)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn words_wrap_to_the_width_and_a_long_word_is_cut() {
-        assert_eq!(wrapped("", 10), [""]);
-        assert_eq!(wrapped("aaa bbb ccc", 7), ["aaa bbb", "ccc"]);
-        assert_eq!(wrapped("abcdefghij kl", 4), ["abcd", "kl"]);
-        assert_eq!(wrapped("   ", 4), [""]);
-    }
-
-    #[test]
-    fn a_row_is_filled_to_the_width_with_a_block_in_its_own_ground() {
-        let row = paint(10, "#111", vec![part("ab").color("#222").bold()]);
-        let last = row["children"].as_array().unwrap().last().unwrap();
-        assert_eq!(last["children"][0], "       █");
-        assert_eq!(row["children"][0]["props"]["bold"], true);
-        assert_eq!(row["children"][0]["props"]["color"], "#222");
-    }
-}

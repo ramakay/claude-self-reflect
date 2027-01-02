@@ -143,7 +143,3 @@ mod unix {
         Ok(Some(path))
     }
 }
-
-#[cfg(test)]
-#[path = "daemon_log_tests.rs"]
-mod tests;

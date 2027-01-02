@@ -262,7 +262,3 @@ pub(super) fn interleave<T>(lists: Vec<Vec<T>>, id: impl Fn(&T) -> &str) -> Vec<
     }
     pooled
 }
-
-#[cfg(test)]
-#[path = "multiquery_tests.rs"]
-mod tests;

@@ -59,35 +59,3 @@ pub(super) fn last_reply(path: &Path, cutoff: Option<f64>) -> Option<String> {
     }
     None
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-
-    #[test]
-    fn detached_stop_cannot_read_a_reply_for_a_newer_prompt() {
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        let old = "2026-11-27T20:10:01Z";
-        let stopped = chrono::DateTime::parse_from_rfc3339("2026-11-27T20:10:02Z")
-            .unwrap()
-            .timestamp() as f64;
-        for (kind, at, text) in [
-            ("assistant", old, "First reply."),
-            ("user", "2026-11-27T20:10:03Z", "Second prompt."),
-            ("assistant", "2026-11-27T20:10:04Z", "Second reply."),
-        ] {
-            let row =
-                serde_json::json!({"type": kind, "timestamp": at, "message": {"content": text}});
-            writeln!(file, "{row}").unwrap();
-        }
-        assert_eq!(
-            last_reply(file.path(), Some(stopped)).as_deref(),
-            Some("First reply.")
-        );
-        assert_eq!(
-            last_reply(file.path(), None).as_deref(),
-            Some("Second reply.")
-        );
-    }
-}

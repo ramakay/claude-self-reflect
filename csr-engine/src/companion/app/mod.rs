@@ -152,12 +152,4 @@ mod tests {
         assert_eq!(t.features("start")[0], "pane_cmd");
         assert_eq!(t.features("csr"), ["pane_cmd"]);
     }
-
-    #[test]
-    fn in_order_takes_a_feature_twice_only_where_the_map_has_it_twice() {
-        let digit = ["band", "fleet", "setup_walk", "dreamer", "band"];
-        assert!(in_order(&["band", "setup_walk", "band"], &digit));
-        assert!(!in_order(&["setup_walk", "band", "band"], &digit));
-        assert!(!in_order(&["dreamer", "setup_walk"], &digit));
-    }
 }

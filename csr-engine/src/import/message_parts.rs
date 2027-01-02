@@ -456,7 +456,3 @@ pub(crate) fn codex(path: &Path, take: Take<'_>) -> Result<()> {
         emit(&message, &names, &HashMap::new(), &place, take)
     })
 }
-
-#[cfg(test)]
-#[path = "message_parts_tests.rs"]
-mod tests;

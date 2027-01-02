@@ -8,8 +8,6 @@ pub(crate) fn fake_google_key() -> String {
 }
 
 pub(super) const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAADUlEQVR4AQECAP3/AAAAAgABfgUN0gAAAABJRU5ErkJggg==";
-pub(super) const GIF: &str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs=";
-pub(super) const WEBP: &str = "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA";
 
 // Put the synthetic key at a base64 quantum boundary inside an opaque chunk.
 fn embed_key(data: &mut [u8], start: usize) {
@@ -64,52 +62,4 @@ fn jpeg_bytes(encoded_len: usize) -> Vec<u8> {
 
 pub(crate) fn make_jpeg(encoded_len: usize) -> String {
     STANDARD.encode(jpeg_bytes(encoded_len))
-}
-
-pub(super) fn jpeg_with_key(encoded_len: usize) -> String {
-    let mut bytes = jpeg_bytes(encoded_len);
-    // First COM payload follows the 20-byte tagged prefix and 4-byte header.
-    embed_key(&mut bytes[24..], 24);
-    STANDARD.encode(bytes)
-}
-
-pub(super) fn large_gif(encoded: &str, encoded_len: usize) -> String {
-    let mut bytes = STANDARD.decode(encoded).unwrap();
-    let trailer = bytes.pop().unwrap();
-    if &bytes[..6] == b"GIF87a" {
-        // 87a predates the comment extension. Repeat the complete image block.
-        let frame = bytes[19..].to_vec();
-        while bytes.len() < encoded_len * 3 / 4 {
-            bytes.extend_from_slice(&frame);
-        }
-        bytes.push(trailer);
-        return STANDARD.encode(bytes);
-    }
-    bytes.extend_from_slice(&[0x21, 0xfe]); // comment extension
-    for block in vec![b' '; encoded_len * 3 / 4].chunks(255) {
-        bytes.push(block.len() as u8);
-        bytes.extend_from_slice(block);
-    }
-    bytes.extend_from_slice(&[0, trailer]);
-    STANDARD.encode(bytes)
-}
-
-pub(super) fn make_webp(encoded_len: usize) -> String {
-    let base = STANDARD.decode(WEBP).unwrap();
-    let mut bytes = Vec::from(&base[..12]);
-    // Extended 1x1 still with an XMP packet after the VP8 image.
-    bytes.extend_from_slice(b"VP8X\x0a\0\0\0\x04\0\0\0\0\0\0\0\0\0");
-    bytes.extend_from_slice(&base[12..]);
-    bytes.extend_from_slice(b"XMP ");
-    let mut packet = b"<x:xmpmeta xmlns:x='adobe:ns:meta/'>".to_vec();
-    packet.resize(encoded_len * 3 / 4, b' ');
-    packet.extend_from_slice(b"</x:xmpmeta>");
-    bytes.extend_from_slice(&(packet.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&packet);
-    if packet.len() % 2 == 1 {
-        bytes.push(0);
-    }
-    let size = (bytes.len() - 8) as u32;
-    bytes[4..8].copy_from_slice(&size.to_le_bytes());
-    STANDARD.encode(bytes)
 }

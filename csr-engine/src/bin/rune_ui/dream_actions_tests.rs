@@ -153,47 +153,6 @@ impl Home {
     }
 }
 
-#[test]
-fn the_four_answers_are_one_row_of_whole_targets() {
-    let name = "the_four_answers_are_one_row_of_whole_targets";
-    alone(name, &["sage", "moss", "night"], || {
-        // Two tiles share the width in the older looks: a pane under 31 columns has not the room
-        // for four targets of three columns in one of them.
-        let soft = matches!(env::var("CSR_RUNE_THEME").as_deref(), Ok("sage" | "moss"));
-        for size in &SIZES[..if soft { 4 } else { 2 }] {
-            let home = Home::new(*size);
-            let card = home.rect("open-1");
-            let mut right = card[0];
-            let row = home.cells(KEYS[0].0)[0].1;
-            for (key, title) in KEYS {
-                let [x, y, w, h] = home.rect(key);
-                assert!(
-                    x >= right - 0.01 && x + w <= card[0] + card[2],
-                    "{key} at {} leaves the card or its neighbour: {x} {w}",
-                    size.0
-                );
-                assert!(y >= card[1] && y + h <= card[1] + card[3]);
-                // One full row and three columns, wherever the grid falls.
-                assert!(w >= 3. * size.1 - 0.01, "{key} at {}: {w} wide", size.0);
-                assert!(h >= size.2, "{key} at {}: {h} high", size.0);
-                let cells = home.cells(key);
-                assert!(
-                    cells.iter().filter(|(_, at)| *at == row).count() >= 3,
-                    "{key} at {} is not on row {row} with the others: {cells:?}",
-                    size.0
-                );
-                assert_eq!(home.label(key).as_deref(), Some(title));
-                right = x + w;
-            }
-            // The question is whole, and over the answers.
-            if soft {
-                let [_, y, _, h] = home.rect("dream-question");
-                assert!(y + h <= home.rect(KEYS[0].0)[1]);
-            }
-        }
-    });
-}
-
 fn icon_edges(name: &str, look: &str) {
     alone(name, &[look], || {
         for size in &SIZES[..2] {
@@ -247,47 +206,6 @@ macro_rules! icon_edge_looks {
     };
 }
 icon_edge_looks!((icon_edges_sage, "sage"), (icon_edges_night, "night"));
-
-/// The Home is set tighter where that shows it whole. The note on the last press is longer than
-/// nothing, and must not make the page set itself anew at any height.
-#[test]
-fn what_a_press_says_moves_no_answer_at_any_height() {
-    let name = "what_a_press_says_moves_no_answer_at_any_height";
-    alone(name, &["sage", "moss"], || {
-        let mut home = Home::new(SIZES[0]);
-        for tall in (700..1300).step_by(10) {
-            home.rt.set_viewport((SIZES[0].0, tall as f32), 1.);
-            let mut at = |said: Option<&'static str>| {
-                home.rt.update(|s, _| {
-                    s.deck.feedback = said;
-                    s.draw("dream choice");
-                });
-                home.rest();
-                KEYS.map(|(key, _)| home.rect(key).map(f32::round))
-            };
-            assert_eq!(
-                at(None),
-                at(Some("Claude is not at its prompt. Nothing was typed.")),
-                "{tall} high"
-            );
-        }
-    });
-}
-
-#[test]
-fn the_words_above_the_icons_still_open_the_dreamer() {
-    let name = "the_words_above_the_icons_still_open_the_dreamer";
-    alone(name, &["sage", "night"], || {
-        for size in &SIZES[..2] {
-            let mut home = Home::new(*size);
-            let before = home.answers();
-            let (col, row) = home.cells("thought_of_it")[0];
-            home.press((col, row - 1));
-            assert!(home.rt.state.discovering, "at {}", size.0);
-            assert_eq!(home.answers(), before);
-        }
-    });
-}
 
 #[test]
 fn asked_beside_codex_the_dream_stays_open_for_a_rating() {

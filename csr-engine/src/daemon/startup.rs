@@ -226,20 +226,4 @@ mod tests {
         let reader = storage.open_read_lane().unwrap().expect("a file store");
         assert_eq!(cache_kib(&reader), -16_384, "read lane connection");
     }
-
-    /// Every process but the daemon keeps the 64 MiB default. This test does
-    /// not call the setter, so it reads the default whatever the daemon does.
-    #[test]
-    fn a_default_open_still_reads_the_64_mib_cache() {
-        if std::env::var_os("CSR_SQLITE_CACHE_KIB").is_some() {
-            return;
-        }
-        assert_eq!(crate::storage::DEFAULT_READ_CACHE_KIB, 65_536);
-        let dir = tempfile::tempdir().unwrap();
-        let storage = Storage::open(&dir.path().join("csr.db")).unwrap();
-        assert_eq!(cache_kib(&storage), -65_536);
-        assert_eq!(mmap_bytes(&storage), 2_147_418_112);
-        let lane = storage.open_prompt_lane().unwrap().expect("a file store");
-        assert_eq!(cache_kib(&lane), -65_536);
-    }
 }

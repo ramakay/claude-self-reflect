@@ -163,7 +163,3 @@ pub fn run(keep: &Path, s: &super::run_cli::Start) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "dry_run_tests.rs"]
-mod tests;

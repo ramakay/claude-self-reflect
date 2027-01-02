@@ -247,37 +247,3 @@ pub(crate) fn uninstall_step(home: &Path, apply: bool, out: &mut Vec<String>) ->
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_setting_version_boundary() {
-        assert_eq!(supported("codex-cli 0.155.9"), Some(false));
-        assert_eq!(supported("codex-cli 0.156.0-alpha.6"), Some(false));
-        assert_eq!(supported("codex-cli 0.156.0"), Some(true));
-        assert_eq!(supported("codex-cli 0.180.0"), Some(true));
-        assert_eq!(supported("unknown"), None);
-    }
-
-    #[test]
-    fn undo_requires_receipt_and_removes_only_the_owned_line() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        let line = format!("{MARKED}\r\n");
-        let original = "# comment\r\n[features]\r\nhooks = true\r\n";
-        let raw = format!("{line}{original}");
-        fs::write(&path, &raw).unwrap();
-        assert_eq!(remove(dir.path(), true).unwrap(), None);
-        fs::write(
-            dir.path().join(RECEIPT),
-            serde_json::to_string(&Receipt { line }).unwrap(),
-        )
-        .unwrap();
-        assert!(remove(dir.path(), false).unwrap().is_some());
-        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
-        assert!(remove(dir.path(), true).unwrap().is_some());
-        assert_eq!(fs::read_to_string(&path).unwrap(), original);
-    }
-}

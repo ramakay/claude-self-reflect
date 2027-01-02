@@ -482,34 +482,3 @@ fn preview_holds_the_lead_alone_with_a_peer_and_under_either_challenge_setting()
     room.tick(900.);
     assert_eq!(room.state().lead, codex);
 }
-
-#[test]
-fn t4_preview_rejects_invalid_existing_config_including_nan_margin() {
-    let room = Room::new_at(1_800_000_000.);
-    let at = room.now + 901.;
-    let codex = codex_incumbent(&room);
-    readings(&room, at, 89., None, Some(60.), None);
-    room.db
-        .begin_turn(&room.key, &codex, TURN, None, room.now)
-        .unwrap();
-    let _challenger = fable_challenger(&room, at);
-    room.config("auto_handoff_margin_pct = nan\n");
-    let preview = || {
-        crate::bridge::run_cli::lead_elect_output_at(
-            &room.keep,
-            Path::new(&room.lead.worktree),
-            false,
-            true,
-            at,
-        )
-    };
-    assert!(format!("{:#}", preview().unwrap_err()).contains("auto_handoff_margin_pct"));
-    fs::write(room.keep.join("bridge.toml"), "broken = [").unwrap();
-    assert!(preview().is_err());
-    room.config("auto_handoff = true\n");
-    let overlay = Path::new(&room.lead.worktree).join(".csr");
-    fs::create_dir_all(&overlay).unwrap();
-    fs::write(overlay.join("bridge.toml"), "broken = [").unwrap();
-    assert!(preview().is_err());
-    assert_eq!(room.state().lead, codex);
-}

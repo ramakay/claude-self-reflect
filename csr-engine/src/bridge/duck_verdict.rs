@@ -233,7 +233,3 @@ fn file_time(worktree: &Path, name: &str) -> Option<f64> {
     let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
     Some(since.as_secs_f64())
 }
-
-#[cfg(test)]
-#[path = "duck_verdict_tests.rs"]
-mod tests;

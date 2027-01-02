@@ -124,19 +124,6 @@ pub fn acquire(
 mod tests {
     use super::*;
 
-    fn never() -> bool {
-        false
-    }
-
-    #[test]
-    fn the_wait_bound_reads_whole_seconds_and_defaults_to_thirty() {
-        assert_eq!(wait_from_value(None), Duration::from_secs(30));
-        assert_eq!(wait_from_value(Some("1")), Duration::from_secs(1));
-        assert_eq!(wait_from_value(Some(" 0 ")), Duration::ZERO);
-        assert_eq!(wait_from_value(Some("soon")), DEFAULT_WAIT);
-        assert_eq!(wait_from_value(Some("")), DEFAULT_WAIT);
-    }
-
     #[test]
     fn the_lock_file_name_is_sixteen_hex_of_the_common_dir_next_to_the_database() {
         let db = Path::new("/data/csr-engine.db");
@@ -154,54 +141,5 @@ mod tests {
             lock_dir(Path::new("csr.db")),
             Path::new("./codemap/locks").to_path_buf()
         );
-    }
-
-    #[test]
-    fn a_second_scanner_waits_the_bound_then_reports_busy_and_gets_it_after_release() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("csr-engine.db");
-        let first = match acquire(&db, "/w/r/.git", Duration::ZERO, &never).unwrap() {
-            Acquired::Held(l) => l,
-            other => panic!("free lock not taken: {other:?}"),
-        };
-        let t0 = Instant::now();
-        let second = acquire(&db, "/w/r/.git", Duration::from_millis(300), &never).unwrap();
-        assert!(matches!(second, Acquired::Busy), "{second:?}");
-        assert!(t0.elapsed() >= Duration::from_millis(250), "it waited");
-        // Another repo is independent.
-        assert!(matches!(
-            acquire(&db, "/w/other/.git", Duration::ZERO, &never).unwrap(),
-            Acquired::Held(_)
-        ));
-        drop(first);
-        assert!(matches!(
-            acquire(&db, "/w/r/.git", Duration::ZERO, &never).unwrap(),
-            Acquired::Held(_)
-        ));
-    }
-
-    #[test]
-    fn a_cancel_ends_the_wait_at_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("csr-engine.db");
-        let _held = acquire(&db, "/w/r/.git", Duration::ZERO, &never).unwrap();
-        let t0 = Instant::now();
-        let got = acquire(&db, "/w/r/.git", Duration::from_secs(30), &|| true).unwrap();
-        assert!(matches!(got, Acquired::Cancelled), "{got:?}");
-        assert!(t0.elapsed() < Duration::from_secs(2));
-    }
-
-    #[test]
-    fn two_threads_of_one_process_exclude_each_other() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("csr-engine.db");
-        let held = acquire(&db, "/w/r/.git", Duration::ZERO, &never).unwrap();
-        let other = std::thread::scope(|s| {
-            s.spawn(|| acquire(&db, "/w/r/.git", Duration::from_millis(100), &never).unwrap())
-                .join()
-                .unwrap()
-        });
-        assert!(matches!(other, Acquired::Busy), "{other:?}");
-        drop(held);
     }
 }

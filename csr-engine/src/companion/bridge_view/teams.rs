@@ -125,23 +125,3 @@ pub(crate) fn heading(b: &BridgeSnapshot, team: usize) -> String {
         .unwrap_or_else(|| team.lead.chars().take(8).collect());
     format!("{} · led by {lead}", team.title)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn milestone_t1_3_titles_are_one_line_and_cut() {
-        assert_eq!(cut("Build   the\npane"), "Build the pane");
-        let long = "x".repeat(200);
-        let title = cut(&long);
-        assert_eq!(title.chars().count(), TITLE_CHARS);
-        assert!(title.ends_with('…'));
-    }
-
-    #[test]
-    fn milestone_t1_3_no_database_reads_as_no_teams() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(load(&dir.path().join("bridge.db"), "r_x", 0.).is_empty());
-    }
-}

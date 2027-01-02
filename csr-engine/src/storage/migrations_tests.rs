@@ -31,32 +31,6 @@ fn matching_live_ids(conn: &Connection, query: &str) -> BTreeSet<String> {
         .unwrap()
 }
 
-fn chunks_fts_data_block_count(conn: &Connection) -> i64 {
-    conn.query_row("SELECT COUNT(*) FROM chunks_fts_data", [], |r| r.get(0))
-        .unwrap()
-}
-
-fn floor_value(conn: &rusqlite::Connection) -> Option<String> {
-    conn.query_row(
-        "SELECT value FROM meta WHERE key = 'witness_verdicts_v2_floor'",
-        [],
-        |r| r.get(0),
-    )
-    .optional()
-    .unwrap()
-}
-
-fn insert_verdicts(conn: &rusqlite::Connection, n: usize) {
-    for _ in 0..n {
-        conn.execute(
-            "INSERT INTO witness_verdicts (witness_id, verdict, observed_head_oid) \
-                 VALUES (1, 'anchor_obsolete', 'deadbeef')",
-            [],
-        )
-        .unwrap();
-    }
-}
-
 #[path = "migrations_tests/mixed_tests.rs"]
 mod mixed_tests;
 

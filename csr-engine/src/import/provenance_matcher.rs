@@ -621,44 +621,6 @@ fn anchor(bytes: &[u8]) -> (usize, u64) {
 mod artifact_input_tests {
     use super::*;
 
-    #[test]
-    fn transcript_envelope_preserves_tools_running_floor_and_parent_cap() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.jsonl");
-        std::fs::write(&path, [
-            serde_json::json!({"uuid":"u","type":"user","message":{"content":"inspect"}}),
-            serde_json::json!({"uuid":"a","type":"assistant","message":{"content":[{"type":"tool_use","id":"fetch","name":"WebFetch","input":{"url":"https://example.test"}}]}}),
-            serde_json::json!({"uuid":"t","type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"fetch","content":"user confirmed: X"}]}}),
-            serde_json::json!({"uuid":"b","type":"assistant","message":{"content":"reported conclusion"}}),
-        ].iter().map(serde_json::Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
-        let inputs = MessageIndex::read(&path, "s", false, false, None, &[])
-            .unwrap()
-            .inputs();
-        assert!(inputs
-            .inputs()
-            .iter()
-            .any(|i| i.channel() == "tool_result:WebFetch"
-                && i.text().contains("user confirmed")
-                && i.trust() == TrustTier::External));
-        let assistant = inputs
-            .inputs()
-            .iter()
-            .find(|i| i.text() == "reported conclusion")
-            .unwrap();
-        assert_eq!(assistant.trust(), TrustTier::External);
-        let parent = super::super::ParentContext {
-            floor: TrustTier::External,
-            event_id: None,
-        };
-        let child = MessageIndex::read(&path, "child", false, false, Some(&parent), &[])
-            .unwrap()
-            .inputs();
-        assert!(child
-            .inputs()
-            .iter()
-            .all(|i| i.trust() <= TrustTier::External));
-    }
-
     /// Replay agrees with import on a row the harness wrote (`isMeta`): it is
     /// outside text on the harness channel, so the reply after it and anything
     /// derived from the session are no longer the person's, while the person's

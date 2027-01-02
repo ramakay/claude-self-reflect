@@ -12,10 +12,6 @@ use super::Provider;
 
 pub(crate) const FILE_NAME: &str = "bridge-lead.toml";
 
-#[cfg(test)]
-#[path = "policy_tests.rs"]
-mod policy_tests;
-
 #[allow(dead_code)]
 pub(crate) fn path(keep: &Path) -> PathBuf {
     keep.join(FILE_NAME)

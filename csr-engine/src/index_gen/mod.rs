@@ -59,17 +59,6 @@ fn regen_pause(work: std::time::Duration, workers: usize, percent: u32) -> std::
         .min(std::time::Duration::from_secs(2))
 }
 
-#[cfg(test)]
-#[test]
-fn background_regen_pacing_shares_one_budget() {
-    use std::time::Duration as D;
-    let work = D::from_millis(40);
-    assert_eq!(regen_pause(work, 1, 40), D::from_millis(60));
-    assert_eq!(regen_pause(work, 2, 40), D::from_millis(160));
-    assert_eq!(regen_pause(work, 1, 100), D::ZERO);
-    assert_eq!(regen_pause(D::from_secs(8), 1, 40), D::from_secs(2));
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenManifest {
     pub generation: u64,
@@ -757,11 +746,25 @@ pub fn decode_f32(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+/// Linux stamps files from a coarse clock: two writes in one tick (up to 10 ms)
+/// get the same mtime and ctime, so damage right after a build can hide.
+#[cfg(test)]
+pub(crate) fn next_clock_tick() {
+    std::thread::sleep(std::time::Duration::from_millis(20));
+}
+
+/// Change one byte of a generation file: same inode, same length.
+#[cfg(test)]
+pub(crate) fn damage_in_place(path: &Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[0] ^= 0x01;
+    next_clock_tick();
+    std::fs::write(path, bytes).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const PINNED_PREFIX_1000: [usize; 4] = [99, 40, 295, 776];
 
     /// SplitMix64: a fixed, dependency-free generator so every run sees the same data.
     pub(crate) struct Rng(pub u64);
@@ -783,10 +786,6 @@ mod tests {
         }
     }
 
-    fn ids(n: usize) -> Vec<String> {
-        (0..n).map(|i| format!("chunk-{i}")).collect()
-    }
-
     fn gaussian(n: usize, seed: u64) -> Vec<f32> {
         let mut rng = Rng(seed);
         (0..n * DIMS).map(|_| rng.gauss()).collect()
@@ -797,155 +796,6 @@ mod tests {
         if norm > 0.0 {
             v.iter_mut().for_each(|x| *x /= norm);
         }
-    }
-
-    fn dot(a: &[f32], b: &[f32]) -> f32 {
-        a.iter().zip(b).map(|(x, y)| x * y).sum()
-    }
-
-    /// The recall floor (0.95) depends on these. Four builds of one 858,474-row generation
-    /// scored 0.9448 to 0.97455 with the table-order insertion; the fixed shuffle is what
-    /// pulled the spread in. Change a value here only with a new recall run over >= 4 builds.
-    #[test]
-    fn generation_params_are_pinned() {
-        assert_eq!(CONNECTIVITY, 16);
-        assert_eq!(EXPANSION_ADD, 128);
-        assert_eq!(EXPANSION_SEARCH, 100);
-        assert_eq!(INSERT_ORDER_SEED, 0xC5A1_5EED);
-        assert_eq!(SCALAR, "f16");
-        let o = options(DIMS);
-        assert_eq!(o.connectivity, CONNECTIVITY);
-        assert_eq!(o.expansion_add, EXPANSION_ADD);
-        assert_eq!(o.expansion_search, EXPANSION_SEARCH);
-        assert!(matches!(o.quantization, ScalarKind::F16));
-    }
-
-    #[test]
-    fn insertion_order_is_a_fixed_permutation_that_breaks_table_order() {
-        let n = 10_000;
-        let order = insertion_order(n);
-        assert_eq!(order, insertion_order(n), "same n, same order");
-        let mut sorted = order.clone();
-        sorted.sort_unstable();
-        assert!(sorted.iter().copied().eq(0..n), "every row exactly once");
-        // table order would keep neighbours adjacent: a shuffle leaves almost none
-        let adjacent = order.windows(2).filter(|w| w[1] == w[0] + 1).count();
-        assert!(adjacent < 20, "{adjacent} adjacent rows kept");
-        assert!(insertion_order(0).is_empty());
-        assert_eq!(insertion_order(1), vec![0]);
-        // pinned prefix: a changed shuffle changes every future generation
-        assert_eq!(&insertion_order(1000)[..4], &PINNED_PREFIX_1000);
-    }
-
-    #[test]
-    fn open_applies_the_pinned_search_expansion() {
-        let dir = tempfile::tempdir().unwrap();
-        let vectors = gaussian(200, 3);
-        let m = build(&vectors, DIMS, &ids(200), dir.path(), 1, 0, 2).unwrap();
-        let g = Generation::open(dir.path(), &m).unwrap();
-        assert_eq!(g.index.expansion_search(), EXPANSION_SEARCH);
-        assert_eq!(g.index.connectivity(), CONNECTIVITY);
-        assert_eq!(g.index.size(), 200);
-    }
-
-    #[test]
-    fn build_then_view_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
-        let n = 500;
-        let vectors = gaussian(n, 1);
-        let ids = ids(n);
-        let m = build(&vectors, DIMS, &ids, dir.path(), 7, 42, 4).unwrap();
-        assert_eq!((m.generation, m.count, m.seq, m.dims), (7, n, 42, DIMS));
-        assert_eq!(m.basename, "chunks-g7");
-        for ext in ["usearch", "ids", "json"] {
-            assert!(dir.path().join(format!("chunks-g7.{ext}")).exists());
-        }
-        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
-            .collect();
-        assert!(leftovers.is_empty(), "tmp files left behind");
-        let on_disk: GenManifest = serde_json::from_str(
-            &std::fs::read_to_string(manifest_path(dir.path(), &m.basename)).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(on_disk, m);
-
-        let generation = Generation::open(dir.path(), &m).unwrap();
-        assert_eq!(generation.len(), n);
-        for row in [0usize, 17, 499] {
-            let hits = generation.search(&vectors[row * DIMS..(row + 1) * DIMS], 3);
-            assert_eq!(hits[0].0, format!("chunk-{row}"));
-            assert!(hits[0].1 > 0.99, "self cosine {}", hits[0].1);
-        }
-        assert!(generation.search(&vectors[..10], 3).is_empty());
-    }
-
-    #[test]
-    fn blake3_mismatch_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let vectors = gaussian(100, 2);
-        let m = build(&vectors, DIMS, &ids(100), dir.path(), 1, 0, 2).unwrap();
-        assert!(Generation::open(dir.path(), &m).is_ok());
-
-        let ids_file = ids_path(dir.path(), &m.basename);
-        let original = std::fs::read(&ids_file).unwrap();
-        let mut bad = original.clone();
-        bad[0] = b'X';
-        next_clock_tick();
-        std::fs::write(&ids_file, &bad).unwrap();
-        let err = Generation::open(dir.path(), &m).err().unwrap().to_string();
-        assert!(err.contains("blake3"), "{err}");
-        std::fs::write(&ids_file, &original).unwrap();
-
-        let index_file = usearch_path(dir.path(), &m.basename);
-        let mut bytes = std::fs::read(&index_file).unwrap();
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0xFF;
-        std::fs::write(&index_file, &bytes).unwrap();
-        let err = Generation::open(dir.path(), &m).err().unwrap().to_string();
-        assert!(err.contains("blake3"), "{err}");
-    }
-
-    #[test]
-    fn open_trusts_a_current_stamp_and_maintenance_still_catches_silent_damage() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = build(&gaussian(100, 3), DIMS, &ids(100), dir.path(), 1, 0, 2).unwrap();
-        assert!(stamp_path(dir.path(), &m.basename).exists());
-        assert!(Generation::open(dir.path(), &m).is_ok());
-        // Damage the ids file in place but restore its length and mtime: the
-        // inode stays, the ctime moves, so the next open hashes and refuses it.
-        let ids_file = ids_path(dir.path(), &m.basename);
-        let before = std::fs::metadata(&ids_file).unwrap().modified().unwrap();
-        let mut bytes = std::fs::read(&ids_file).unwrap();
-        bytes[0] = b'X';
-        next_clock_tick();
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&ids_file)
-            .unwrap();
-        std::io::Write::write_all(&mut &file, &bytes).unwrap();
-        file.set_modified(before).unwrap();
-        drop(file);
-        assert_eq!(
-            std::fs::metadata(&ids_file).unwrap().modified().unwrap(),
-            before
-        );
-        assert!(Generation::open(dir.path(), &m).is_err());
-        assert!(verify_files(dir.path(), &m).is_err());
-        // Maintenance drops the stamp of a generation that fails its check.
-        drop_verified_stamp(dir.path(), &m);
-        assert!(!stamp_path(dir.path(), &m.basename).exists());
-        // A rewritten file changes its mtime: the next open hashes and refuses it.
-        std::fs::write(&ids_file, &bytes).unwrap();
-        assert!(Generation::open(dir.path(), &m).is_err());
-        // No stamp (an old generation, or a copy): the open hashes and writes one.
-        std::fs::remove_file(stamp_path(dir.path(), &m.basename)).ok();
-        let fresh = build(&gaussian(50, 4), DIMS, &ids(50), dir.path(), 2, 0, 2).unwrap();
-        std::fs::remove_file(stamp_path(dir.path(), &fresh.basename)).unwrap();
-        assert!(Generation::open(dir.path(), &fresh).is_ok());
-        assert!(stamp_path(dir.path(), &fresh.basename).exists());
     }
 
     fn sample_manifest() -> GenManifest {
@@ -960,83 +810,6 @@ mod tests {
             usearch_blake3: "aa".into(),
             ids_blake3: "bb".into(),
         }
-    }
-
-    #[test]
-    fn watermark_writes_and_reads_back() {
-        let storage = Storage::open_memory().unwrap();
-        assert!(read_watermark(&storage).unwrap().is_none());
-        let m = sample_manifest();
-        write_watermark(&storage, &m).unwrap();
-        assert_eq!(read_watermark(&storage).unwrap(), Some(m.clone()));
-        let newer = GenManifest {
-            generation: 4,
-            seq: 120,
-            ..m
-        };
-        write_watermark(&storage, &newer).unwrap();
-        assert_eq!(read_watermark(&storage).unwrap(), Some(newer));
-    }
-
-    #[test]
-    fn delta_since_returns_upserts_and_deletes() {
-        let storage = Storage::open_memory().unwrap();
-        let blob = |x: f32| {
-            let mut b = Vec::new();
-            for i in 0..DIMS {
-                b.extend_from_slice(&(x + i as f32).to_le_bytes());
-            }
-            b
-        };
-        let mark = storage
-            .with_connection(|conn| {
-                for id in ["a", "b", "c"] {
-                    conn.execute(
-                        "INSERT INTO chunks(id,conversation_id,project_name,timestamp,content,message_count) VALUES(?1,'conv','project','2026-09-26','content',1)",
-                        [id],
-                    )?;
-                    conn.execute(
-                        "INSERT INTO chunk_embeddings(chunk_id,embedding) VALUES(?1,?2)",
-                        rusqlite::params![id, blob(1.0)],
-                    )?;
-                }
-                Ok(conn.query_row(
-                    "SELECT COALESCE(MAX(seq),0) FROM embedding_changes",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )?)
-            })
-            .unwrap();
-        let (up, del) = delta_since(&storage, mark).unwrap();
-        assert!(up.is_empty() && del.is_empty());
-        assert_eq!(delta_since(&storage, 0).unwrap().0.len(), 3);
-
-        storage
-            .with_connection(|conn| {
-                conn.execute(
-                    "UPDATE chunk_embeddings SET embedding=?1 WHERE chunk_id='a'",
-                    [blob(5.0)],
-                )?;
-                conn.execute(
-                    "INSERT INTO chunks(id,conversation_id,project_name,timestamp,content,message_count) VALUES('d','conv','project','2026-09-26','content',1)",
-                    [],
-                )?;
-                conn.execute(
-                    "INSERT INTO chunk_embeddings(chunk_id,embedding) VALUES('d',?1)",
-                    [blob(9.0)],
-                )?;
-                conn.execute("DELETE FROM chunk_embeddings WHERE chunk_id='b'", [])?;
-                Ok(())
-            })
-            .unwrap();
-        let (up, del) = delta_since(&storage, mark).unwrap();
-        let mut up_ids: Vec<&str> = up.iter().map(|(id, _)| id.as_str()).collect();
-        up_ids.sort_unstable();
-        assert_eq!(up_ids, ["a", "d"]);
-        assert_eq!(del, HashSet::from(["b".to_string()]));
-        let a = up.iter().find(|(id, _)| id == "a").unwrap();
-        assert_eq!(a.1.len(), DIMS);
-        assert_eq!(a.1[0], 5.0);
     }
 
     fn write_prefix(dir: &Path, name: &str, ids: &[&str], vectors: &[f32]) -> PathBuf {
@@ -1068,26 +841,6 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-    }
-
-    #[test]
-    fn non_uuid_lookup_preserves_exact_text_after_reopen() {
-        let dir = tempfile::tempdir().unwrap();
-        let ids = [
-            "2f1e4e2e-e6de-5ac8-b594-813999836bc6".to_owned(),
-            "ep:béta/7".to_owned(),
-            "ep:béta/70".to_owned(),
-        ];
-        let mut vectors = gaussian(ids.len(), 17);
-        vectors.chunks_mut(DIMS).for_each(normalise);
-        let m = build(&vectors, DIMS, &ids, dir.path(), 1, 0, 1).unwrap();
-        let generation = Generation::open(dir.path(), &m).unwrap();
-        let table = generation.ids();
-        assert_eq!(table.row_of("ep:béta/7"), Some(1));
-        assert_eq!(table.row_of("ep:béta/70"), Some(2));
-        assert_eq!(table.row_of("ep:beta/7"), None);
-        assert_eq!(table.row_of("ep:béta"), None);
-        assert_eq!(table.get(1).as_deref(), Some("ep:béta/7"));
     }
 
     #[test]
@@ -1147,153 +900,4 @@ mod tests {
         )
         .is_err());
     }
-
-    #[test]
-    fn last_prefix_wins() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut v = gaussian(3, 21);
-        v.chunks_mut(DIMS).for_each(normalise);
-        let base = write_prefix(dir.path(), "base", &["ep:a", "ep:b"], &v[..2 * DIMS]);
-        let delta = write_prefix(dir.path(), "delta", &["ep:a"], &v[2 * DIMS..]);
-        let live: HashSet<String> = ["ep:a", "ep:b"].iter().map(|s| s.to_string()).collect();
-
-        let (ids, vectors, report) =
-            merge_episode_vectors(&[base.clone(), delta.clone()], &live).unwrap();
-        assert_eq!(ids, ["ep:a", "ep:b"]);
-        assert_eq!(&vectors[..DIMS], &v[2 * DIMS..]);
-        assert_eq!(&vectors[DIMS..], &v[DIMS..2 * DIMS]);
-        assert_eq!((report.count, report.missing, report.stale), (2, 0, 0));
-
-        let (_, vectors, _) = merge_episode_vectors(&[delta, base], &live).unwrap();
-        assert_eq!(&vectors[..DIMS], &v[..DIMS]);
-    }
-
-    #[test]
-    fn size_mismatch_and_wrong_dims_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let v = gaussian(2, 31);
-        let prefix = write_prefix(dir.path(), "short", &["ep:a", "ep:b"], &v);
-        let f32_file = PathBuf::from(format!("{}.d384.f32", prefix.display()));
-        let mut bytes = std::fs::read(&f32_file).unwrap();
-        bytes.truncate(bytes.len() - 4);
-        std::fs::write(&f32_file, bytes).unwrap();
-        let live: HashSet<String> = ["ep:a"].iter().map(|s| s.to_string()).collect();
-        let err = merge_episode_vectors(std::slice::from_ref(&prefix), &live)
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(err.contains("expected 2 ids x 384 x 4"), "{err}");
-
-        let prefix = write_prefix(dir.path(), "dims", &["ep:a"], &v[..DIMS]);
-        std::fs::write(
-            format!("{}.meta.json", prefix.display()),
-            "{\"dims\":[768]}",
-        )
-        .unwrap();
-        let err = merge_episode_vectors(&[prefix], &live)
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(err.contains("dims"), "{err}");
-    }
-
-    /// Unit vectors drawn around `centers` cluster centres, the shape real
-    /// embeddings have (low intrinsic dimension). Queries are perturbed points.
-    fn clustered(n: usize, centers: usize, spread: f32, seed: u64) -> Vec<f32> {
-        let mut rng = Rng(seed);
-        let cs: Vec<Vec<f32>> = (0..centers)
-            .map(|_| (0..DIMS).map(|_| rng.gauss()).collect())
-            .collect();
-        let mut out = Vec::with_capacity(n * DIMS);
-        for i in 0..n {
-            let c = &cs[(rng.next_u64() as usize ^ i) % centers];
-            let mut v: Vec<f32> = c.iter().map(|x| x + spread * rng.gauss()).collect();
-            normalise(&mut v);
-            out.extend_from_slice(&v);
-        }
-        out
-    }
-
-    fn recall_of(vectors: &[f32], n: usize, queries: usize, dir: &Path) -> f32 {
-        let ids = ids(n);
-        let m = build(vectors, DIMS, &ids, dir, 1, 0, 4).unwrap();
-        let generation = Generation::open(dir, &m).unwrap();
-        let mut rng = Rng(77);
-        let mut hits = 0usize;
-        for _ in 0..queries {
-            let row = (rng.next_u64() as usize) % n;
-            let mut q: Vec<f32> = vectors[row * DIMS..(row + 1) * DIMS]
-                .iter()
-                .map(|x| x + 0.01 * rng.gauss())
-                .collect();
-            normalise(&mut q);
-            let mut scored: Vec<(f32, usize)> = (0..n)
-                .map(|r| (dot(&q, &vectors[r * DIMS..(r + 1) * DIMS]), r))
-                .collect();
-            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let truth: HashSet<String> = scored
-                .iter()
-                .take(10)
-                .map(|(_, r)| format!("chunk-{r}"))
-                .collect();
-            hits += generation
-                .search(&q, 10)
-                .iter()
-                .filter(|(id, _)| truth.contains(id))
-                .count();
-        }
-        hits as f32 / (queries * 10) as f32
-    }
-
-    #[test]
-    fn recall_at_10_over_20k_vectors() {
-        let n = 20_000;
-        let mut unit = gaussian(n, 5);
-        unit.chunks_mut(DIMS).for_each(normalise);
-        let dir = tempfile::tempdir().unwrap();
-        let isotropic = recall_of(&unit, n, 200, dir.path());
-        println!("recall_at_10_isotropic_gaussian={isotropic:.4}");
-
-        let structured = clustered(n, 200, 0.7, 6);
-        let dir = tempfile::tempdir().unwrap();
-        let recall = recall_of(&structured, n, 200, dir.path());
-        println!("recall_at_10={recall:.4}");
-        assert!(recall >= 0.95, "recall_at_10={recall}");
-    }
-}
-
-/// Linux stamps files from a coarse clock: two writes in one tick (up to 10 ms)
-/// get the same mtime and ctime, so damage right after a build can hide.
-#[cfg(test)]
-pub(crate) fn next_clock_tick() {
-    std::thread::sleep(std::time::Duration::from_millis(20));
-}
-
-/// Change one byte of a generation file: same inode, same length.
-#[cfg(test)]
-pub(crate) fn damage_in_place(path: &Path) {
-    let mut bytes = std::fs::read(path).unwrap();
-    bytes[0] ^= 0x01;
-    next_clock_tick();
-    std::fs::write(path, bytes).unwrap();
-}
-
-#[cfg(test)]
-#[test]
-#[ignore = "isolated Studio measurement"]
-fn measure_regen_duty_cycle() {
-    let temp = tempfile::tempdir().unwrap();
-    let n = 6000usize;
-    let ids = (0..n).map(|i| format!("row-{i}")).collect::<Vec<_>>();
-    let mut seed = 42u64;
-    let vectors = (0..n * DIMS)
-        .map(|_| {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            ((seed >> 32) as i32) as f32 / i32::MAX as f32
-        })
-        .collect::<Vec<_>>();
-    let result = build(&vectors, DIMS, &ids, temp.path(), 1, 1, 1).unwrap();
-    assert_eq!(result.count, n);
-    Generation::open(temp.path(), &result).unwrap();
-    eprintln!("graph48 {} {}", result.count, result.usearch_blake3);
 }

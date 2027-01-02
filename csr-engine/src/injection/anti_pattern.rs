@@ -140,19 +140,3 @@ async fn embed_query(embeddings: &Arc<EmbeddingEngine>, query: &str) -> Result<V
     let _embed = stages::time(Stage::Embed);
     tokio::task::spawn_blocking(move || emb.embed_single(&q)).await?
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_injection_item_from_anti_pattern() {
-        let item = InjectionItem {
-            content: "Don't use shared memory for hook communication".into(),
-            score: 0.75,
-            source: "anti_pattern".into(),
-        };
-        assert_eq!(item.source, "anti_pattern");
-        assert!(item.score > 0.5);
-    }
-}

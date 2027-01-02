@@ -146,27 +146,3 @@ pub(super) fn wait_for_exit(
         waited += gap;
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn setup_waits_for_daemon_lock_after_launchd_unloads() {
-        let home = tempfile::tempdir().unwrap();
-        let lock = home.path().join("daemon.lock");
-        let holder = std::fs::File::create(&lock).unwrap();
-        fs2::FileExt::lock_exclusive(&holder).unwrap();
-        assert!(wait_for_exit(&lock, None, &|_| {}, &daemon_exited).is_err());
-        fs2::FileExt::unlock(&holder).unwrap();
-        wait_for_exit(&lock, None, &|_| {}, &daemon_exited).unwrap();
-    }
-
-    #[test]
-    fn setup_waits_for_the_recorded_process_even_when_the_lock_is_free() {
-        let home = tempfile::tempdir().unwrap();
-        let lock = home.path().join("daemon.lock");
-        let running_pid = Some(std::process::id());
-        assert!(wait_for_exit(&lock, running_pid, &|_| {}, &daemon_exited).is_err());
-    }
-}

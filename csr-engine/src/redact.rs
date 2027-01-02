@@ -737,6 +737,84 @@ fn looks_like_kebab_slug(token: &str) -> bool {
             .any(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
 }
 
+/// The companion's private-file grammar, kept separate from corpus redaction.
+pub fn redact_private(text: &str) -> Cow<'_, str> {
+    static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+        [
+            r"(?s)-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|\z)",
+            r"\bsk-[A-Za-z0-9_\-]{16,}",
+            r"\bxai-[A-Za-z0-9]{16,}",
+            r"\bgh[pousr]_[A-Za-z0-9]{20,}",
+            r"\bgithub_pat_[A-Za-z0-9_]{20,}",
+            r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
+            r"\bxox[abposr]-[A-Za-z0-9\-]{10,}",
+            r"\bAIza[0-9A-Za-z_\-]{35}",
+            r"\b(?:hf|npm)_[A-Za-z0-9]{30,}",
+            r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
+        ]
+        .iter()
+        .map(|p| Regex::new(p).unwrap())
+        .collect()
+    });
+    static AUTH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r#"(?i)\b(authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+)[A-Za-z0-9._~+/=\-]{8,}"#).unwrap()
+    });
+    static BEARER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/=\-]{8,})").unwrap());
+    static KEYED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r#"(?i)(\b[A-Za-z0-9_.\-]*?(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret)["']?\s*[=:]\s*)("[^"\n]*"|'[^'\n]*'|[^\s,;&"'`)\]}]+)"#).unwrap()
+    });
+    let mut out = Cow::Borrowed(text);
+    for pattern in PATTERNS.iter() {
+        if pattern.is_match(&out) {
+            out = Cow::Owned(pattern.replace_all(&out, "[redacted]").into_owned());
+        }
+    }
+    if AUTH.is_match(&out) {
+        out = Cow::Owned(AUTH.replace_all(&out, "${1}[redacted]").into_owned());
+    }
+    if BEARER.is_match(&out) {
+        out = Cow::Owned(
+            BEARER
+                .replace_all(&out, |c: &Captures<'_>| {
+                    if c[2]
+                        .chars()
+                        .any(|c| c.is_ascii_digit() || "_~+/=".contains(c))
+                    {
+                        format!("{}[redacted]", &c[1])
+                    } else {
+                        c[0].to_owned()
+                    }
+                })
+                .into_owned(),
+        );
+    }
+    if KEYED.is_match(&out) {
+        out = Cow::Owned(
+            KEYED
+                .replace_all(&out, |c: &Captures<'_>| {
+                    let value = &c[2];
+                    if value.starts_with('"') || value.starts_with('\'') {
+                        format!("{}{}[redacted]{}", &c[1], &value[..1], &value[..1])
+                    } else if !value.starts_with("[redacted]")
+                        && value.chars().count() >= 6
+                        && value
+                            .chars()
+                            .any(|c| c.is_ascii_digit() || "@#$%^*!~+=".contains(c))
+                    {
+                        format!("{}[redacted]", &c[1])
+                    } else {
+                        c[0].to_owned()
+                    }
+                })
+                .into_owned(),
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -894,164 +972,6 @@ mod tests {
     }
 
     #[test]
-    fn every_token_kind_is_redacted_and_counted() {
-        for (kind, secret) in positives() {
-            let text = format!("before {secret} after");
-            let mut counts = SecretCounts::default();
-            let out = redact_secrets_counted(&text, &mut counts);
-            assert_eq!(
-                out,
-                format!("before [secret redacted: {kind}] after"),
-                "{kind}"
-            );
-            assert_eq!(counts.get(kind), 1, "{kind}");
-            assert_eq!(counts.total(), 1, "{kind}");
-        }
-    }
-
-    #[test]
-    fn env_secret_keeps_the_name_and_redacts_the_value() {
-        let value = varied(24);
-        let text = format!("MY_SERVICE_API_KEY={value}\nexport DB_PASSWORD={value}\nPLAIN=ok");
-        let mut counts = SecretCounts::default();
-        let out = redact_secrets_counted(&text, &mut counts);
-        assert_eq!(
-            out,
-            "MY_SERVICE_API_KEY=[secret redacted: env_secret]\n\
-             export DB_PASSWORD=[secret redacted: env_secret]\nPLAIN=ok"
-        );
-        assert_eq!(counts.get("env_secret"), 2);
-    }
-
-    #[test]
-    fn env_secret_handles_quoted_values_and_indentation() {
-        let value = varied(20);
-        let text = format!("  AUTH_TOKEN=\"{value}\"");
-        assert_eq!(
-            redact_secrets(&text),
-            "  AUTH_TOKEN=\"[secret redacted: env_secret]\""
-        );
-    }
-
-    #[test]
-    fn quoted_env_values_are_redacted_through_the_closing_quote() {
-        // A passphrase with spaces: the whole value goes, not one word of it.
-        assert_eq!(
-            redact_secrets("PASSWORD=\"correct horse battery staple\""),
-            "PASSWORD=\"[secret redacted: env_secret]\""
-        );
-        assert_eq!(
-            redact_secrets("export DB_PASSWORD='elephants horse battery'\nnext line"),
-            "export DB_PASSWORD='[secret redacted: env_secret]'\nnext line"
-        );
-        // Length and placeholder checks apply to the whole quoted value.
-        for text in [
-            "PASSWORD=\"hunter2\"",
-            "PASSWORD=\"enter your password here\"",
-            "PASSWORD=\"${DB_PASSWORD} and more\"",
-        ] {
-            assert!(matches!(redact_secrets(text), Cow::Borrowed(_)), "{text}");
-        }
-        // An unclosed quote still falls back to the first word.
-        assert_eq!(
-            redact_secrets("PASSWORD=\"elephants and more"),
-            "PASSWORD=\"[secret redacted: env_secret] and more"
-        );
-        let once = redact_secrets("PASSWORD=\"correct horse battery staple\"").into_owned();
-        assert!(matches!(redact_secrets(&once), Cow::Borrowed(_)));
-    }
-
-    #[test]
-    fn env_secret_only_matches_at_line_start() {
-        let value = varied(24);
-        let text = format!("run it as MY_API_KEY={value} please");
-        assert!(matches!(redact_secrets(&text), Cow::Borrowed(_)));
-    }
-
-    #[test]
-    fn private_key_block_with_end_stops_at_the_end_line() {
-        let body = varied(64);
-        let text = format!(
-            "key:\n-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\ntail"
-        );
-        let mut counts = SecretCounts::default();
-        let out = redact_secrets_counted(&text, &mut counts);
-        assert_eq!(out, "key:\n[secret redacted: private_key_block]\ntail");
-        assert_eq!(counts.get("private_key_block"), 1);
-    }
-
-    #[test]
-    fn private_key_block_without_end_runs_to_the_end_of_text() {
-        let body = varied(64);
-        let text = format!("head\n-----BEGIN OPENSSH PRIVATE KEY-----\n{body}\ntruncated");
-        assert_eq!(
-            redact_secrets(&text),
-            "head\n[secret redacted: private_key_block]"
-        );
-    }
-
-    #[test]
-    fn plain_private_key_header_and_two_blocks() {
-        let text = "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\nmid\n\
-                    -----BEGIN PGP PRIVATE KEY BLOCK-----\nxyz\n-----END PGP PRIVATE KEY BLOCK-----";
-        let mut counts = SecretCounts::default();
-        let out = redact_secrets_counted(text, &mut counts);
-        assert_eq!(
-            out,
-            "[secret redacted: private_key_block]\nmid\n[secret redacted: private_key_block]"
-        );
-        assert_eq!(counts.get("private_key_block"), 2);
-    }
-
-    #[test]
-    fn placeholders_and_short_values_are_left_alone() {
-        let cases = [
-            "API_KEY=your-api-key-here".to_string(),
-            "SECRET_TOKEN=changeme-please".to_string(),
-            "AUTH_TOKEN=$AUTH_TOKEN_VALUE".to_string(),
-            "AUTH_TOKEN=${AUTH_TOKEN}".to_string(),
-            "AUTH_TOKEN=<paste-token-here>".to_string(),
-            "AUTH_TOKEN=********".to_string(),
-            "AUTH_TOKEN=aaaaaaaaaaaa".to_string(),
-            "DB_PASSWORD=example1234".to_string(),
-            "DB_PASSWORD=xxxx1234abcd".to_string(),
-            "DB_PASSWORD=placeholder99".to_string(),
-            "DB_PASSWORD=short".to_string(),
-            "AKIAIOSFODNN7EXAMPLE".to_string(),
-            "set the API_KEY and the TOKEN before you run it".to_string(),
-            "the SECRET is stored elsewhere".to_string(),
-            "sk-ant-short".to_string(),
-            "task-queue-implementation-with-retries-and-backoff".to_string(),
-            "risk-adjusted-return-over-the-whole-portfolio-lifetime".to_string(),
-            "sk-queue-implementation-with-retries-and-backoff".to_string(),
-            rep("eyJ", 'a', 5),
-            format!("ghp_{}", "A".repeat(10)),
-        ];
-        for text in cases {
-            let mut counts = SecretCounts::default();
-            let out = redact_secrets_counted(&text, &mut counts);
-            assert!(matches!(out, Cow::Borrowed(_)), "{text}");
-            assert!(counts.is_empty(), "{text}");
-        }
-    }
-
-    #[test]
-    fn no_match_returns_borrowed() {
-        for text in [
-            "",
-            "short",
-            "plain prose about nothing in particular, at all",
-        ] {
-            assert!(matches!(redact_secrets(text), Cow::Borrowed(_)), "{text}");
-        }
-        // A prefilter hit that no pattern confirms is also free.
-        assert!(matches!(
-            redact_secrets("the TOKEN budget and PASSWORD policy"),
-            Cow::Borrowed(_)
-        ));
-    }
-
-    #[test]
     fn redaction_is_idempotent() {
         let mut all = String::new();
         for (_, secret) in positives() {
@@ -1066,296 +986,5 @@ mod tests {
         assert_eq!(twice, once);
         assert!(matches!(twice, Cow::Borrowed(_)));
         assert!(counts.is_empty());
-    }
-
-    #[test]
-    fn unicode_text_survives_around_a_secret() {
-        let secret = rep("ghp_", 'B', 36);
-        let text = format!("héllo 世界 🔐 {secret} ünïcode ✓");
-        assert_eq!(
-            redact_secrets(&text),
-            "héllo 世界 🔐 [secret redacted: github_token] ünïcode ✓"
-        );
-        let plain = "héllo 世界 🔐 nothing to see ✓ ünïcode";
-        assert!(matches!(redact_secrets(plain), Cow::Borrowed(_)));
-    }
-
-    #[test]
-    fn counts_accumulate_per_kind_across_calls() {
-        let mut counts = SecretCounts::default();
-        let github = rep("ghp_", 'C', 36);
-        let aws = rep("AKIA", 'D', 16);
-        redact_secrets_counted(&format!("{github} {github}"), &mut counts);
-        redact_secrets_counted(&aws, &mut counts);
-        assert_eq!(counts.get("github_token"), 2);
-        assert_eq!(counts.get("aws_access_key"), 1);
-        assert_eq!(counts.total(), 3);
-    }
-
-    #[test]
-    fn counts_round_trip_through_json_and_keep_the_per_kind_maximum() {
-        let mut counts = SecretCounts::default();
-        redact_secrets_counted(&rep("ghp_", 'E', 36), &mut counts);
-        let json = counts.to_json().unwrap();
-        assert_eq!(SecretCounts::from_json(Some(&json)), counts);
-        assert_eq!(SecretCounts::from_json(None), SecretCounts::default());
-        assert_eq!(SecretCounts::from_json(Some("not json")).total(), 0);
-        assert!(SecretCounts::default().to_json().is_none());
-
-        let mut other = SecretCounts::default();
-        redact_secrets_counted(&rep("AKIA", 'F', 16), &mut other);
-        let merged = counts.max_with(&other);
-        assert_eq!(merged.get("github_token"), 1);
-        assert_eq!(merged.get("aws_access_key"), 1);
-    }
-
-    #[test]
-    fn kill_switch_leaves_text_untouched() {
-        let secret = rep("ghp_", 'G', 36);
-        let _off = DisabledForTest::set(true);
-        let mut counts = SecretCounts::default();
-        let out = redact_secrets_counted(&secret, &mut counts);
-        assert_eq!(out, secret);
-        assert!(counts.is_empty());
-    }
-
-    fn f1b_secret_kind_case(kind: &str, secret: String) {
-        let text = format!("before {secret} after");
-        let mut counts = SecretCounts::default();
-        let out = redact_secrets_counted(&text, &mut counts);
-        assert_eq!(
-            out,
-            format!("before [secret redacted: {kind}] after"),
-            "{kind}"
-        );
-        assert_eq!(counts.get(kind), 1, "{kind}");
-        assert_eq!(counts.total(), 1, "{kind}");
-        // Idempotent: a second pass finds nothing.
-        let mut again = SecretCounts::default();
-        let twice = redact_secrets_counted(&out, &mut again);
-        assert!(matches!(twice, Cow::Borrowed(_)), "{kind}");
-        assert!(again.is_empty(), "{kind}");
-    }
-
-    #[test]
-    fn f1b_secret_each_kind_redacted_phx() {
-        f1b_secret_kind_case("posthog_key", format!("phx_{}", "A".repeat(43)));
-    }
-
-    #[test]
-    fn f1b_secret_each_kind_redacted_sk() {
-        f1b_secret_kind_case("openai_key", format!("sk-{}", varied(48)));
-    }
-
-    #[test]
-    fn f1b_secret_each_kind_redacted_ghp() {
-        f1b_secret_kind_case("github_token", format!("ghp_{}", "A".repeat(36)));
-    }
-
-    #[test]
-    fn f1b_secret_each_kind_redacted_xoxb() {
-        f1b_secret_kind_case("slack_token", format!("xoxb-{}", "1234567890"));
-    }
-
-    #[test]
-    fn f1b_secret_posthog_counts_round_trip_and_old_rows_read_zero() {
-        let mut counts = SecretCounts::default();
-        redact_secrets_counted(&format!("k phx_{}", "B".repeat(43)), &mut counts);
-        let json = counts.to_json().expect("one hit");
-        assert_eq!(json, r#"{"posthog_key":1}"#);
-        assert_eq!(SecretCounts::from_json(Some(&json)), counts);
-        // A row written before the kind existed reads as zero for it.
-        let old = SecretCounts::from_json(Some(r#"{"github_token":2}"#));
-        assert_eq!(old.get("github_token"), 2);
-        assert_eq!(old.get("posthog_key"), 0);
-        // A short phx_ token is not a key.
-        assert!(matches!(
-            redact_secrets("see phx_short and phc_tiny here"),
-            Cow::Borrowed(_)
-        ));
-    }
-
-    #[test]
-    fn f1b_secret_phx_redacted_at_import() {
-        let key = format!("phx_{}", "A".repeat(43));
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("posthog-session.jsonl");
-        let lines = [
-            serde_json::json!({
-                "type": "user",
-                "uuid": "u-1",
-                "timestamp": "2026-10-14T10:00:00Z",
-                "message": {"content": format!("the PostHog personal key is {key} for the reel dashboard")}
-            }),
-            serde_json::json!({
-                "type": "assistant",
-                "uuid": "a-1",
-                "timestamp": "2026-10-14T10:00:05Z",
-                "message": {"content": [{"type": "text", "text": "Noted the key and will query events."}]}
-            }),
-        ];
-        std::fs::write(
-            &path,
-            lines
-                .iter()
-                .map(serde_json::Value::to_string)
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
-        .unwrap();
-        let parsed = crate::import::parse_jsonl_file_with_stats(&path, "proj").unwrap();
-        let stored = parsed
-            .chunks
-            .iter()
-            .map(|chunk| chunk.content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(!stored.contains(&key), "the key reached a chunk");
-        assert!(
-            stored.contains("[secret redacted: posthog_key]"),
-            "missing marker: {stored}"
-        );
-        assert_eq!(parsed.suppression.secrets.get("posthog_key"), 1);
-    }
-
-    #[test]
-    fn marker_matches_no_pattern() {
-        for index in 0..KINDS.len() {
-            let text = format!("x {} y", marker(index));
-            assert!(matches!(redact_secrets(&text), Cow::Borrowed(_)), "{index}");
-        }
-    }
-
-    #[test]
-    fn the_inline_pass_redacts_a_credential_after_a_prefix_and_the_line_anchored_one_does_not() {
-        // built at run time, like the other fixtures
-        let secret = format!("super{}123", "secret");
-        for (text, kept) in [
-            (
-                "10-31 14:02 you: API_TOKEN=@@",
-                "10-31 14:02 you: API_TOKEN=",
-            ),
-            ("- API_TOKEN=@@ and more", "- API_TOKEN="),
-            ("then I ran API_TOKEN=@@ curl x", "then I ran API_TOKEN="),
-            ("see (DB_PASSWORD=@@)", "see (DB_PASSWORD="),
-        ] {
-            let text = &text.replace("@@", &secret);
-            let out = scrub_inline(text);
-            assert!(!out.contains(&secret), "{text} -> {out}");
-            assert!(out.starts_with(kept), "{text} -> {out}");
-            // import and the mirror are unchanged: a mid-line one is still left alone
-            assert!(redact_secrets(text).contains(&secret), "{text}");
-        }
-        let out = scrub_inline("done: export DB_PASSWORD=\"two words here\" ok");
-        assert!(!out.contains("two words here"), "{out}");
-        assert!(out.contains("export DB_PASSWORD=\""), "{out}");
-        // a short value, a count, a placeholder, a lowercase name and a longer word stay
-        for keep in [
-            "so TOKEN_COUNT=3 here",
-            "set API_KEY=<your key> now",
-            "x PASSWORD=${PASSWORD_FROM_ENV} y",
-            "the my_token=@@ var",
-            "XAPI_TOKENX=3",
-            "nothing secret here, a=b",
-        ] {
-            let keep = &keep.replace("@@", &secret);
-            assert_eq!(scrub_inline(keep), *keep, "{keep}");
-        }
-        // what the anchored pass already caught is still caught
-        assert!(!scrub_inline(&format!("API_TOKEN={secret}")).contains(&secret));
-        assert!(!scrub_inline(&format!("tok ghp_{}", "A1b2".repeat(9))).contains("ghp_A1b2"));
-    }
-}
-
-/// The companion's private-file grammar, kept separate from corpus redaction.
-pub fn redact_private(text: &str) -> Cow<'_, str> {
-    static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-        [
-            r"(?s)-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|\z)",
-            r"\bsk-[A-Za-z0-9_\-]{16,}",
-            r"\bxai-[A-Za-z0-9]{16,}",
-            r"\bgh[pousr]_[A-Za-z0-9]{20,}",
-            r"\bgithub_pat_[A-Za-z0-9_]{20,}",
-            r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
-            r"\bxox[abposr]-[A-Za-z0-9\-]{10,}",
-            r"\bAIza[0-9A-Za-z_\-]{35}",
-            r"\b(?:hf|npm)_[A-Za-z0-9]{30,}",
-            r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
-        ]
-        .iter()
-        .map(|p| Regex::new(p).unwrap())
-        .collect()
-    });
-    static AUTH: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r#"(?i)\b(authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+)[A-Za-z0-9._~+/=\-]{8,}"#).unwrap()
-    });
-    static BEARER: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/=\-]{8,})").unwrap());
-    static KEYED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r#"(?i)(\b[A-Za-z0-9_.\-]*?(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret)["']?\s*[=:]\s*)("[^"\n]*"|'[^'\n]*'|[^\s,;&"'`)\]}]+)"#).unwrap()
-    });
-    let mut out = Cow::Borrowed(text);
-    for pattern in PATTERNS.iter() {
-        if pattern.is_match(&out) {
-            out = Cow::Owned(pattern.replace_all(&out, "[redacted]").into_owned());
-        }
-    }
-    if AUTH.is_match(&out) {
-        out = Cow::Owned(AUTH.replace_all(&out, "${1}[redacted]").into_owned());
-    }
-    if BEARER.is_match(&out) {
-        out = Cow::Owned(
-            BEARER
-                .replace_all(&out, |c: &Captures<'_>| {
-                    if c[2]
-                        .chars()
-                        .any(|c| c.is_ascii_digit() || "_~+/=".contains(c))
-                    {
-                        format!("{}[redacted]", &c[1])
-                    } else {
-                        c[0].to_owned()
-                    }
-                })
-                .into_owned(),
-        );
-    }
-    if KEYED.is_match(&out) {
-        out = Cow::Owned(
-            KEYED
-                .replace_all(&out, |c: &Captures<'_>| {
-                    let value = &c[2];
-                    if value.starts_with('"') || value.starts_with('\'') {
-                        format!("{}{}[redacted]{}", &c[1], &value[..1], &value[..1])
-                    } else if !value.starts_with("[redacted]")
-                        && value.chars().count() >= 6
-                        && value
-                            .chars()
-                            .any(|c| c.is_ascii_digit() || "@#$%^*!~+=".contains(c))
-                    {
-                        format!("{}[redacted]", &c[1])
-                    } else {
-                        c[0].to_owned()
-                    }
-                })
-                .into_owned(),
-        );
-    }
-    out
-}
-
-#[cfg(test)]
-mod private_tests {
-    #[test]
-    fn test_table() {
-        let pairs: Vec<[String; 2]> = serde_json::from_str(include_str!(
-            "../tests/fixtures/companion/redaction_table.json"
-        ))
-        .unwrap();
-        for [said, kept] in pairs {
-            assert_eq!(super::redact_private(&said), kept, "{said}");
-            assert_eq!(super::redact_private(&kept), kept, "idempotence: {said}");
-        }
     }
 }

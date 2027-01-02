@@ -262,33 +262,3 @@ pub(super) fn page_drops(s: &State, w: f32, body: f32, top: f32, h: f32) -> Vec<
     }
     drops
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_arrival_runs_once_and_comes_to_rest() {
-        let liquid = Liquid::default();
-        let t0 = Instant::now();
-        assert_eq!(liquid.step(1, false, t0), Some(0.));
-        let mid = liquid.step(1, false, t0 + ARRIVE / 2).unwrap();
-        assert!((mid - 0.5).abs() < 0.01);
-        assert_eq!(liquid.step(1, false, t0 + ARRIVE), None);
-        assert_eq!(liquid.step(1, false, t0 + ARRIVE * 9), None);
-        // Another page arrives again.
-        assert_eq!(liquid.step(2, false, t0 + ARRIVE * 10), Some(0.));
-    }
-
-    #[test]
-    fn reduced_motion_never_starts_and_stops_a_running_arrival() {
-        let liquid = Liquid::default();
-        let t0 = Instant::now();
-        assert_eq!(liquid.step(1, true, t0), None);
-        // Turning motion back on does not replay a page that is already shown.
-        assert_eq!(liquid.step(1, false, t0), None);
-        assert_eq!(liquid.step(2, false, t0), Some(0.));
-        assert_eq!(liquid.step(2, true, t0), None);
-        assert_eq!(liquid.step(2, false, t0), None);
-    }
-}

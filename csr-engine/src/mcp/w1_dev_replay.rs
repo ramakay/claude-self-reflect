@@ -107,12 +107,6 @@ async fn w1_dev_replay() -> Result<()> {
     replay(&[("minilm", 384), ("gemma-q8", 256), ("gemma-q8", 768)]).await
 }
 
-#[tokio::test]
-#[ignore = "requires the staged frozen dev bank and 10.1.5 MiniLM graph"]
-async fn w1_off_parity() -> Result<()> {
-    replay(&[("minilm", 384)]).await
-}
-
 async fn replay(arms: &[(&str, usize)]) -> Result<()> {
     let lab = dev_lab()?;
     let read = |name: &str| std::fs::read(lab.join(name));

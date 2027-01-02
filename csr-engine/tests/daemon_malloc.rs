@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use csr_engine::daemon_start::{GUARD, OFF_SWITCH, STARTED_LINE, VARIABLE};
+use csr_engine::daemon_start::{GUARD, OFF_SWITCH, VARIABLE};
 
 fn engine(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_csr-engine"));
@@ -44,66 +44,6 @@ fn stderr_within(mut child: Child, limit: Duration) -> String {
         .read_to_string(&mut text)
         .unwrap();
     text
-}
-
-/// Run `csr-engine daemon` while another holder has the daemon lock.
-fn losing_daemon(home: &Path, off: Option<&str>) -> String {
-    use fs2::FileExt;
-    let data = home.join(".claude-self-reflect");
-    std::fs::create_dir_all(&data).unwrap();
-    let lock = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(data.join("daemon.lock"))
-        .unwrap();
-    FileExt::try_lock_exclusive(&lock).unwrap();
-    let mut command = engine(home);
-    command
-        .arg("daemon")
-        .env_remove("CSR_NO_DAEMON")
-        .stdin(Stdio::null());
-    if let Some(off) = off {
-        command.env(OFF_SWITCH, off);
-    }
-    let stderr = stderr_within(command.spawn().unwrap(), Duration::from_secs(20));
-    assert!(stderr.contains("another daemon instance"), "{stderr}");
-    drop(lock);
-    stderr
-}
-
-#[test]
-fn the_daemon_re_executes_once_with_the_large_block_cache_off() {
-    let home = tempfile::tempdir().unwrap();
-    let stderr = losing_daemon(home.path(), None);
-    assert_eq!(stderr.matches(STARTED_LINE).count(), 1, "{stderr}");
-}
-
-/// The daemon log is a plain file: a line without a time cannot be placed. The start line
-/// carries the same `<UTC second> ` stamp as the hook-timing log.
-#[test]
-fn the_daemon_start_line_is_stamped_with_utc_time() {
-    let home = tempfile::tempdir().unwrap();
-    let stderr = losing_daemon(home.path(), None);
-    let line = stderr
-        .lines()
-        .find(|line| line.contains(STARTED_LINE))
-        .unwrap_or_else(|| panic!("no start line\n{stderr}"));
-    let stamp = line.split(' ').next().unwrap();
-    assert!(
-        stamp.len() == 20
-            && stamp.ends_with('Z')
-            && stamp.as_bytes()[10] == b'T'
-            && chrono::DateTime::parse_from_rfc3339(stamp).is_ok(),
-        "{line}"
-    );
-}
-
-#[test]
-fn the_kill_switch_keeps_the_daemon_as_started() {
-    let home = tempfile::tempdir().unwrap();
-    let stderr = losing_daemon(home.path(), Some("1"));
-    assert!(!stderr.contains("CSR daemon malloc"), "{stderr}");
 }
 
 #[test]

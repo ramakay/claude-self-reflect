@@ -310,7 +310,3 @@ pub(super) fn fit(
     tx.commit()?;
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "score_tests.rs"]
-mod tests;

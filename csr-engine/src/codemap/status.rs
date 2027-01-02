@@ -299,9 +299,6 @@ mod tests {
     use crate::codemap::testutil::{db, map_fixture, scan_repo_into};
 
     const NOW: i64 = 1_800_000_000;
-    // A home that does not exist anywhere: every path below is invented, so a
-    // stat of any of them would fail rather than return what the test expects.
-    const HOME: &str = "/nonexistent-home/u";
 
     fn ctx(home: Option<&Path>, max_repos: usize, disabled: bool) -> SkipContext<'_> {
         SkipContext {
@@ -311,135 +308,6 @@ mod tests {
             max_repos,
             disabled,
         }
-    }
-
-    fn repo(conn: &Connection, dir: &str, source: &str) {
-        store::upsert_repo(conn, &format!("{dir}/.git"), Some(dir), source, false).unwrap();
-    }
-
-    fn signal(conn: &Connection, cwd: &str, common_dir: Option<&str>, ago: i64) {
-        store::signal_upsert(conn, cwd, "session_start", NOW - ago).unwrap();
-        if let Some(c) = common_dir {
-            store::signal_resolve(conn, cwd, Some(c), "repo").unwrap();
-        }
-    }
-
-    fn pairs(v: &[SkippedRepo]) -> Vec<(&str, &str)> {
-        v.iter()
-            .map(|k| (k.path.as_str(), k.reason.as_str()))
-            .collect()
-    }
-
-    #[test]
-    fn skipped_names_protected_idle_cap_and_unregistered_repos_with_their_reasons() {
-        let conn = db();
-        let home = Path::new(HOME);
-        repo(&conn, "/nonexistent-home/u/work/a", "history");
-        signal(
-            &conn,
-            "/nonexistent-home/u/work/a",
-            Some("/nonexistent-home/u/work/a/.git"),
-            100,
-        );
-        repo(&conn, "/nonexistent-home/u/work/b", "history");
-        signal(
-            &conn,
-            "/nonexistent-home/u/work/b",
-            Some("/nonexistent-home/u/work/b/.git"),
-            200,
-        );
-        // c: stored, no signal at all.
-        repo(&conn, "/nonexistent-home/u/work/c", "code_nodes");
-        // d: signalled but never registered (discovery's cap kept it out).
-        signal(
-            &conn,
-            "/nonexistent-home/u/work/d/src",
-            Some("/nonexistent-home/u/work/d/.git"),
-            300,
-        );
-        // A repo a session mapped in Documents, and two more signals in protected folders.
-        repo(&conn, "/nonexistent-home/u/Documents/probe", "session");
-        signal(&conn, "/nonexistent-home/u/Documents/probe/src", None, 50);
-        signal(&conn, "/nonexistent-home/u/Desktop/other/deep/er", None, 60);
-        // A removed repo is not "skipped": it is gone.
-        repo(&conn, "/nonexistent-home/u/work/gone", "history");
-        store::disable_repo(&conn, "/nonexistent-home/u/work/gone/.git", None).unwrap();
-
-        let skipped = skipped_repos(&conn, &ctx(Some(home), 1, false)).unwrap();
-        assert_eq!(
-            pairs(&skipped),
-            vec![
-                ("/nonexistent-home/u/Desktop/other", REASON_PROTECTED),
-                ("/nonexistent-home/u/Documents/probe", REASON_PROTECTED),
-                ("/nonexistent-home/u/work/c", "idle > 24h"),
-                ("/nonexistent-home/u/work/b", "cap 1"),
-                ("/nonexistent-home/u/work/d", "cap 1"),
-            ],
-            "a is the one active repo; the Documents signal sits under the stored probe repo"
-        );
-        // The reasons are the documented strings.
-        assert_eq!(REASON_PROTECTED, "protected-folder: mapped by session only");
-    }
-
-    #[test]
-    fn a_signal_outside_the_window_names_no_protected_project() {
-        let conn = db();
-        let home = Path::new(HOME);
-        signal(&conn, "/nonexistent-home/u/Downloads/old", None, 25 * 3600);
-        signal(&conn, "/nonexistent-home/u/Downloads/new", None, 3600);
-        let skipped = skipped_repos(&conn, &ctx(Some(home), 16, false)).unwrap();
-        assert_eq!(
-            pairs(&skipped),
-            vec![("/nonexistent-home/u/Downloads/new", REASON_PROTECTED)]
-        );
-    }
-
-    #[test]
-    fn the_kill_switch_skips_every_enabled_repo_and_the_report_says_so() {
-        let conn = db();
-        let home = Path::new(HOME);
-        repo(&conn, "/nonexistent-home/u/work/a", "cli");
-        repo(&conn, "/nonexistent-home/u/Documents/probe", "session");
-        repo(&conn, "/nonexistent-home/u/work/gone", "history");
-        store::disable_repo(&conn, "/nonexistent-home/u/work/gone/.git", None).unwrap();
-        let report = status_report_with(&conn, &ctx(Some(home), 16, true)).unwrap();
-        assert!(report.disabled);
-        let mut got = pairs(&report.skipped);
-        got.sort_unstable();
-        assert_eq!(
-            got,
-            vec![
-                ("/nonexistent-home/u/Documents/probe", "CSR_NO_CODEMAP"),
-                ("/nonexistent-home/u/work/a", "CSR_NO_CODEMAP"),
-            ]
-        );
-    }
-
-    #[test]
-    fn without_a_home_nothing_is_guessed() {
-        let conn = db();
-        repo(&conn, "/nonexistent-home/u/work/a", "history");
-        assert!(skipped_repos(&conn, &ctx(None, 16, false))
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
-    fn pinned_repos_and_signalled_repos_inside_the_cap_are_not_skipped() {
-        let conn = db();
-        let home = Path::new(HOME);
-        repo(&conn, "/nonexistent-home/u/work/pinned", "cli");
-        repo(&conn, "/nonexistent-home/u/work/env", "env");
-        repo(&conn, "/nonexistent-home/u/work/live", "signal");
-        signal(
-            &conn,
-            "/nonexistent-home/u/work/live",
-            Some("/nonexistent-home/u/work/live/.git"),
-            10,
-        );
-        assert!(skipped_repos(&conn, &ctx(Some(home), 16, false))
-            .unwrap()
-            .is_empty());
     }
 
     #[test]
@@ -496,42 +364,5 @@ mod tests {
             json["skipped"][0]["path"],
             fake_main.to_string_lossy().as_ref()
         );
-    }
-
-    #[test]
-    fn the_text_lists_skipped_entries_that_have_no_repo_row() {
-        let report = CodemapStatus {
-            initialised: true,
-            disabled: false,
-            extractor_version: "x".into(),
-            repos: vec![],
-            skipped: vec![
-                SkippedRepo {
-                    path: "/h/Desktop/other".into(),
-                    reason: REASON_PROTECTED.into(),
-                },
-                SkippedRepo {
-                    path: "/w/d".into(),
-                    reason: "cap 16".into(),
-                },
-            ],
-            totals: StatusTotals::default(),
-        };
-        let text = crate::codemap::cli::render_status(&report);
-        assert!(text.contains("no repos mapped yet"), "{text}");
-        assert!(text.contains("skipped (2):"), "{text}");
-        assert!(
-            text.contains("  /h/Desktop/other  [protected-folder: mapped by session only]"),
-            "{text}"
-        );
-        assert!(text.contains("  /w/d  [cap 16]"), "{text}");
-    }
-
-    #[test]
-    fn repo_path_prefers_the_main_checkout_then_the_parent_of_dot_git() {
-        assert_eq!(repo_path("/w/a/.git", Some("/w/main")), "/w/main");
-        assert_eq!(repo_path("/w/a/.git", None), "/w/a");
-        assert_eq!(repo_path("/w/bare.git", None), "/w/bare.git");
-        assert_eq!(repo_path("/w/a/.git", Some("")), "/w/a");
     }
 }

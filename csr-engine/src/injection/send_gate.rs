@@ -91,12 +91,6 @@ impl Switch {
         std::env::set_var(OFF_SWITCH, "1");
         Self(saved)
     }
-
-    pub(crate) fn on() -> Self {
-        let saved = std::env::var_os(OFF_SWITCH);
-        std::env::remove_var(OFF_SWITCH);
-        Self(saved)
-    }
 }
 
 #[cfg(test)]

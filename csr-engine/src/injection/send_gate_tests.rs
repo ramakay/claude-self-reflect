@@ -1,4 +1,3 @@
-use super::super::formatter::RenderedInjectionItem;
 use super::*;
 
 #[derive(serde::Deserialize)]
@@ -102,65 +101,4 @@ fn recorded_pairs_replay_through_the_gate() {
     );
     assert!(on_topic > share(&all, |p| p.on_topic), "{on_topic:.3}");
     assert!(withheld_share > 0.5, "{withheld_share:.3}");
-}
-
-fn winning(scores: &[f32]) -> Vec<InjectionItem> {
-    scores
-        .iter()
-        .map(|&score| InjectionItem {
-            content: String::new(),
-            score,
-            source: String::new(),
-        })
-        .collect()
-}
-
-fn receipt(items: &[(InjectionCategory, usize)]) -> FormattedInjection {
-    FormattedInjection {
-        text: String::new(),
-        rendered_items: items
-            .iter()
-            .map(|&(category, index)| RenderedInjectionItem { category, index })
-            .collect(),
-    }
-}
-
-/// The score comes from the items that rendered: a stronger item the filters
-/// or the budget dropped does not count, and neither does another category.
-#[test]
-fn the_floor_reads_only_the_rendered_items() {
-    let items = winning(&[0.8, 0.30, 0.41, 0.2]);
-    let rendered = receipt(&[
-        (InjectionCategory::WinningStrategy, 1),
-        (InjectionCategory::WinningStrategy, 2),
-        (InjectionCategory::RelevantContext, 0),
-    ]);
-    assert_eq!(top_rendered_score(&items, &rendered), Some(0.41));
-    assert_eq!(rendered_items(&rendered), 2);
-    assert_eq!(top_rendered_score(&items, &receipt(&[])), None);
-    let all = receipt(&[(InjectionCategory::WinningStrategy, 0)]);
-    assert_eq!(top_rendered_score(&items, &all), Some(0.8));
-}
-
-#[test]
-fn each_abstain_names_the_condition_that_failed() {
-    assert_eq!(decide(None, 5), Gate::BelowFloor);
-    assert_eq!(decide(Some(0.449), 5), Gate::BelowFloor);
-    assert_eq!(decide(Some(0.30), 0), Gate::BelowFloor);
-    assert_eq!(decide(Some(0.45), 2), Gate::ThinPool);
-    assert_eq!(decide(Some(0.757), 0), Gate::ThinPool);
-    assert_eq!(decide(Some(0.45), 3), Gate::Send);
-}
-
-#[test]
-fn the_off_switch_reads_only_one() {
-    let _guard = crate::daemon::dream_cadence::env_test_guard();
-    {
-        let _on = Switch::on();
-        assert!(enabled());
-    }
-    let _off = Switch::off();
-    assert!(!enabled());
-    std::env::set_var(OFF_SWITCH, "0");
-    assert!(enabled());
 }

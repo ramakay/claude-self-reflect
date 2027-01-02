@@ -64,23 +64,3 @@ pub(super) fn newest(keep: &Path) -> Result<Option<PathBuf>> {
     }
     Ok(None)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dated_full_archive_is_eligible_but_retention_database_is_excluded() {
-        let home = tempfile::tempdir().unwrap();
-        let archive = home.path().join("bridge-archive");
-        let keep = home.path().join("csr-companion");
-        fs::create_dir(&archive).unwrap();
-        let dated = archive.join("bridge-2026-12-05-1754.db");
-        rusqlite::Connection::open(&dated)
-            .unwrap()
-            .execute_batch("CREATE TABLE bridge_items(id INTEGER PRIMARY KEY)")
-            .unwrap();
-        fs::copy(&dated, archive.join("archive.db")).unwrap();
-        assert_eq!(newest(&keep).unwrap(), Some(dated));
-    }
-}

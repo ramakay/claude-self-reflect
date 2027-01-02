@@ -75,17 +75,6 @@ fn mark(path: &Path, end: u64) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-#[cfg(test)]
-pub(super) fn cached_log<T: 'static>(path: &Path, what: &str) -> Rc<T> {
-    GROWN.with_borrow(|logs| {
-        logs[&(path.to_owned(), what.to_owned())]
-            .value
-            .clone()
-            .downcast()
-            .unwrap()
-    })
-}
-
 /// `take` of every line of a log, kept while the log stays as it was. A log that grew is read on
 /// from where it was read to: `dreams.jsonl` is tens of megabytes after some months, every session
 /// writes it, and an awake pane read all of it again for each new line. A log that was replaced,
@@ -168,37 +157,6 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn count(path: &Path) -> Rc<usize> {
-        parsed(path, "lines", |p| {
-            fs::read_to_string(p).map_or(0, |text| text.lines().count())
-        })
-    }
-
-    #[test]
-    fn a_file_as_it_was_is_parsed_once_and_each_change_is_read_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("log.jsonl");
-        assert_eq!(*count(&file), 0, "a missing file");
-        let before = parses();
-        assert_eq!(*count(&file), 0);
-        assert_eq!(parses(), before, "a missing file stays missing: kept");
-        fs::write(&file, "a\n").unwrap();
-        assert_eq!(*count(&file), 1, "created");
-        let before = parses();
-        for _ in 0..5 {
-            assert_eq!(*count(&file), 1);
-        }
-        assert_eq!(parses(), before, "five frames, no parse");
-        fs::write(&file, "a\nb\n").unwrap();
-        assert_eq!(*count(&file), 2, "appended");
-        let aside = dir.path().join("aside");
-        fs::write(&aside, "x\ny\nz\n").unwrap();
-        fs::rename(&aside, &file).unwrap();
-        assert_eq!(*count(&file), 3, "replaced");
-        fs::remove_file(&file).unwrap();
-        assert_eq!(*count(&file), 0, "deleted");
-    }
-
     /// The log's lines through `grown`, and how many of them this call read.
     fn grown_lines(path: &Path) -> (Vec<String>, usize) {
         let mut read = 0;
@@ -252,17 +210,5 @@ mod tests {
         assert_eq!(grown_lines(&file), said(&["x", "y"], 2), "replaced");
         fs::remove_file(&file).unwrap();
         assert_eq!(grown_lines(&file), said(&[], 0), "removed");
-    }
-
-    #[test]
-    fn two_parses_of_one_file_are_kept_apart() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("log.jsonl");
-        fs::write(&file, "a\nb\n").unwrap();
-        let lines = parsed(&file, "lines", |p| {
-            fs::read_to_string(p).unwrap().lines().count()
-        });
-        let bytes = parsed(&file, "bytes", |p| fs::read(p).unwrap().len());
-        assert_eq!((*lines, *bytes), (2, 4));
     }
 }

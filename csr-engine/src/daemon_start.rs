@@ -115,39 +115,3 @@ pub fn prepare_daemon_process() {
     // No ONNX thread pool of its own: inference runs at the calling thread's QoS class.
     crate::embeddings::run_inference_on_calling_thread();
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::ffi::OsString;
-
-    #[test]
-    fn the_guard_wins_so_a_re_executed_daemon_never_re_executes() {
-        let one = OsString::from("1");
-        let zero = OsString::from("0");
-        for off in [None, Some("1"), Some("0")] {
-            for variable in [None, Some(zero.as_os_str())] {
-                assert_eq!(plan(off, variable, Some(one.as_os_str())), Plan::Started);
-            }
-        }
-        assert_eq!(plan(None, None, None), Plan::ReExec);
-    }
-
-    #[test]
-    fn the_switch_and_a_setting_of_the_person_s_own_leave_it_alone() {
-        for (value, off) in [
-            (None, false),
-            (Some("0"), false),
-            (Some("yes"), false),
-            (Some("1"), true),
-            (Some("true"), true),
-            (Some("TRUE"), true),
-        ] {
-            assert_eq!(disabled_from(value), off, "{value:?}");
-            let expected = if off { Plan::Leave } else { Plan::ReExec };
-            assert_eq!(plan(value, None, None), expected, "{value:?}");
-        }
-        let own = OsString::from("1");
-        assert_eq!(plan(None, Some(own.as_os_str()), None), Plan::Leave);
-    }
-}

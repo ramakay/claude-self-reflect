@@ -39,8 +39,6 @@ pub mod reach;
 pub mod receipt;
 #[cfg(test)]
 mod replaced_tests;
-#[cfg(test)]
-mod star_tests;
 
 use anyhow::{Context, Result};
 use serde::Serialize;

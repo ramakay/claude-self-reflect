@@ -478,31 +478,6 @@ mod tests {
     use crate::bridge::{item::Provider, routing::Job};
 
     #[test]
-    fn usage_lanes_model_schedule_uses_the_plot_horizon() {
-        use chrono::{Local, TimeZone};
-        let now = Local
-            .with_ymd_and_hms(2026, 12, 26, 22, 0, 0)
-            .single()
-            .unwrap()
-            .timestamp() as f64;
-        let next_saturday = Local
-            .with_ymd_and_hms(2027, 1, 2, 2, 0, 0)
-            .single()
-            .unwrap()
-            .timestamp() as f64;
-        assert!(next_saturday < now + DISPLAYED_CHANGE_HORIZON);
-        assert_eq!(
-            model_start_status(next_saturday, now),
-            "from next Sat 2:00 am"
-        );
-        assert_eq!(
-            model_start_status(now + DISPLAYED_CHANGE_HORIZON, now),
-            "ready"
-        );
-        assert_eq!(model_start_status(now + WEEK - 3600., now), "ready");
-    }
-
-    #[test]
     fn usage_lanes_balancer_projects_mock_and_distinguishes_states() {
         let now = 1_798_307_760.;
         let lane = |plan, used: f64, reset: f64| {

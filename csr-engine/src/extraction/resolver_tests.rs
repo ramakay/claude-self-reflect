@@ -1,5 +1,5 @@
 use super::*;
-use crate::storage::codegraph::{self, upsert_node, upsert_repo_defs, EdgeRow, NodeRow};
+use crate::storage::codegraph::{self, upsert_node, EdgeRow, NodeRow};
 use crate::storage::migrations;
 
 fn mem() -> Connection {
@@ -23,21 +23,6 @@ fn def(id: &str, file: &str, name: &str) -> NodeRow {
     }
 }
 
-fn module_node(id: &str, file: &str) -> NodeRow {
-    NodeRow {
-        id: id.into(),
-        repo: "r".into(),
-        project: "proj".into(),
-        file: file.into(),
-        lang: "rust".into(),
-        kind: "module".into(),
-        name: file.into(),
-        first_conv_id: "c".into(),
-        last_conv_id: "c".into(),
-        ..NodeRow::default()
-    }
-}
-
 fn call_edge(src: &str, name: &str, file: &str) -> EdgeRow {
     EdgeRow {
         src_id: src.into(),
@@ -50,83 +35,10 @@ fn call_edge(src: &str, name: &str, file: &str) -> EdgeRow {
     }
 }
 
-fn import_edge(src: &str, name: &str, file: &str) -> EdgeRow {
-    EdgeRow {
-        src_id: src.into(),
-        dst_id: format!("name:{name}"),
-        kind: "imports".into(),
-        src_file: file.into(),
-        resolved: 0,
-        weight: 1.0,
-        ..EdgeRow::default()
-    }
-}
-
-/// An `imports` edge carrying `from:<module>` evidence, as extraction
-/// (Phase 5 TASK 1) now writes it — feeds the X1 module-aware tier.
-fn import_edge_from(src: &str, name: &str, file: &str, module: &str) -> EdgeRow {
-    EdgeRow {
-        evidence: format!("from:{module}"),
-        ..import_edge(src, name, file)
-    }
-}
-
-/// A `calls` edge carrying `via:<qualifier>` evidence, as extraction
-/// (Phase 6 TASK A) now writes it — feeds the X1b qualifier tier.
-fn call_edge_via(src: &str, name: &str, file: &str, qualifier: &str) -> EdgeRow {
-    EdgeRow {
-        evidence: format!("via:{qualifier}"),
-        ..call_edge(src, name, file)
-    }
-}
-
 fn insert_evolution(conn: &Connection, session_id: &str, file_path: &str) {
     conn.execute(
         "INSERT INTO code_evolution (id, session_id, file_path) VALUES (?1, ?2, ?3)",
         params![format!("{session_id}:{file_path}"), session_id, file_path],
-    )
-    .unwrap();
-}
-
-// ─── X4 local-binding witness tier (WCR truth pass, TASK 2) ───
-
-/// `scope` (X4 adversarial review, Finding 1; a full chain as of Finding
-/// 4, though every EXISTING test below still passes a bare name — a
-/// bare name is a valid degenerate chain, zero `>anon<idx>` segments —
-/// see `chain_prefix_matches`'s doc comment) — the nearest enclosing
-/// named def's name/chain, or `""` for a module-level binding.
-fn insert_local_binding(conn: &Connection, project: &str, file: &str, scope: &str, name: &str) {
-    conn.execute(
-        "INSERT OR IGNORE INTO local_bindings (project, file, scope, name) VALUES (?1, ?2, ?3, ?4)",
-        params![project, file, scope, name],
-    )
-    .unwrap();
-}
-
-/// Second X4 adversarial review, Finding 4: seeds an `edge_scope_chains`
-/// row directly — the shape `eval::codegraph::backfill_wcr_witnesses`
-/// would have written for a `(src_id, dst_id, kind)` edge whose call/
-/// import site sits at `chain` (see `Pending::call_scope_chains`'s doc
-/// comment). `project`/`file` are fixed at `"proj"`/the edge's own
-/// `src_file` convention used throughout this test module (`def`/
-/// `call_edge` above all hardcode `project = "proj"`). `chain` joined
-/// `edge_scope_chains`' own PRIMARY KEY as of the Codex round 4
-/// adversarial review (Finding 1), so calling this MORE THAN ONCE for
-/// the SAME `(src_id, dst_name, kind)` with DIFFERENT `chain` values
-/// inserts one row PER chain (never overwrites) — exactly what a
-/// multi-occurrence aggregated edge needs.
-fn insert_edge_scope_chain(
-    conn: &Connection,
-    file: &str,
-    src_id: &str,
-    dst_name: &str,
-    kind: &str,
-    chain: &str,
-) {
-    conn.execute(
-        "INSERT OR IGNORE INTO edge_scope_chains (project, file, src_id, dst_id, kind, chain)
-             VALUES ('proj', ?1, ?2, ?3, ?4, ?5)",
-        params![file, src_id, format!("name:{dst_name}"), kind, chain],
     )
     .unwrap();
 }

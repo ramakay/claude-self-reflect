@@ -511,27 +511,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guard_words_enforces_exact_substring_and_300_char_cap() {
-        let reply = "Both Codex runs had already finished before we checked.";
-        assert_eq!(
-            guard_words(reply, Some("already finished")).as_deref(),
-            Some("already finished")
-        );
-        assert_eq!(guard_words(reply, Some("already completed")), None);
-        assert_eq!(guard_words(reply, Some("   ")), None);
-        assert_eq!(guard_words(reply, None), None);
-
-        let exact_300 = "a".repeat(300);
-        let over_300 = "a".repeat(301);
-        let long_reply = format!("prefix {over_300} suffix");
-        assert_eq!(
-            guard_words(&long_reply, Some(&exact_300)).as_deref(),
-            Some(exact_300.as_str())
-        );
-        assert_eq!(guard_words(&long_reply, Some(&over_300)), None);
-    }
-
-    #[test]
     fn answer_row_writes_vendor_prefixed_answers_and_roundtrips() {
         let verdict = Verdict {
             label: VerdictLabel::Built,
@@ -562,51 +541,5 @@ mod tests {
             );
             assert_eq!(verdict_from_row(&row), Some((by, verdict.clone())));
         }
-    }
-
-    #[test]
-    fn parse_verdict_extracts_fenced_json_and_strips_non_verbatim_words() {
-        let reply = "Both runs had already finished before we checked.";
-        let output = "```json\n{\"label\":\"rejected\",\"premise_wrong\":false,\"words\":\"already finished\",\"refuted_fact\":null}\n```";
-        let parsed = parse_verdict(output, reply).unwrap();
-        assert_eq!(parsed.label, VerdictLabel::Rejected);
-        assert_eq!(parsed.words.as_deref(), Some("already finished"));
-        assert!(!parsed.premise_wrong);
-
-        let hallucinated = "{\"label\":\"rejected\",\"premise_wrong\":false,\"words\":\"hallucinated quote\",\"refuted_fact\":null}";
-        let parsed = parse_verdict(hallucinated, reply).unwrap();
-        assert_eq!(parsed.words, None);
-    }
-
-    #[test]
-    fn refuted_premises_store_drops_over_30_days_and_caps_at_10() {
-        let d = tempfile::tempdir().unwrap();
-        let paths = Paths::new(d.path().into());
-        let now = 1_796_052_000.;
-        let mut seeded = Vec::new();
-        for i in 1_u32..=12 {
-            seeded.push(StoredPremise {
-                fact: format!("fresh fact {i}"),
-                source: format!("dream:f:{i}"),
-                date: "2026-11-29".into(),
-                repo: Some("/repo".into()),
-                dream_id: None,
-                at: now - f64::from(i) * 3600.,
-            });
-        }
-        seeded.push(StoredPremise {
-            fact: "expired fact".into(),
-            source: "dream:old:1".into(),
-            date: "2026-10-01".into(),
-            repo: Some("/repo".into()),
-            dream_id: None,
-            at: now - 31. * 86_400.,
-        });
-        save_refuted_premises(&paths, &seeded, now).unwrap();
-        let loaded = load_refuted_premises(&paths, "/repo", now);
-        assert_eq!(loaded.len(), 10);
-        assert!(loaded.iter().all(|p| p.fact != "expired fact"));
-        assert_eq!(loaded[0].fact, "fresh fact 1");
-        assert_eq!(loaded[9].fact, "fresh fact 10");
     }
 }

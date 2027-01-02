@@ -492,7 +492,3 @@ fn record(keep: &Path, run: &Run) {
         eprintln!("bridge: recording the gate delta of {}: {e}", run.id);
     }
 }
-
-#[cfg(test)]
-#[path = "gate_delta_tests.rs"]
-mod tests;

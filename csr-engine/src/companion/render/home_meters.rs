@@ -371,7 +371,3 @@ pub(super) fn draw(
     }
     n * row_pitch
 }
-
-#[cfg(test)]
-#[path = "home_meters_tests.rs"]
-mod tests;

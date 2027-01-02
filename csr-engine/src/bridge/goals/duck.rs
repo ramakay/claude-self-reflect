@@ -945,14 +945,6 @@ fn send(
     Ok(State::Unsure)
 }
 
-/// The person pressed Ask: the dream goes out now, as the same item and by the same two ways.
-/// No countdown, no turn, no day's number and no age holds it back, and a working agent gets it in
-/// its turn. `Err`: nothing went out, and why.
-#[cfg(test)]
-pub(crate) fn ask(at: &Look, dream: &Dream) -> anyhow::Result<Result<State, &'static str>> {
-    ask_way(at, dream, false)
-}
-
 pub(crate) fn ask_queued(at: &Look, dream: &Dream) -> anyhow::Result<Result<State, &'static str>> {
     ask_way(at, dream, true)
 }

@@ -380,16 +380,6 @@ fn tool_file_path(input: &HookInput) -> Option<&str> {
         .and_then(|v| v.as_str())
 }
 
-/// Queue the edited file for the code map's partial rescan. Skipped when the
-/// code map is off, the path is relative, not a code file, or protected.
-#[cfg(test)]
-fn enqueue_for_codemap(input: &HookInput, engine: &Engine) -> Result<()> {
-    match tool_file_path(input) {
-        Some(file_path) => enqueue_path_for_codemap(engine, file_path),
-        None => Ok(()),
-    }
-}
-
 fn enqueue_path_for_codemap(engine: &Engine, file_path: &str) -> Result<()> {
     let path = Path::new(file_path);
     if !crate::codemap::should_enqueue(path, crate::codemap::identity::home_dir().as_deref()) {
@@ -418,52 +408,6 @@ fn conv_id_for(input: &HookInput) -> String {
         }
     }
     input.session_id.clone().unwrap_or_default()
-}
-
-/// The hook's graph step followed by the extraction the drain would make of it
-/// a moment later, so tests can look at the graph an edit leads to.
-#[cfg(test)]
-fn update_code_graph(input: &HookInput, engine: &Engine) -> Result<()> {
-    update_code_graph_with(input, engine, resolve_project_for_hook)
-}
-
-#[cfg(test)]
-fn update_code_graph_with(
-    input: &HookInput,
-    engine: &Engine,
-    resolve: impl Fn(Option<&Path>, Option<&str>) -> String,
-) -> Result<()> {
-    let file_path =
-        tool_file_path(input).ok_or_else(|| anyhow::anyhow!("no file_path in tool_input"))?;
-    update_code_graph_for(input, engine, file_path, resolve)
-}
-
-#[cfg(test)]
-fn update_code_graph_for(
-    input: &HookInput,
-    engine: &Engine,
-    file_path: &str,
-    resolve: impl Fn(Option<&Path>, Option<&str>) -> String,
-) -> Result<()> {
-    snapshot_graph_edit(
-        input,
-        engine,
-        file_path,
-        &resolve,
-        Instant::now() + WRITE_BUDGET,
-        &mut false,
-    );
-    drain_snapshots_for_test(engine)
-}
-
-/// Run the extraction half of a drain pass (no resolve).
-#[cfg(test)]
-fn drain_snapshots_for_test(engine: &Engine) -> Result<()> {
-    engine.storage().with_connection(|conn| {
-        let out = crate::extraction::graph_drain::extract_all_snapshots(conn)?;
-        anyhow::ensure!(out.errors.is_empty(), "{:?}", out.errors);
-        Ok(())
-    })
 }
 
 /// Paths a file-level presence row must never record: credentials, dependency
@@ -512,28 +456,6 @@ pub(crate) fn detect_language(file_path: &str) -> &'static str {
 
 /// Maximum bytes for AST diffing (50KB) — skip large generated files.
 const MAX_AST_DIFF_BYTES: usize = 50_000;
-
-/// Track structural code changes from Edit/Write operations.
-#[cfg(test)]
-async fn track_code_evolution(input: &HookInput, engine: &Engine) -> Result<()> {
-    track_code_evolution_with(input, engine, resolve_project_for_hook).await
-}
-
-/// `track_code_evolution` with the project resolver passed in (see
-/// `update_code_graph_with`).
-#[cfg(test)]
-async fn track_code_evolution_with(
-    input: &HookInput,
-    engine: &Engine,
-    resolve: impl Fn(Option<&Path>, Option<&str>) -> String,
-) -> Result<()> {
-    if input.tool_input.is_none() {
-        return Err(anyhow::anyhow!("no tool_input"));
-    }
-    let file_path =
-        tool_file_path(input).ok_or_else(|| anyhow::anyhow!("no file_path in tool_input"))?;
-    track_code_evolution_for(input, engine, file_path, resolve).await
-}
 
 /// Core of `track_code_evolution` for one file: an Edit's `file_path` or one of
 /// the files a Bash call wrote. A Bash row always lands (the call did write the

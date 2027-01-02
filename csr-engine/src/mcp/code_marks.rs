@@ -64,19 +64,6 @@ pub(super) fn evidence_marks(
         .collect()
 }
 
-/// [`reduce`] over whole chunks, for tests that build their own verdict hits.
-#[cfg(test)]
-pub(super) fn reduce_validity_hits(
-    hits: BTreeMap<String, Vec<ChunkWitnessVerdict>>,
-    chunks: &[crate::import::ConversationChunk],
-) -> HashMap<String, ConvValidity> {
-    let passages: Vec<(String, String)> = chunks
-        .iter()
-        .map(|chunk| (chunk.id.clone(), chunk.conversation_id.clone()))
-        .collect();
-    reduce(hits, &passages)
-}
-
 /// One verdict per passage out of the hits bound to it.
 fn reduce(
     hits: BTreeMap<String, Vec<ChunkWitnessVerdict>>,

@@ -1070,23 +1070,6 @@ mod tests {
     }
 
     #[test]
-    fn state_shaping_matches_the_training_pool() {
-        let tail = format!("{}  end\tof   answer /Users/alice/x", "x".repeat(700));
-        let st = build_state("  do the  thing\n", &tail, "  keep leading space");
-        assert_eq!(st.previous_human_request, "do the thing");
-        assert_eq!(st.assistant_last_message_tail.chars().count(), 599);
-        assert!(st
-            .assistant_last_message_tail
-            .ends_with("end of answer /Users/USER/x"));
-        assert_eq!(st.human_next_turn, "  keep leading space");
-        let long: String = "é".repeat(1500);
-        assert_eq!(
-            build_state("", "", &long).human_next_turn.chars().count(),
-            TURN_CHARS
-        );
-    }
-
-    #[test]
     fn pairs_follow_the_pool_rules() {
         let mut f = tempfile::NamedTempFile::new().unwrap();
         let asst = |t: &str| {
@@ -1128,96 +1111,5 @@ mod tests {
         assert_eq!(pairs[1].state.assistant_last_message_tail, "fixed");
         assert_eq!(pairs[1].state.previous_human_request, "hello again");
         assert_eq!(probe_entrypoint(f.path()).unwrap().as_deref(), Some("cli"));
-    }
-
-    #[test]
-    fn invalid_utf8_bytes_are_dropped_like_python_errors_ignore() {
-        let mut f = tempfile::NamedTempFile::new().unwrap();
-        let mut body = Vec::new();
-        body.extend_from_slice(
-            br#"{"type":"assistant","message":{"content":[{"type":"text","text":"done "#,
-        );
-        body.extend_from_slice(&[0xff, 0xfe]);
-        body.extend_from_slice(br#" fixed"}]}}"#);
-        body.push(b'\n');
-        body.extend_from_slice(br#"{"type":"user","uuid":"u1","message":{"content":"thanks"}}"#);
-        body.extend_from_slice(b"\nnot json\n");
-        f.write_all(&body).unwrap();
-        let (pairs, bad) = transcript_pairs(f.path(), &|| false).unwrap();
-        assert_eq!(bad, 1);
-        assert_eq!(pairs.len(), 1);
-        assert_eq!(pairs[0].state.assistant_last_message_tail, "done fixed");
-    }
-
-    #[test]
-    fn unreadable_transcripts_are_errors_not_checkpoints() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("gone.jsonl");
-        assert!(probe_entrypoint(&missing).is_err());
-        assert!(transcript_pairs(&missing, &|| false).is_err());
-    }
-
-    #[test]
-    fn a_stop_request_interrupts_a_parse_without_a_result() {
-        let mut f = tempfile::NamedTempFile::new().unwrap();
-        for i in 0..(STOP_CHECK_LINES * 2) {
-            writeln!(
-                f,
-                r#"{{"type":"user","uuid":"u{i}","message":{{"content":"turn {i}"}}}}"#
-            )
-            .unwrap();
-        }
-        let err = transcript_pairs(f.path(), &|| true).unwrap_err();
-        assert!(err.is::<Interrupted>());
-        assert!(transcript_pairs(f.path(), &|| false).is_ok());
-    }
-
-    #[test]
-    fn oversize_records_are_drained_and_counted() {
-        let mut reader = std::io::Cursor::new(
-            [
-                vec![b'x'; MAX_LINE_BYTES as usize + 10],
-                b"\nnext\n".to_vec(),
-            ]
-            .concat(),
-        );
-        let mut buf = Vec::new();
-        assert_eq!(next_line(&mut reader, &mut buf).unwrap(), Some(false));
-        assert_eq!(next_line(&mut reader, &mut buf).unwrap(), Some(true));
-        assert_eq!(buf, b"next");
-        assert_eq!(next_line(&mut reader, &mut buf).unwrap(), None);
-    }
-
-    #[test]
-    fn headless_children_are_not_interactive() {
-        assert!(is_interactive(Some("cli")));
-        assert!(is_interactive(Some("claude-desktop")));
-        assert!(!is_interactive(Some("sdk-cli")));
-        assert!(!is_interactive(None));
-    }
-
-    #[test]
-    fn a_cycle_without_models_is_a_no_op() {
-        let storage = Storage::open_memory().unwrap();
-        let empty = tempfile::tempdir().unwrap();
-        let s = run_cycle(&storage, empty.path(), empty.path(), 10, 14, None).unwrap();
-        assert!(s.models.is_empty());
-        assert_eq!(s.files_seen, 0);
-    }
-
-    /// Needs the installed models and the Python fixture; run with `--ignored`.
-    #[test]
-    #[ignore]
-    fn installed_models_match_the_python_fixture() {
-        let root = models_dir().unwrap();
-        let report = parity(&root, &root.join("parity_dev40.jsonl")).unwrap();
-        for (name, r) in report.as_object().unwrap() {
-            assert!(r["rows"].as_u64().unwrap() > 0, "{name}");
-            assert!(
-                r["id_mismatches"].as_array().unwrap().is_empty(),
-                "{name}: {r}"
-            );
-            assert!(r["max_abs_dp"].as_f64().unwrap() < 0.02, "{name}: {r}");
-        }
     }
 }

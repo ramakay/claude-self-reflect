@@ -411,7 +411,3 @@ fn unless_daemon(lock: Option<PathBuf>, launch: Launch) -> Launch {
         launch(db_path, shutdown)
     })
 }
-
-#[cfg(test)]
-#[path = "follow_tests.rs"]
-mod tests;

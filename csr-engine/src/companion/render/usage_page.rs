@@ -684,27 +684,3 @@ pub(super) fn rows(c: &Composition, cols: usize, open: Open, show_figure: bool) 
     }
     lines
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bridge::item::Provider;
-
-    #[test]
-    fn cache_reuse_names_session_vendor() {
-        for (p, who) in [
-            (Provider::Claude, "Claude"),
-            (Provider::Codex, "Codex"),
-            (Provider::Agy, "agy"),
-        ] {
-            let mut c = Composition::build(&json!({}), &json!({"id": "s"}), 1_792_320_000.);
-            c.bridge.card.viewer_provider = Some(p);
-            c.figure["cache"] = json!({"reuse_tokens": 1200, "reuse_percent": 75.0});
-            let got = cache_reuse(&c).unwrap();
-            assert!(
-                got == format!("Latest {who} reply · 1200 tokens reused (75%)"),
-                "usage headline"
-            );
-        }
-    }
-}

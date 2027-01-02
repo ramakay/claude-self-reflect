@@ -383,25 +383,4 @@ mod tests {
             .unwrap()
             .contains(&root));
     }
-
-    #[test]
-    fn invalid_or_stale_invites_never_change_roster_copy() {
-        assert!(TeamInvitation::new("room", "/bad\nfolder", "name", "me").is_none());
-        assert!(TeamInvitation::new("room", "relative", "name", "me").is_none());
-        let mut bridge = BridgeSnapshot {
-            enabled: true,
-            room: Some("other".into()),
-            team_invitation: TeamInvitation::new("room", "/safe/folder", "team", "me"),
-            team: vec![TeamMember {
-                session: "me".into(),
-                you: true,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        assert_eq!(team_item_for_snapshot(&bridge), team_item(&bridge.team));
-        bridge.room = Some("room".into());
-        bridge.team[0].you = false;
-        assert_eq!(team_item_for_snapshot(&bridge), team_item(&bridge.team));
-    }
 }

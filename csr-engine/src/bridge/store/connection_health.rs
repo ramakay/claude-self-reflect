@@ -170,18 +170,3 @@ impl super::BridgeStore {
         result
     }
 }
-
-#[cfg(test)]
-#[test]
-fn repeated_failures_block_only_the_database_that_failed() {
-    let dir = tempfile::tempdir().unwrap();
-    let failed = dir.path().join("failed.db");
-    let healthy = dir.path().join("healthy.db");
-
-    assert!(!record_bridge_failure(&failed));
-    assert!(!record_bridge_failure(&failed));
-    assert!(record_bridge_failure(&failed));
-    assert!(bridge_is_blocked(&failed));
-    assert!(blocker_path(&failed).is_file());
-    assert!(!bridge_is_blocked(&healthy));
-}

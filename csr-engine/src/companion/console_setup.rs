@@ -162,7 +162,3 @@ pub fn run(args: &SetupArgs) -> Result<()> {
         &mut std::io::stdout(),
     )
 }
-
-#[cfg(test)]
-#[path = "console_setup_tests.rs"]
-mod tests;

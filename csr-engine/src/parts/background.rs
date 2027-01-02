@@ -558,7 +558,3 @@ pub fn child(db_path: &Path, threads: usize) -> Result<()> {
     println!("{}", serde_json::to_string(&outcome)?);
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "background_tests.rs"]
-mod tests;

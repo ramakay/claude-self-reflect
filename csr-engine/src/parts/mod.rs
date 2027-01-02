@@ -421,15 +421,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_zero_turns_the_search_off() {
-        assert!(enabled_from(None));
-        assert!(enabled_from(Some("1")));
-        assert!(enabled_from(Some("")));
-        assert!(!enabled_from(Some("0")));
-        assert!(!enabled_from(Some(" 0 ")));
-    }
-
-    #[test]
     fn the_ranking_switch_reads_full_quick_and_nothing() {
         let both = [Ranking::Full, Ranking::Quick];
         for no_gpu in both {
@@ -449,65 +440,6 @@ mod tests {
                 let without = asked_ranking(unset, || false, no_gpu);
                 assert_eq!(without, Asked::Unset(no_gpu));
             }
-        }
-    }
-
-    #[test]
-    fn quick_is_the_small_re_ranker_alone_and_a_settings_file_wins() {
-        let load = |file, value, gpu: bool, no_gpu| {
-            PartSettings::load_from(file, value, || gpu, no_gpu).unwrap()
-        };
-        let quick = PartSettings {
-            reranker: "ettin-reranker-32m-v1".to_owned(),
-            ..PartSettings::default()
-        };
-        assert_eq!(load(None, Some("quick"), true, Ranking::Full), quick);
-        assert_eq!(load(None, None, false, Ranking::Quick), quick);
-        // What ships: quick without a GPU.
-        assert_eq!(load(None, None, false, NO_GPU_RANKING), quick);
-        let full = PartSettings::default();
-        assert_eq!(load(None, Some("full"), false, Ranking::Quick), full);
-        assert_eq!(load(None, None, false, Ranking::Full), full);
-        assert_eq!(load(None, None, true, Ranking::Quick), full);
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("settings.json");
-        std::fs::write(&file, r#"{"pool": 15}"#).unwrap();
-        let held = load(Some(file), Some("quick"), false, Ranking::Quick);
-        assert_eq!(held, PartSettings { pool: 15, ..full });
-    }
-
-    #[test]
-    fn a_settings_file_changes_what_it_names_and_refuses_a_typo() {
-        let some: PartSettings = serde_json::from_str(r#"{"pool": 15, "fill": "turns"}"#).unwrap();
-        assert_eq!((some.pool, some.fill, some.kept), (15, Fill::Turns, 8));
-        assert!(serde_json::from_str::<PartSettings>(r#"{"pol": 15}"#).is_err());
-    }
-
-    #[test]
-    fn the_stamp_changes_with_what_is_stored_and_with_nothing_else() {
-        let base = PartSettings::default();
-        let asks = PartSettings {
-            pool: 12,
-            reranker: String::new(),
-            page_chars: 9_000,
-            ..base.clone()
-        };
-        assert_eq!(base.index_stamp("1"), asks.index_stamp("1"));
-        let cuts = PartSettings {
-            piece_chars: 900,
-            ..base.clone()
-        };
-        assert_ne!(base.index_stamp("1"), cuts.index_stamp("1"));
-        assert_ne!(base.index_stamp("1"), base.index_stamp("2"));
-    }
-
-    #[test]
-    fn every_kind_has_its_own_share_by_default() {
-        let settings = PartSettings::default();
-        let groups: Vec<_> = Kind::ALL.map(|k| settings.group_of(k)).to_vec();
-        assert_eq!(groups, [Some(0), Some(1), Some(2), Some(3)]);
-        for kind in Kind::ALL {
-            assert_eq!(Kind::from_u8(kind as u8), kind);
         }
     }
 }

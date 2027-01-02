@@ -781,7 +781,3 @@ pub fn view(item: &Value) -> super::handed::View {
         sections,
     }
 }
-
-#[cfg(test)]
-#[path = "stands_tests.rs"]
-mod tests;

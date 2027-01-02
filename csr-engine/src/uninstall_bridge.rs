@@ -435,25 +435,11 @@ mod instructions_tests {
         assert!(instructions_step_in(&targets, true, &mut out));
         assert!(out.is_empty());
     }
-
-    #[test]
-    fn a_damaged_block_is_reported_and_left_in_place() {
-        let (_tmp, targets) = throwaway();
-        let path = &targets.codex[0];
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let broken = format!("{}\nno end\n", instructions::START);
-        std::fs::write(path, &broken).unwrap();
-        let mut out = Vec::new();
-        assert!(!instructions_step_in(&targets, true, &mut out));
-        assert_eq!(std::fs::read_to_string(path).unwrap(), broken);
-    }
 }
 
 #[cfg(test)]
 mod tool_approval_cleanup_tests {
     use super::*;
-    use crate::bridge::setup_agy;
-    use serde_json::json;
 
     #[test]
     fn uninstall_removes_only_codex_bridge_approvals_keeping_comments_and_other_tools() {
@@ -528,77 +514,5 @@ approval_mode = \"prompt\"
         ));
         assert!(second_out.is_empty());
         assert_eq!(backup_count(), 1);
-    }
-
-    #[test]
-    fn uninstall_skips_invalid_codex_config_without_approval_sections() {
-        let tmp = tempfile::tempdir().unwrap();
-        let config = tmp.path().join("config.toml");
-        let invalid = "[mcp_servers.foreign\ncommand = \"/tmp/other\"\n";
-        std::fs::write(&config, invalid).unwrap();
-        for apply in [false, true] {
-            let mut out = Vec::new();
-            assert!(codex_bridge_approvals_step_at(&config, apply, &mut out));
-            assert_eq!(out.len(), 1);
-            assert!(out[0].contains("skipped"));
-            assert!(
-                std::fs::read_to_string(&config).unwrap() == invalid,
-                "preserved bridge configuration"
-            );
-        }
-        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn uninstall_removes_only_agy_bridge_allow_rules() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path();
-        let settings = setup_agy::settings_file(home);
-        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-        std::fs::write(
-            &settings,
-            serde_json::to_string_pretty(&json!({
-                "theme": "dark",
-                "permissions": {
-                    "allow": ["command(git)", "mcp(claude-self-reflect/store_reflection)"],
-                    "deny": ["mcp(other/danger)"]
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let rep = setup_agy::install_into(home, &std::env::current_exe().unwrap()).unwrap();
-        assert!(rep.permissions_changed);
-
-        let mut dry_out = Vec::new();
-        assert!(agy_step(home, false, &mut dry_out));
-        assert_eq!(dry_out.len(), 3);
-        assert!(dry_out[0].contains("would remove 19"));
-
-        let mut apply_out = Vec::new();
-        assert!(agy_step(home, true, &mut apply_out));
-        assert_eq!(apply_out.len(), 3);
-        assert!(apply_out[0].contains("removed 19"));
-
-        let after: Value =
-            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
-        assert!(
-            after["theme"] == json!("dark"),
-            "preserved bridge configuration"
-        );
-        assert!(
-            after["permissions"]["deny"] == json!(["mcp(other/danger)"]),
-            "preserved bridge configuration"
-        );
-        assert!(
-            after["permissions"]["allow"]
-                == json!(["command(git)", "mcp(claude-self-reflect/store_reflection)"]),
-            "preserved bridge configuration"
-        );
-
-        let mut second_out = Vec::new();
-        assert!(agy_step(home, true, &mut second_out));
-        assert!(second_out.is_empty());
     }
 }

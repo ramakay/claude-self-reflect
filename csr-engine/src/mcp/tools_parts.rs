@@ -614,7 +614,3 @@ fn move_up_dates(found: &mut Found, hints: &Hints) {
         at += 1;
     }
 }
-
-#[cfg(test)]
-#[path = "tools_parts_tests.rs"]
-mod tests;

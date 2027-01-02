@@ -803,12 +803,6 @@ impl PartStore {
         Ok((of(conversations)?, of(pieces)?, self.waiting()?))
     }
 
-    /// For tests: the kept number of pieces.
-    #[cfg(test)]
-    pub(super) fn kept_pieces(&self) -> Option<i64> {
-        held_pieces(&self.db).unwrap()
-    }
-
     /// The stamp of every source by its path.
     pub(super) fn stamps(&self) -> Result<HashMap<String, String>> {
         let mut stmt = self.db.prepare("SELECT path, stamp FROM sources")?;

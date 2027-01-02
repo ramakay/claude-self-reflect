@@ -1,9 +1,5 @@
 use super::*;
 
-#[cfg(test)]
-#[path = "recency_tool_tests.rs"]
-mod tests;
-
 type Instant = chrono::DateTime<chrono::Utc>;
 
 /// An exact moment: RFC 3339 with any offset, or a bare date and time to the

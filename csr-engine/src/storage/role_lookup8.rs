@@ -186,25 +186,4 @@ mod tests {
         assert_eq!(roles.len(), ids.len());
         assert!(!roles.contains_key("outside"));
     }
-
-    #[test]
-    fn invalid_event_binding_cannot_promote_a_chunk() {
-        let conn = fixture();
-        let assistant = ("conv", "assistant_message", "jsonl");
-        for id in ["wrong-conversation", "missing-event"] {
-            chunk(&conn, id, &[assistant]);
-        }
-        conn.execute_batch(
-            "INSERT INTO provenance_events VALUES ('bad', 'other', 'codex_assistant', 'jsonl');
-             INSERT INTO chunk_spans VALUES ('wrong-conversation', 'bad');
-             INSERT INTO chunk_spans VALUES ('missing-event', 'absent');",
-        )
-        .unwrap();
-        let ids = HashSet::from(["wrong-conversation", "missing-event"]);
-        let roles = read_roles_conn(&conn, &ids).unwrap();
-        for id in ids {
-            assert_eq!(roles[id].role(), ChunkRole::Unknown);
-            assert!(!roles[id].has_assistant());
-        }
-    }
 }

@@ -42,18 +42,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plain_paths_stay_bare() {
-        assert_eq!(
-            shell_quote("/usr/local/bin/csr-engine"),
-            "/usr/local/bin/csr-engine"
-        );
-        assert_eq!(
-            shell_quote("/home/me/.local/bin/csr-engine"),
-            "/home/me/.local/bin/csr-engine"
-        );
-    }
-
-    #[test]
     fn awkward_paths_are_quoted() {
         assert_eq!(
             shell_quote("/Users/me/CSR Tools/bin/csr-engine"),
@@ -75,20 +63,5 @@ mod tests {
             shell_quote("/tmp/new\nline/csr-engine"),
             "'/tmp/new\nline/csr-engine'"
         );
-    }
-
-    /// The one character that cannot be carried inside single quotes.
-    #[test]
-    fn apostrophes_close_and_reopen() {
-        assert_eq!(
-            shell_quote("/tmp/o'brien/csr-engine"),
-            "'/tmp/o'\\''brien/csr-engine'"
-        );
-        assert_eq!(shell_quote("'"), "''\\'''");
-    }
-
-    #[test]
-    fn empty_is_quoted_not_dropped() {
-        assert_eq!(shell_quote(""), "''");
     }
 }

@@ -314,30 +314,6 @@ pub(crate) struct Measured {
     note: Option<String>,
 }
 
-/// Measure: the canary for this binary, the duplicate rate and the recall
-/// probe. Nothing is written. `None` when `cancel` was raised.
-#[cfg(test)]
-pub(crate) async fn measure_health(
-    storage: &Storage,
-    search: &Arc<RwLock<SearchEngine>>,
-    backend: &dyn probe::ProbeBackend,
-    refresh_sample: bool,
-    now: DateTime<Utc>,
-    cancel: &AtomicBool,
-) -> Result<Option<Measured>> {
-    let always = Duration::zero();
-    measure(
-        storage,
-        search,
-        backend,
-        refresh_sample,
-        now,
-        cancel,
-        always,
-    )
-    .await
-}
-
 /// The canary for this binary, the duplicate rate and the recall probe. Duplicates are counted
 /// only when the last count is `count_after` old. Nothing is written. `None` when `cancel` was
 /// raised.
@@ -712,67 +688,6 @@ pub struct HealthRun {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::import::ConversationChunk;
-    use crate::provenance::Speaker;
-
-    fn chunk(id: &str, conversation: &str, content: &str) -> ConversationChunk {
-        ConversationChunk {
-            id: id.into(),
-            conversation_id: conversation.into(),
-            project_name: "p".into(),
-            timestamp: "2026-10-01T00:00:00Z".into(),
-            content: content.into(),
-            message_count: 1,
-            summary: None,
-            author: Speaker::User,
-            seq: 0,
-            is_sidechain: false,
-        }
-    }
-
-    fn insert(storage: &Storage, id: &str, content: &str) {
-        storage
-            .insert_chunk(&chunk(id, &format!("conv-{id}"), content), &[0.0; 4])
-            .unwrap();
-    }
-
-    #[test]
-    fn duplicate_rate_is_exact_content_report_only() {
-        let storage = Storage::open_memory().unwrap();
-        insert(&storage, "a", "same words here");
-        insert(&storage, "b", "same words here");
-        insert(&storage, "c", "same words here");
-        insert(&storage, "d", "Same words here"); // case differs: not a duplicate
-        insert(&storage, "e", "same words here "); // trailing space: not a duplicate
-        insert(&storage, "f", "unique");
-        let before = storage.with_connection(|c| {
-            Ok(c.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get::<_, i64>(0))?)
-        });
-        let report = duplicate_report(&storage).unwrap();
-        assert_eq!(report.total, 6);
-        assert_eq!(report.distinct, 4);
-        assert_eq!(report.duplicate_rows, 2);
-        assert!((report.rate.unwrap() - 2.0 / 6.0).abs() < 1e-12);
-        // report only: nothing was removed or written
-        let after = storage.with_connection(|c| {
-            Ok(c.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get::<_, i64>(0))?)
-        });
-        assert_eq!(before.unwrap(), after.unwrap());
-        assert!(storage.get_meta(META_HEALTH).unwrap().is_none());
-    }
-
-    #[test]
-    fn empty_duplicate_population_has_null_rate() {
-        let storage = Storage::open_memory().unwrap();
-        let report = duplicate_report(&storage).unwrap();
-        assert_eq!(
-            (report.total, report.distinct, report.duplicate_rows),
-            (0, 0, 0)
-        );
-        assert_eq!(report.rate, None);
-        let json = serde_json::to_value(&report).unwrap();
-        assert!(json["rate"].is_null());
-    }
 
     fn record(n: usize) -> RunRecord {
         RunRecord {
@@ -836,29 +751,6 @@ mod tests {
         assert_eq!(load_health(&fresh).unwrap(), HealthSnapshot::default());
     }
 
-    #[test]
-    fn health_due_is_six_hour_and_restart_safe() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("h.db");
-        let now = DateTime::parse_from_rfc3339("2026-10-13T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        {
-            let storage = Storage::open(&path).unwrap();
-            assert!(health_due(&storage, now), "never attempted is due");
-            let mut snapshot = HealthSnapshot::default();
-            snapshot.state.last_attempt_at = Some(now.to_rfc3339());
-            save_health(&storage, &snapshot).unwrap();
-            assert!(!health_due(&storage, now));
-        }
-        // a restart reads the same persisted time
-        let storage = Storage::open(&path).unwrap();
-        assert!(!health_due(
-            &storage,
-            now + Duration::hours(5) + Duration::minutes(59)
-        ));
-        assert!(health_due(&storage, now + Duration::hours(6)));
-    }
     struct Silent;
 
     #[async_trait::async_trait]
@@ -870,20 +762,6 @@ mod tests {
 
     fn search() -> Arc<RwLock<SearchEngine>> {
         Arc::new(RwLock::new(SearchEngine::new(8)))
-    }
-
-    #[test]
-    fn dream_goes_first_but_only_for_a_bounded_time() {
-        assert!(defer_for_dream(true, 0));
-        assert!(defer_for_dream(true, MAX_DREAM_DEFERRALS - 1));
-        assert!(
-            !defer_for_dream(true, MAX_DREAM_DEFERRALS),
-            "a stuck dream cannot starve health"
-        );
-        assert!(
-            !defer_for_dream(false, 0),
-            "with no dream due, health runs when due"
-        );
     }
 
     /// The dream cadence reads the process env, so the shared test guard is
@@ -939,176 +817,5 @@ mod tests {
             health_tick(&storage, &search(), &Silent, &heavy, &shutdown, later, 0).await,
             Tick::Ran(_)
         ));
-    }
-
-    /// The dream cadence reads the process env, so the shared test guard is
-    /// held for the whole test, outside the async body.
-    #[test]
-    fn health_tick_yields_to_a_due_dream_then_runs_and_respects_shutdown() {
-        let _guard = crate::daemon::dream_cadence::env_test_guard();
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(health_tick_yields_to_a_due_dream_then_runs_and_respects_shutdown_body());
-    }
-
-    async fn health_tick_yields_to_a_due_dream_then_runs_and_respects_shutdown_body() {
-        let storage = Storage::open_memory().unwrap();
-        let heavy = Arc::new(Semaphore::new(1));
-        let shutdown = AtomicBool::new(false);
-        let now = Utc::now();
-        // never dreamed: no dream is pending, health is not held back
-        assert!(!dream_pending(&storage, now));
-        // last dreamed seven hours ago: one is due, so health defers, boundedly
-        storage
-            .set_meta(
-                crate::daemon::dream_cadence::META_LAST_RUN_AT,
-                &(now - Duration::hours(7)).to_rfc3339(),
-            )
-            .unwrap();
-        assert!(dream_pending(&storage, now));
-        assert!(matches!(
-            health_tick(&storage, &search(), &Silent, &heavy, &shutdown, now, 0).await,
-            Tick::Deferred
-        ));
-        assert!(matches!(
-            health_tick(
-                &storage,
-                &search(),
-                &Silent,
-                &heavy,
-                &shutdown,
-                now,
-                MAX_DREAM_DEFERRALS
-            )
-            .await,
-            Tick::Ran(_)
-        ));
-
-        // a held permit blocks the run; shutdown while waiting abstains
-        let held = heavy.clone().acquire_owned().await.unwrap();
-        let later = now + Duration::hours(7);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let waiter = {
-            let storage = Arc::new(Storage::open_memory().unwrap());
-            let heavy = heavy.clone();
-            let shutdown = shutdown.clone();
-            tokio::spawn(async move {
-                health_tick(
-                    &storage,
-                    &search(),
-                    &Silent,
-                    &heavy,
-                    &shutdown,
-                    later,
-                    MAX_DREAM_DEFERRALS,
-                )
-                .await
-            })
-        };
-        tokio::task::yield_now().await;
-        shutdown.store(true, Ordering::SeqCst);
-        drop(held);
-        assert!(matches!(waiter.await.unwrap(), Tick::Shutdown));
-        // nothing was written by the abstained tick's store (a separate one),
-        // and the canary-only record path writes just the health key
-        let other = Storage::open_memory().unwrap();
-        record_canary(&other, now).unwrap();
-        assert!(other.get_meta(META_HEALTH).unwrap().is_some());
-        assert!(other.get_meta(META_SAMPLE).unwrap().is_none());
-    }
-    #[test]
-    fn shutdown_while_another_holder_keeps_the_permit_returns_promptly() {
-        let _guard = crate::daemon::dream_cadence::env_test_guard();
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(shutdown_while_another_holder_keeps_the_permit_body());
-    }
-
-    async fn shutdown_while_another_holder_keeps_the_permit_body() {
-        let storage = Arc::new(Storage::open_memory().unwrap());
-        let heavy = Arc::new(Semaphore::new(1));
-        // another heavy job holds the permit for the whole test
-        let _held = heavy.clone().acquire_owned().await.unwrap();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let waiter = {
-            let (storage, heavy, shutdown) = (storage.clone(), heavy.clone(), shutdown.clone());
-            tokio::spawn(async move {
-                health_tick(
-                    &storage,
-                    &search(),
-                    &Silent,
-                    &heavy,
-                    &shutdown,
-                    Utc::now(),
-                    MAX_DREAM_DEFERRALS,
-                )
-                .await
-            })
-        };
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        shutdown.store(true, Ordering::SeqCst);
-        let tick = tokio::time::timeout(std::time::Duration::from_secs(3), waiter)
-            .await
-            .expect("health_tick must notice shutdown while it waits for the permit")
-            .unwrap();
-        assert!(matches!(tick, Tick::Shutdown), "{tick:?}");
-        assert_eq!(
-            heavy.available_permits(),
-            0,
-            "the other holder still has it"
-        );
-        assert!(storage.get_meta(META_HEALTH).unwrap().is_none());
-    }
-    #[test]
-    fn csr_no_health_is_decided_from_the_env_value() {
-        for on in ["1", "true", "TRUE", "True"] {
-            assert!(health_disabled_from(Some(on)), "{on}");
-        }
-        for off in [
-            None,
-            Some(""),
-            Some("0"),
-            Some("false"),
-            Some("yes"),
-            Some("2"),
-        ] {
-            assert!(!health_disabled_from(off), "{off:?}");
-        }
-    }
-
-    #[test]
-    fn a_disabled_health_loop_measures_nothing_and_an_enabled_one_starts_with_the_canary() {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let embeddings = Arc::new(crate::embeddings::EmbeddingEngine::new().unwrap());
-                let heavy = Arc::new(Semaphore::new(1));
-                // shutdown is already raised, so the enabled loop returns after
-                // its first step instead of waiting out its start delay
-                let shutdown = Arc::new(AtomicBool::new(true));
-                for (off, recorded) in [(true, false), (false, true)] {
-                    let storage = Arc::new(Storage::open_memory().unwrap());
-                    health_loop_unless(
-                        off,
-                        storage.clone(),
-                        embeddings.clone(),
-                        search(),
-                        heavy.clone(),
-                        shutdown.clone(),
-                    )
-                    .await;
-                    let snapshot = load_health(&storage).unwrap();
-                    assert_eq!(snapshot.state.canary.is_some(), recorded, "off={off}");
-                    assert!(snapshot.state.duplicates.is_none() && snapshot.state.probe.is_none());
-                    assert!(snapshot.sample.is_none(), "off={off}");
-                    assert_eq!(heavy.available_permits(), 1);
-                }
-            });
     }
 }

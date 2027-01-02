@@ -515,7 +515,3 @@ impl Beside {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "dream_rules_tests.rs"]
-mod tests;

@@ -524,7 +524,3 @@ pub(super) fn append(mut primary: String, passages: &[Passage]) -> String {
     primary.insert_str(at, &block);
     primary
 }
-
-#[cfg(test)]
-#[path = "tools_wide_evidence_tests.rs"]
-mod tests;

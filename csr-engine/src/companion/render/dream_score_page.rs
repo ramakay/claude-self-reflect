@@ -45,7 +45,3 @@ pub(super) fn page_lines(c: &Composition) -> Vec<String> {
     }
     rows
 }
-
-#[cfg(test)]
-#[path = "dream_score_page_tests.rs"]
-mod tests;

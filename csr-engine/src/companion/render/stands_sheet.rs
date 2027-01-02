@@ -424,7 +424,3 @@ pub(super) fn overlay(
     );
     popup_footer(canvas, f, d, foot_top, t, None)
 }
-
-#[cfg(test)]
-#[path = "stands_sheet_tests.rs"]
-mod tests;

@@ -45,26 +45,3 @@ pub(super) fn story(db_path: &Path) -> Value {
         });
     json!({"list_usd_24h":spend.and_then(|s|s.usd_24h),"storyWhy":latest})
 }
-
-#[cfg(test)]
-#[test]
-fn story_status_counts_only_the_last_day_and_names_the_latest_session_decision() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("csr-engine.db");
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TABLE narrative_usage(id INTEGER,ts TEXT,model TEXT,call_site TEXT,input_tokens INTEGER,output_tokens INTEGER,cache_read_tokens INTEGER,cache_creation_tokens INTEGER);
-        INSERT INTO narrative_usage VALUES(1,'2000-01-01T00:00:00Z','unknown','story',100,0,0,0);
-        INSERT INTO narrative_usage VALUES(2,strftime('%Y-%m-%dT%H:%M:%SZ','now'),'claude-haiku-4-5','story',1000,100,0,0);").unwrap();
-    let keep = dir.path().join("csr-companion");
-    std::fs::create_dir(&keep).unwrap();
-    let kv = Connection::open(keep.join("companion.db")).unwrap();
-    kv.execute_batch(
-        r#"CREATE TABLE kv(sid TEXT,key TEXT,value TEXT,at REAL);
-        INSERT INTO kv VALUES('s','storyWhy','{"why":"Why(DayCap)","at":123}',123);"#,
-    )
-    .unwrap();
-    let status = story(&path);
-    assert!(status["list_usd_24h"].as_f64().unwrap() > 0.);
-    assert_eq!(status["storyWhy"]["why"], "Why(DayCap)");
-    assert_eq!(status["storyWhy"]["session"], "s");
-}

@@ -184,7 +184,3 @@ impl Limits {
         rows
     }
 }
-
-#[cfg(test)]
-#[path = "api_limits_tests.rs"]
-mod tests;

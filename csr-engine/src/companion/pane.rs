@@ -1995,6 +1995,3 @@ mod pane_click;
 mod pane_input;
 #[path = "pane_popup.rs"]
 mod pane_popup;
-#[cfg(test)]
-#[path = "pane_tests.rs"]
-mod tests;

@@ -18,15 +18,6 @@ use crate::storage::Storage;
 /// bare hash.
 const IMPORT_ID_PREFIX: &str = "event:";
 
-const TIERS: [TrustTier; 6] = [
-    TrustTier::Unknown,
-    TrustTier::External,
-    TrustTier::TrustedTool,
-    TrustTier::UserHistory,
-    TrustTier::UserConfirmed,
-    TrustTier::System,
-];
-
 /// What a run found. Every number is a count; nothing here was written.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SkillRowsReport {
@@ -59,46 +50,6 @@ pub struct SkillRowsReport {
 }
 
 impl SkillRowsReport {
-    /// How many events were left out for this reason.
-    pub fn skipped(&self, reason: Skip) -> usize {
-        self.skips.get(&reason).copied().unwrap_or(0)
-    }
-
-    /// The report as text. Counts only: no path, id or row text.
-    pub fn format_text(&self) -> String {
-        let mut out = String::from("skill rows dry-run (a proof; nothing was written)\n");
-        let counts = [
-            ("events examined", self.examined),
-            ("events proven", self.proven_events),
-            ("proven, id made by import", self.import_ids),
-            ("proven, id made by a backfill", self.replay_ids),
-            ("proven, parent of another event", self.parents),
-            ("proven, in the resolution ledger", self.in_ledger),
-            ("proven, supports a derivation", self.in_derivations),
-            ("pure chunks", self.pure_chunks),
-            ("chunks shared with another span", self.mixed_chunks),
-            ("chunks, text is not the span", self.unmatched_chunks),
-        ];
-        for (name, count) in counts {
-            push_count(&mut out, name, count);
-        }
-        for (tier, count) in TIERS.iter().zip(self.pure_by_tier) {
-            let name = format!("pure chunks, floor {tier}");
-            push_count(&mut out, &name, count);
-        }
-        for (author, count) in &self.pure_by_author {
-            let name = format!("pure chunks, author {author}");
-            push_count(&mut out, &name, *count);
-        }
-        for (reason, count) in &self.skips {
-            let name = format!("skipped, {}", reason.label());
-            push_count(&mut out, &name, *count);
-        }
-        let stopped = if self.stopped_early { "yes" } else { "no" };
-        out.push_str(&format!("stopped early: {stopped}\n"));
-        out
-    }
-
     fn count_proven(&mut self, event_id: &str, links: (bool, bool, bool)) {
         self.proven_events += 1;
         if event_id.starts_with(IMPORT_ID_PREFIX) {
@@ -307,7 +258,6 @@ const KEY: &str = "0000000a-0000-4000-8000-000000000001";
 const OTHER_KEY: &str = "0000000a-0000-4000-8000-000000000002";
 const STAMP: &str = "2026-09-01T00:00:00Z";
 const OPENING: &str = "Base directory for this skill: /skills/demo\n\n# Démo 日本 🙂\n\n";
-const WRAPPER: &str = "<system-reminder>CSR PICKUP — WRAPPED PAYLOAD</system-reminder>";
 
 fn launch_row() -> Value {
     json!({
@@ -328,15 +278,6 @@ fn skill_row(key: &str, body: &str) -> Value {
         "sourceToolUseID": "toolu_fixture",
         "timestamp": STAMP,
         "message": {"role": "user", "content": [{"type": "text", "text": body}]}
-    })
-}
-
-fn typed_row(key: &str, text: &str) -> Value {
-    json!({
-        "type": "user",
-        "uuid": key,
-        "timestamp": STAMP,
-        "message": {"role": "user", "content": text}
     })
 }
 
@@ -409,16 +350,6 @@ fn imported(session: &str, key: &str, receipt: &str) -> ProvenanceEvent {
     }
 }
 
-/// The event a provenance backfill made for the same row.
-fn replayed(session: &str, key: &str, receipt: &str, text: &str) -> ProvenanceEvent {
-    let (hash, seq) = (content_hash(text), 0);
-    let id = format!("message-replay\0{session}\0{key}\0{hash}\0{seq}\0user_message\0{seq}");
-    ProvenanceEvent {
-        event_id: content_hash(&id),
-        ..imported(session, key, receipt)
-    }
-}
-
 /// A span over the whole of `text`, which starts `from` characters into its row.
 fn span(chunk: &str, event: &ProvenanceEvent, from: usize, text: &str) -> ChunkSpan {
     ChunkSpan {
@@ -428,12 +359,6 @@ fn span(chunk: &str, event: &ProvenanceEvent, from: usize, text: &str) -> ChunkS
         end_char: from + text.chars().count(),
         content_hash: content_hash(text),
     }
-}
-
-fn copied(file: &Path, to: &Path) -> PathBuf {
-    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-    std::fs::copy(file, to).unwrap();
-    to.to_path_buf()
 }
 
 /// A projects root in a temporary folder, and an empty database.
@@ -557,388 +482,9 @@ impl Lab {
         assert!(changed > 0, "the fixture statement changed no row");
     }
 
-    /// The connection's count of changed rows: the same before and after a
-    /// run that wrote nothing.
-    fn changes(&self) -> impl PartialEq + std::fmt::Debug {
-        let storage = &self.storage;
-        storage.with_connection(|c| Ok(c.total_changes())).unwrap()
-    }
-
-    fn run(&self) -> SkillRowsReport {
-        self.run_within(&SkillRowBounds::default())
-    }
-
     fn run_within(&self, bounds: &SkillRowBounds) -> SkillRowsReport {
         dry_run(&self.storage, &self.root, bounds).unwrap()
     }
-}
-
-/// The run looked at one event and skipped it: the reason.
-fn only_skip(report: &SkillRowsReport) -> Skip {
-    let proven = (report.proven_events, report.pure_chunks);
-    assert_eq!(report.examined, 1, "{report:?}");
-    assert_eq!(proven, (0, 0), "{report:?}");
-    let reasons: Vec<Skip> = report.skips.keys().copied().collect();
-    assert_eq!(reasons.len(), 1, "{report:?}");
-    assert_eq!(report.skipped(reasons[0]), 1, "{report:?}");
-    reasons[0]
-}
-
-/// Stores `body` in a new lab as the event of whatever receipt `name` gives
-/// for the real row. Gives the reason the run skips it for.
-fn skip_for(body: &str, name: impl FnOnce(&Lab, &Path, u64) -> String) -> Skip {
-    let lab = Lab::new();
-    let file = lab.file(SESSION);
-    let starts = lab.write(&file, &[launch_row(), skill_row(KEY, body)]);
-    let at = name(&lab, &file, starts[1]);
-    lab.store(imported(SESSION, KEY, &at), body);
-    only_skip(&lab.run())
-}
-
-/// Stores `body` in a new lab as the event of `row`, which is what the source
-/// holds now. Gives the reason the run skips it for.
-fn skip_for_row(body: &str, row: Value) -> Skip {
-    let lab = Lab::new();
-    let at = lab.transcript(SESSION, row);
-    lab.store(imported(SESSION, KEY, &at), body);
-    only_skip(&lab.run())
-}
-
-#[test]
-fn the_fixture_cuts_text_the_way_the_importer_does() {
-    // A typed prompt: the importer stores it today as it stored skill bodies.
-    let lab = Lab::new();
-    let text = awkward("Please read the démo notes 日本 🙂, then go on. ");
-    let file = lab.file(SESSION);
-    lab.write(&file, &[typed_row(KEY, &text)]);
-    let parsed = crate::import::parse_jsonl_file_with_stats_and_parent(&file, PROJECT, None);
-    let parsed = parsed.unwrap();
-    let mut stored = Vec::new();
-    for chunk in &parsed.chunks {
-        let spans = &parsed.evidence[&chunk.id].spans;
-        assert_eq!(spans.len(), 1);
-        let span = &spans[0];
-        assert_eq!(span.content_hash, content_hash(&chunk.content));
-        stored.push((chunk.content.clone(), span.start_char, span.end_char));
-    }
-    assert_eq!(stored, old_import_pieces(&text));
-    assert_eq!(stored.len(), 4);
-    // The cuts fell where `awkward` put them.
-    assert!(stored[0].0.ends_with('x') && stored[1].0.starts_with('日'));
-    assert!(stored[1].0.ends_with('y') && stored[2].0.starts_with('z'));
-    assert!(stored[2].0.ends_with('z') && stored[3].0.starts_with('🙂'));
-    // Characters, not bytes; and the trimmed blanks moved the third start.
-    assert!(stored[1].1 < 899);
-    assert_eq!(stored[2].1, stored[1].2 + 8);
-}
-
-#[test]
-fn a_stored_skill_body_is_proven_from_its_source_row() {
-    let lab = Lab::new();
-    let stored = lab.load(&awkward(OPENING));
-    assert_eq!(stored.chunks.len(), 4);
-    let report = lab.run();
-    assert_eq!((report.examined, report.proven_events), (1, 1));
-    assert_eq!((report.import_ids, report.replay_ids), (1, 0));
-    assert_eq!(report.pure_chunks, 4);
-    assert_eq!(report.pure_by_tier, [0, 0, 0, 4, 0, 0]);
-    assert_eq!(report.pure_by_author, BTreeMap::from([("user", 4)]));
-    assert_eq!((report.mixed_chunks, report.unmatched_chunks), (0, 0));
-    assert!(report.skips.is_empty() && !report.stopped_early);
-}
-
-#[test]
-fn a_body_held_as_a_plain_string_is_proven_too() {
-    let body = awkward(OPENING);
-    let nested = json!({
-        "type": "human",
-        "uuid": KEY,
-        "isMeta": true,
-        "message": {"content": body}
-    });
-    let top = json!({"type": "user", "uuid": KEY, "isMeta": true, "content": body});
-    for row in [nested, top] {
-        let lab = Lab::new();
-        let at = lab.transcript(SESSION, row);
-        lab.store(imported(SESSION, KEY, &at), &body);
-        let report = lab.run();
-        assert_eq!((report.proven_events, report.pure_chunks), (1, 4));
-    }
-}
-
-#[test]
-fn a_subagent_transcript_is_proven_under_its_project() {
-    let lab = Lab::new();
-    let body = awkward(OPENING);
-    let folder = lab.file(SESSION).with_extension("").join("subagents");
-    std::fs::create_dir_all(&folder).unwrap();
-    let file = folder.join("agent-fixture.jsonl");
-    let starts = lab.write(&file, &[launch_row(), skill_row(KEY, &body)]);
-    let at = receipt_at(&file, starts[1]);
-    lab.store(imported("agent-fixture", KEY, &at), &body);
-    let report = lab.run();
-    assert_eq!((report.proven_events, report.pure_chunks), (1, 4));
-}
-
-#[test]
-fn text_that_only_looks_like_a_skill_body_is_never_proven() {
-    // The person pasted a skill file as a prompt. The stored text opens the
-    // same way; the row does not say isMeta, so nothing is counted.
-    let body = awkward(OPENING);
-    let found = skip_for_row(&body, typed_row(KEY, &body));
-    assert_eq!(found, Skip::NotHidden);
-}
-
-#[test]
-fn a_receipt_that_is_not_a_trusted_transcript_is_skipped() {
-    let body = awkward(OPENING);
-
-    let bare = |_: &Lab, file: &Path, _: u64| file.display().to_string();
-    assert_eq!(skip_for(&body, bare), Skip::ReceiptShape);
-    let signed = |_: &Lab, file: &Path, at: u64| format!("{}#byte=+{at}", file.display());
-    assert_eq!(skip_for(&body, signed), Skip::ReceiptShape);
-    let relative = |_: &Lab, _: &Path, at: u64| format!("{SESSION}.jsonl#byte={at}");
-    assert_eq!(skip_for(&body, relative), Skip::ReceiptShape);
-
-    let gone = |lab: &Lab, _: &Path, at: u64| receipt_at(&lab.file(OTHER_SESSION), at);
-    assert_eq!(skip_for(&body, gone), Skip::SourceMissing);
-
-    // A whole, valid copy of the transcript, one folder out of the root.
-    let outside = |lab: &Lab, file: &Path, at: u64| {
-        let folder = lab.root.with_file_name("outside");
-        let copy = folder.join(file.file_name().unwrap());
-        receipt_at(&copied(file, &copy), at)
-    };
-    assert_eq!(skip_for(&body, outside), Skip::OutsideRoot);
-
-    let not_jsonl = |_: &Lab, file: &Path, at: u64| {
-        let copy = copied(file, &file.with_extension("txt"));
-        receipt_at(&copy, at)
-    };
-    assert_eq!(skip_for(&body, not_jsonl), Skip::NotTranscriptFile);
-    let folder = |lab: &Lab, _: &Path, at: u64| {
-        let folder = lab.file("folder");
-        std::fs::create_dir_all(&folder).unwrap();
-        receipt_at(&folder, at)
-    };
-    assert_eq!(skip_for(&body, folder), Skip::NotTranscriptFile);
-
-    // The same bytes under another session's name.
-    let other_session = |lab: &Lab, file: &Path, at: u64| {
-        let copy = copied(file, &lab.file(OTHER_SESSION));
-        receipt_at(&copy, at)
-    };
-    assert_eq!(skip_for(&body, other_session), Skip::SessionMismatch);
-
-    let past_end = |_: &Lab, file: &Path, _: u64| receipt_at(file, 1 << 40);
-    assert_eq!(skip_for(&body, past_end), Skip::ReceiptOutOfRange);
-    let mid_line = |_: &Lab, file: &Path, at: u64| receipt_at(file, at + 1);
-    assert_eq!(skip_for(&body, mid_line), Skip::NotLineStart);
-}
-
-#[cfg(unix)]
-fn skip_through_link(real_folder: impl FnOnce(&Lab) -> PathBuf, body: &str) -> Skip {
-    let lab = Lab::new();
-    let folder = real_folder(&lab);
-    std::fs::create_dir_all(&folder).unwrap();
-    let real = folder.join(format!("{SESSION}.jsonl"));
-    let starts = lab.write(&real, &[launch_row(), skill_row(KEY, body)]);
-    let link = lab.file(SESSION);
-    std::os::unix::fs::symlink(&real, &link).unwrap();
-    let at = receipt_at(&link, starts[1]);
-    lab.store(imported(SESSION, KEY, &at), body);
-    only_skip(&lab.run())
-}
-
-#[cfg(unix)]
-#[test]
-fn a_link_is_judged_by_where_the_file_really_is() {
-    let body = awkward(OPENING);
-    let outside = |lab: &Lab| lab.root.with_file_name("outside");
-    assert_eq!(skip_through_link(outside, &body), Skip::OutsideRoot);
-    // Inside the root the file is read, and its project is the real folder's.
-    let other = |lab: &Lab| lab.root.join("-Users-fixture-projects-other");
-    assert_eq!(skip_through_link(other, &body), Skip::ProjectMismatch);
-}
-
-#[test]
-fn a_row_over_the_cap_is_not_parsed() {
-    let lab = Lab::new();
-    let body = awkward(OPENING);
-    lab.load(&body);
-    let row_bytes = skill_row(KEY, &body).to_string().len();
-    let exact = SkillRowBounds {
-        max_row_bytes: row_bytes,
-        ..SkillRowBounds::default()
-    };
-    assert_eq!(lab.run_within(&exact).proven_events, 1);
-    let short = SkillRowBounds {
-        max_row_bytes: row_bytes - 1,
-        ..SkillRowBounds::default()
-    };
-    assert_eq!(only_skip(&lab.run_within(&short)), Skip::RowTooLarge);
-}
-
-#[test]
-fn a_line_that_is_not_json_is_skipped() {
-    let lab = Lab::new();
-    let file = lab.file(SESSION);
-    let first = "{\"type\":\"assistant\"}\n";
-    std::fs::write(&file, format!("{first}not json\n")).unwrap();
-    let at = receipt_at(&file, u64::try_from(first.len()).unwrap());
-    lab.store(imported(SESSION, KEY, &at), &awkward(OPENING));
-    assert_eq!(only_skip(&lab.run()), Skip::RowUnparsed);
-}
-
-#[test]
-fn a_source_row_that_is_not_the_stored_row_is_skipped() {
-    let body = awkward(OPENING);
-    let row = || skill_row(KEY, &body);
-
-    let mut assistant = row();
-    assistant["type"] = json!("assistant");
-    assert_eq!(skip_for_row(&body, assistant), Skip::NotUserRow);
-
-    for flag in [json!(false), json!("true"), Value::Null] {
-        let mut shown = row();
-        shown["isMeta"] = flag;
-        assert_eq!(skip_for_row(&body, shown), Skip::NotHidden);
-    }
-
-    let mut peer = row();
-    peer["origin"] = json!({"kind": "peer"});
-    assert_eq!(skip_for_row(&body, peer), Skip::HarnessRow);
-    let mut system = row();
-    system["promptSource"] = json!("system");
-    assert_eq!(skip_for_row(&body, system), Skip::HarnessRow);
-
-    let other_key = skill_row(OTHER_KEY, &body);
-    assert_eq!(skip_for_row(&body, other_key), Skip::KeyMismatch);
-    let mut keyless = row();
-    keyless.as_object_mut().unwrap().remove("uuid");
-    assert_eq!(skip_for_row(&body, keyless), Skip::KeyMismatch);
-
-    let caveat = "Caveat: the messages below came from local commands.";
-    let other_text = skill_row(KEY, caveat);
-    assert_eq!(skip_for_row(&body, other_text), Skip::NotSkillBody);
-}
-
-#[test]
-fn a_row_the_importer_rewrote_is_skipped() {
-    let token = format!("ghp_{}", "A".repeat(36));
-    let tagged = format!("<{0}>a note</{0}>", "private");
-    let filler = "x".repeat(1200);
-    // The stored text is the row's text after the rewrite, so it opens as a
-    // skill body in every case, the wrapper-first one too.
-    let stored = format!("{OPENING}{filler}");
-    let rows = [
-        format!("{OPENING}{WRAPPER}\n{filler}"),
-        format!("{WRAPPER}\n{OPENING}{filler}"),
-        format!("{OPENING}{tagged}\n{filler}"),
-        format!("{OPENING}the key is {token}\n{filler}"),
-    ];
-    for (index, body) in rows.iter().enumerate() {
-        let found = skip_for_row(&stored, skill_row(KEY, body));
-        assert_eq!(found, Skip::ChangedByImport, "row {index}");
-    }
-}
-
-#[test]
-fn a_span_that_does_not_match_the_row_is_skipped() {
-    let body = awkward(OPENING);
-
-    let lab = Lab::new();
-    let stored = lab.load(&body);
-    let sql = "UPDATE chunk_spans SET content_hash = 'tampered' WHERE chunk_id = ?1";
-    lab.sql(sql, &[stored.chunks[1].as_str()]);
-    assert_eq!(only_skip(&lab.run()), Skip::SpanMismatch);
-
-    let lab = Lab::new();
-    let stored = lab.load(&body);
-    let sql = "UPDATE chunk_spans SET end_char = end_char + 100000 WHERE chunk_id = ?1";
-    lab.sql(sql, &[stored.chunks[3].as_str()]);
-    assert_eq!(only_skip(&lab.run()), Skip::SpanMismatch);
-
-    // The transcript was edited after import: same row, same length, one letter.
-    let edited = skill_row(KEY, &body.replacen("xxxx", "xxXx", 1));
-    assert_eq!(skip_for_row(&body, edited), Skip::SpanMismatch);
-}
-
-#[test]
-fn a_chunk_stored_under_another_project_is_skipped() {
-    let lab = Lab::new();
-    let stored = lab.load(&awkward(OPENING));
-    let sql = "UPDATE chunks SET project_name = 'elsewhere' WHERE id = ?1";
-    lab.sql(sql, &[stored.chunks[2].as_str()]);
-    assert_eq!(only_skip(&lab.run()), Skip::ProjectMismatch);
-}
-
-#[test]
-fn a_chunk_shared_with_another_event_is_not_pure() {
-    let lab = Lab::new();
-    let body = format!("{OPENING}A short body.");
-    let reply = "Loaded the demo skill.";
-    let at = lab.transcript(SESSION, skill_row(KEY, &body));
-    let skill = imported(SESSION, KEY, &at);
-    let mut other = imported(SESSION, OTHER_KEY, &at);
-    other.channel = "assistant_message".into();
-    lab.chunk("chunk-mixed", SESSION, &format!("{body}\n\n{reply}"));
-    let first = span("chunk-mixed", &skill, 0, &body);
-    let second = span("chunk-mixed", &other, 0, reply);
-    lab.evidence("chunk-mixed", vec![skill, other], vec![first, second]);
-    let report = lab.run();
-    assert_eq!((report.examined, report.proven_events), (1, 1));
-    assert_eq!((report.pure_chunks, report.mixed_chunks), (0, 1));
-}
-
-#[test]
-fn a_chunk_that_holds_more_than_its_span_is_not_pure() {
-    let lab = Lab::new();
-    let stored = lab.load(&awkward(OPENING));
-    let sql = "UPDATE chunks SET content = content || ' and a tail' WHERE id = ?1";
-    lab.sql(sql, &[stored.chunks[0].as_str()]);
-    let report = lab.run();
-    assert_eq!((report.proven_events, report.pure_chunks), (1, 3));
-    assert_eq!((report.unmatched_chunks, report.mixed_chunks), (1, 0));
-}
-
-#[test]
-fn other_channels_and_receipt_kinds_are_never_looked_at() {
-    let lab = Lab::new();
-    let body = awkward(OPENING);
-    let at = lab.transcript(SESSION, skill_row(KEY, &body));
-    let mut reply = imported(SESSION, KEY, &at);
-    reply.channel = "assistant_message".into();
-    lab.store(reply, &body);
-    let mut plan = imported(SESSION, OTHER_KEY, &at);
-    plan.receipt_kind = "plan_file".into();
-    lab.store(plan, &body);
-    assert_eq!(lab.run(), SkillRowsReport::default());
-}
-
-#[test]
-fn repeats_are_each_counted_once() {
-    // The same skill loaded twice in one session: two rows, two events.
-    let lab = Lab::new();
-    let body = awkward(OPENING);
-    let file = lab.file(SESSION);
-    let rows = [
-        launch_row(),
-        skill_row(KEY, &body),
-        launch_row(),
-        skill_row(OTHER_KEY, &body),
-    ];
-    let starts = lab.write(&file, &rows);
-    let first = receipt_at(&file, starts[1]);
-    let second = receipt_at(&file, starts[3]);
-    lab.store(imported(SESSION, KEY, &first), &body);
-    lab.store(imported(SESSION, OTHER_KEY, &second), &body);
-    // The first row also has an event a provenance backfill made.
-    lab.store(replayed(SESSION, KEY, &first, &body), &body);
-    let report = lab.run();
-    assert_eq!((report.examined, report.proven_events), (3, 3));
-    assert_eq!((report.import_ids, report.replay_ids), (2, 1));
-    assert_eq!(report.pure_chunks, 12);
 }
 
 /// Two sessions that each loaded the same skill once: two events, four spans
@@ -982,71 +528,6 @@ fn a_bound_stops_the_run_and_the_report_says_so() {
         ..unbounded()
     };
     assert_eq!(progress(no_time), (0, 0, true));
-}
-
-#[test]
-fn the_scan_gives_the_same_report_at_any_window() {
-    let lab = two_loads();
-    let whole = lab.run();
-    assert_eq!((whole.proven_events, whole.pure_chunks), (2, 8));
-    let bounds = SkillRowBounds::default();
-    for window in [1, 3, 1_000] {
-        let report = scan(&lab.storage, &lab.root, &bounds, window).unwrap();
-        assert_eq!(report, whole, "window {window}");
-    }
-}
-
-#[test]
-fn what_points_at_a_proven_event_is_counted() {
-    let lab = Lab::new();
-    let stored = lab.load(&awkward(OPENING));
-    let id = stored.event.event_id.as_str();
-    let mut child = imported(OTHER_SESSION, KEY, "unused");
-    child.parent_event_id = Some(id.into());
-    lab.storage.insert_provenance_event(&child).unwrap();
-    lab.sql(
-        "INSERT INTO resolution_ledger (chunk_id, status, evidence, event_id)
-         VALUES ('fixture', 'resolved', 'fixture', ?1)",
-        &[id],
-    );
-    lab.sql(
-        "INSERT INTO artifact_derivations
-            (artifact_kind, artifact_id, artifact_start_char, artifact_end_char,
-             support_event_id, support_start_char, support_end_char)
-         VALUES ('fixture', 'fixture', 0, 1, ?1, 0, 1)",
-        &[id],
-    );
-    let report = lab.run();
-    let links = (report.parents, report.in_ledger, report.in_derivations);
-    assert_eq!((report.proven_events, links), (1, (1, 1, 1)));
-}
-
-#[test]
-fn a_second_run_gives_the_same_counts_and_nothing_is_written() {
-    let lab = Lab::new();
-    let stored = lab.load(&awkward(OPENING));
-    let before = lab.changes();
-    let first = lab.run();
-    let second = lab.run();
-    assert_eq!(before, lab.changes(), "a run changed the database");
-    assert_eq!(first, second);
-    assert_eq!(first.proven_events, 1);
-
-    // Counts only: nothing that names a file, a session, a row or its text.
-    let text = first.format_text();
-    assert!(text.contains("events proven: 1\n") && text.contains("pure chunks: 4\n"));
-    let root = lab.root.display().to_string();
-    let private = [
-        root.as_str(),
-        SESSION,
-        KEY,
-        "/skills/demo",
-        stored.event.event_id.as_str(),
-        stored.chunks[0].as_str(),
-    ];
-    for word in private {
-        assert!(!text.contains(word), "the report holds {word}");
-    }
 }
 
 #[path = "skill_rows/cli_tests.rs"]

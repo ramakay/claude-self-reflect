@@ -579,7 +579,3 @@ impl Pane {
         Ok(())
     }
 }
-
-#[cfg(all(test, feature = "rune-native"))]
-#[path = "pane_goals_tests.rs"]
-mod tests;

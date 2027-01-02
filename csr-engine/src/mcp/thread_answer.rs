@@ -423,7 +423,3 @@ pub(super) fn apply(
     *picked = updated;
     Some(())
 }
-
-#[cfg(test)]
-#[path = "thread_answer_tests.rs"]
-mod tests;

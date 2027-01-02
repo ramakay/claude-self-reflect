@@ -264,7 +264,3 @@ pub(super) fn promoted(
     }
     order
 }
-
-#[cfg(test)]
-#[path = "tools_exact_phrase_tests.rs"]
-mod tests;

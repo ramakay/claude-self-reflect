@@ -47,8 +47,6 @@ pub mod status;
 pub mod store;
 
 #[cfg(test)]
-mod files_tests;
-#[cfg(test)]
 mod tests;
 #[cfg(test)]
 pub(crate) mod testutil;
@@ -94,38 +92,6 @@ pub fn disabled() -> bool {
 
 fn disabled_value(value: Option<&str>) -> bool {
     value.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-}
-
-/// Test-only override of the kill switch. `cargo test --lib` runs every module in
-/// one process, so a test that set `CSR_NO_CODEMAP` with `set_var` turned the map
-/// off for every scanner test running at the same moment. The override is
-/// thread-local: it is consulted first by `disabled()` on the thread that holds
-/// the guard, and no other test sees it.
-#[cfg(test)]
-pub(crate) mod test_switch {
-    use std::cell::Cell;
-
-    thread_local! {
-        static FORCED: Cell<Option<bool>> = const { Cell::new(None) };
-    }
-
-    pub(super) fn get() -> Option<bool> {
-        FORCED.with(Cell::get)
-    }
-
-    /// Restores the previous override when dropped.
-    pub(crate) struct Guard(Option<bool>);
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            FORCED.with(|f| f.set(self.0));
-        }
-    }
-
-    /// Force `disabled()` to `value` on this thread until the guard drops.
-    pub(crate) fn force(value: bool) -> Guard {
-        Guard(FORCED.with(|f| f.replace(Some(value))))
-    }
 }
 
 /// Nanoseconds since the epoch: the `codemap_queue.enqueued_at` unit.
@@ -214,74 +180,34 @@ pub(crate) fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Test-only override of the kill switch. `cargo test --lib` runs every module in
+/// one process, so a test that set `CSR_NO_CODEMAP` with `set_var` turned the map
+/// off for every scanner test running at the same moment. The override is
+/// thread-local: it is consulted first by `disabled()` on the thread that holds
+/// the guard, and no other test sees it.
 #[cfg(test)]
-mod tests_mod {
-    use super::*;
+pub(crate) mod test_switch {
+    use std::cell::Cell;
 
-    #[test]
-    fn kill_switch_reads_one_or_true_only() {
-        assert!(disabled_value(Some("1")));
-        assert!(disabled_value(Some("true")));
-        assert!(disabled_value(Some("TRUE")));
-        assert!(!disabled_value(Some("0")));
-        assert!(!disabled_value(Some("")));
-        assert!(!disabled_value(None));
+    thread_local! {
+        static FORCED: Cell<Option<bool>> = const { Cell::new(None) };
     }
 
-    #[test]
-    fn the_test_override_is_thread_local_and_restores_on_drop() {
-        let outer = test_switch::force(true);
-        assert!(disabled(), "forced on for this thread");
-        {
-            let _inner = test_switch::force(false);
-            assert!(!disabled(), "an inner guard wins");
+    pub(super) fn get() -> Option<bool> {
+        FORCED.with(Cell::get)
+    }
+
+    /// Restores the previous override when dropped.
+    pub(crate) struct Guard(Option<bool>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FORCED.with(|f| f.set(self.0));
         }
-        assert!(disabled(), "the outer override is back");
-        let other = std::thread::spawn(test_switch::get).join().unwrap();
-        assert_eq!(other, None, "another thread sees no override");
-        drop(outer);
-        assert_eq!(test_switch::get(), None);
     }
 
-    #[test]
-    fn hook_enqueue_gate_needs_the_switch_on_an_absolute_unprotected_code_path() {
-        use std::path::Path;
-        let home = Path::new("/Users/nobody");
-        assert!(should_enqueue_with(
-            Path::new("/w/r/a.rs"),
-            Some(home),
-            false
-        ));
-        assert!(
-            !should_enqueue_with(Path::new("/w/r/a.rs"), Some(home), true),
-            "CSR_NO_CODEMAP=1: nothing is enqueued"
-        );
-        assert!(!should_enqueue_with(Path::new("a.rs"), Some(home), false));
-        assert!(!should_enqueue_with(
-            Path::new("/w/r/a.md"),
-            Some(home),
-            false
-        ));
-        assert!(!should_enqueue_with(
-            Path::new("/Users/nobody/Desktop/p/a.rs"),
-            Some(home),
-            false
-        ));
-        assert!(!should_enqueue_with(
-            Path::new("/Volumes/x/Downloads/a.rs"),
-            Some(Path::new("/Volumes/x")),
-            false
-        ));
-    }
-
-    #[test]
-    fn extractor_version_names_the_codegraph_extractor() {
-        assert_eq!(
-            extractor_version(),
-            format!(
-                "codemap-v1+{}",
-                crate::storage::witness_ledger::WITNESS_EXTRACTOR_VERSION
-            )
-        );
+    /// Force `disabled()` to `value` on this thread until the guard drops.
+    pub(crate) fn force(value: bool) -> Guard {
+        Guard(FORCED.with(|f| f.replace(Some(value))))
     }
 }

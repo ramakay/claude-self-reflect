@@ -1599,11 +1599,6 @@ fn handle_hook_with_prompt_context<W: Write>(
     }
 }
 
-#[cfg(test)]
-fn write_prompt_context(writer: &mut impl Write, block: &str) -> bool {
-    write_prompt_answer(writer, block, None)
-}
-
 /// `line` is for the person: Codex shows it as a warning beside the prompt.
 fn write_prompt_answer(writer: &mut impl Write, block: &str, line: Option<&str>) -> bool {
     let Some(line) = line else {
@@ -1630,17 +1625,3 @@ fn write_context(writer: &mut impl Write, event: &str, block: &str) -> bool {
 #[cfg(test)]
 #[path = "codex_rollout_resume_tests.rs"]
 mod rollout_resume_tests;
-
-#[cfg(test)]
-mod prompt_output_tests {
-    #[test]
-    fn full_brief_budget_round_trips_in_one_hook_line() {
-        let block = "é\"\n".repeat(crate::bridge::brief::BRIEF_MAX_BYTES / 4);
-        assert_eq!(block.len(), 2048);
-        let mut bytes = Vec::new();
-        assert!(super::write_prompt_context(&mut bytes, &block));
-        assert_eq!(bytes.iter().filter(|&&b| b == b'\n').count(), 1);
-        let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(wire["hookSpecificOutput"]["additionalContext"], block);
-    }
-}

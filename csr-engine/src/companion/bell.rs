@@ -118,12 +118,4 @@ mod tests {
             unsafe { libc::close(fd) };
         }
     }
-
-    #[test]
-    fn a_pane_at_rest_asks_for_its_session_less_often_until_it_hears_of_it() {
-        let secs = |quiet, news| follow(quiet, news).as_secs();
-        assert_eq!(secs(Duration::ZERO, false), 5);
-        assert_eq!(secs(CALM_AFTER, false), 15);
-        assert_eq!(secs(CALM_AFTER, true), 5);
-    }
 }

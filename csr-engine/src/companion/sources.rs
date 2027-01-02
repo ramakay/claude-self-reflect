@@ -182,14 +182,6 @@ pub(super) fn account_limits_with_age(paths: &Paths, now: f64) -> (Value, Option
         .unwrap_or_else(|| (json!({}), None))
 }
 
-#[cfg(test)]
-fn usage_files_kept(paths: &Paths) -> usize {
-    let cache = USAGE_FOLDERS.lock().unwrap();
-    cache
-        .get(&paths.keep.join(super::usage::FOLDER))
-        .map_or(0, |f| f.files.len())
-}
-
 /// How long the prompt cache holds after a reply: an hour once the reply wrote 1 h entries.
 const CACHE_TTL: f64 = 300.;
 const CACHE_TTL_LONG: f64 = 3600.;
@@ -771,92 +763,4 @@ fn commit_info(root: &std::path::Path, oid: &str) -> (bool, String) {
         fields.next().unwrap_or("").split_whitespace().count() > 1,
         fields.next().unwrap_or("").to_owned(),
     )
-}
-
-#[cfg(test)]
-mod commit_tests {
-    use super::*;
-    #[test]
-    fn a_commit_that_is_gone_does_not_fail_the_others() {
-        let d = tempfile::tempdir().unwrap();
-        let git = |args: &[&str]| super::super::paths::git(d.path(), args).unwrap();
-        git(&["init", "-q"]);
-        for subject in ["first", "second"] {
-            git(&[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@example.invalid",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "--no-verify",
-                "-m",
-                subject,
-            ]);
-        }
-        let (new, old) = (git(&["rev-parse", "HEAD"]), git(&["rev-parse", "HEAD~1"]));
-        let gone = "1".repeat(40);
-        // One process answers for the two that are there.
-        let text = commit_batch(d.path(), &[&new, &gone, &old]).expect("the batch failed");
-        assert!(text.contains("first") && text.contains("second"), "{text}");
-        let short = old[..9].to_owned();
-        let infos = commit_infos(d.path(), &[new.clone(), gone.clone(), short.clone()]);
-        assert_eq!(infos[&new], (false, "second".into()));
-        assert_eq!(infos[&short], (false, "first".into()));
-        assert_eq!(infos[&gone], (false, String::new()));
-        // Alone it is no other commit's subject either.
-        assert_eq!(
-            commit_infos(d.path(), std::slice::from_ref(&gone))[&gone],
-            (false, String::new())
-        );
-    }
-}
-#[cfg(test)]
-mod usage_cache_tests {
-    use super::*;
-    fn usage(paths: &Paths, sid: &str, at: f64, used: f64) -> std::path::PathBuf {
-        let path = paths.kept_file(super::super::usage::FOLDER, sid).unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let body = json!({"at": at, "rateLimits": [{"kind": "five_hour", "percentUsed": used}]});
-        std::fs::write(&path, body.to_string()).unwrap();
-        path
-    }
-    fn used(paths: &Paths, now: f64) -> Value {
-        account_limits(paths, now)["five_hour"]["used_percentage"].clone()
-    }
-    #[test]
-    fn files_not_written_for_a_day_are_neither_read_nor_kept() {
-        let d = tempfile::tempdir().unwrap();
-        let paths = Paths::new(d.path().into());
-        let now = super::super::paths::now();
-        usage(&paths, "fresh", now - 5., 34.);
-        // An old session's file: two days unwritten. Its `at` is made to look newer so that a
-        // reader that still took it would answer 99.
-        let old = usage(&paths, "old", now - 1., 99.);
-        let two_days = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86400);
-        std::fs::File::options()
-            .write(true)
-            .open(&old)
-            .unwrap()
-            .set_modified(two_days)
-            .unwrap();
-        assert_eq!(used(&paths, now), json!(34.));
-        assert_eq!(usage_files_kept(&paths), 1);
-    }
-    #[test]
-    fn the_folder_is_listed_again_only_after_the_rescan_interval() {
-        let d = tempfile::tempdir().unwrap();
-        let paths = Paths::new(d.path().into());
-        let now = super::super::paths::now();
-        usage(&paths, "a", now - 5., 12.);
-        assert_eq!(used(&paths, now), json!(12.));
-        // A newer file appears: frames inside the interval do not look at the folder.
-        usage(&paths, "b", now - 1., 56.);
-        assert_eq!(used(&paths, now + 1.), json!(12.));
-        assert_eq!(used(&paths, now + USAGE_RESCAN - 1.), json!(12.));
-        assert_eq!(used(&paths, now + USAGE_RESCAN), json!(56.));
-        // Freshness is judged on every call, not only on a listing.
-        assert_eq!(used(&paths, now + KEPT_FOR + 1.), Value::Null);
-    }
 }

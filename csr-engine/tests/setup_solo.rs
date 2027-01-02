@@ -192,44 +192,6 @@ fn read_result(output: Output, success: bool, expected: &[&str]) -> String {
     stderr
 }
 
-#[test]
-#[ignore = "requires the offline FastEmbed model cache for real setup"]
-fn confirmed_claude_keeps_exit_zero_but_headline_names_failed_agy() {
-    let fixture = Fixture::new();
-    fixture.stub("claude", CLAUDE);
-    fs::create_dir_all(fixture.home.join(".gemini/antigravity-cli")).unwrap();
-    let mcp = fixture.home.join(".gemini/config/mcp_config.json");
-    fs::create_dir_all(mcp.parent().unwrap()).unwrap();
-    fs::write(&mcp, "{invalid").unwrap();
-    let result = fixture
-        .command(Path::new(env!("CARGO_BIN_EXE_csr-engine")))
-        .env_remove("CSR_NO_AGY")
-        .env("CSR_AGY_BIN", "/usr/bin/false")
-        .env("BROWSER", "/usr/bin/false")
-        .args(["setup", "--no-companion"])
-        .output()
-        .unwrap();
-    read_result(
-        result,
-        true,
-        &["agy: MCP registration failed", "Setup Complete, except agy"],
-    );
-}
-
-#[test]
-#[ignore = "requires the offline FastEmbed model cache for real setup"]
-fn confirmed_claude_keeps_exit_zero_but_headline_names_failed_codex() {
-    let fixture = Fixture::new();
-    fixture.stub("claude", CLAUDE);
-    fixture.stub("codex", CODEX);
-    let result = fixture.setup("broken", "", &["setup", "--no-companion"]);
-    read_result(
-        result,
-        true,
-        &["added, but not confirmed", "Setup Complete, except Codex"],
-    );
-}
-
 async fn verify_original_turn(fixture: &Fixture, registered: &Path) {
     let mut command = fixture.command(registered);
     command

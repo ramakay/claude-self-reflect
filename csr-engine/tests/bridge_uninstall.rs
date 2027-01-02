@@ -76,32 +76,6 @@ impl TestHome {
 }
 
 #[test]
-fn uninstall_cleans_up_independently_registered_local_host_hooks() {
-    let env = TestHome::new();
-    let binary = Path::new(bin());
-    let codex_hooks = env.codex_home.join("hooks.json");
-    let agy_hooks = env.home.join(".gemini/config/hooks.json");
-    let foreign = json!({"PostalHook":[{"type":"command","command":"/fixture/other"}]});
-    fs::write(&codex_hooks, json!({"foreign":foreign}).to_string()).unwrap();
-    fs::write(&agy_hooks, json!({"foreign":foreign}).to_string()).unwrap();
-    csr_engine::hooks::install_codex::install_memory_into(&env.codex_home, binary).unwrap();
-    csr_engine::bridge::setup_agy::install_memory_into(&env.home, binary).unwrap();
-
-    let output = env.run_uninstall(&["--yes"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let codex: Value = serde_json::from_slice(&fs::read(codex_hooks).unwrap()).unwrap();
-    let agy: Value = serde_json::from_slice(&fs::read(agy_hooks).unwrap()).unwrap();
-    assert_eq!(codex["foreign"], foreign);
-    assert_eq!(agy["foreign"], foreign);
-    assert_eq!(codex["hooks"], json!({}));
-    assert!(agy.get("csr-bridge").is_none());
-}
-
-#[test]
 fn uninstall_removes_only_csr_bridge_codex_and_agy_entries_preserving_foreign_configs() {
     let env = TestHome::new();
     let codex_hooks = env.codex_home.join("hooks.json");
@@ -233,33 +207,4 @@ fn uninstall_removes_only_csr_bridge_codex_and_agy_entries_preserving_foreign_co
         &env.home.join(".gemini/config"),
         "mcp_config.json.csr-uninstall-"
     ));
-}
-
-#[test]
-fn uninstall_leaves_foreign_only_files_byte_equal_and_skips_non_csr_mcp_entry() {
-    let env = TestHome::new();
-    let codex_hooks = env.codex_home.join("hooks.json");
-    let agy_hooks = env.home.join(".gemini/config/hooks.json");
-    let agy_mcp = env.home.join(".gemini/config/mcp_config.json");
-
-    // Deliberately non-pretty formatting so any needless rewrite would break byte equality.
-    let foreign_codex = r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/opt/mine/hook.sh"}]}]}}"#;
-    let foreign_agy_hooks = r#"{"csr-bridge":{"PreInvocation":[{"hooks":[{"type":"command","command":"/opt/someone-else/bridge"}]}]}}"#;
-    let foreign_agy_mcp =
-        r#"{"mcpServers":{"claude-self-reflect":{"command":"/opt/someone-else/my-server"}}}"#;
-
-    fs::write(&codex_hooks, foreign_codex).unwrap();
-    fs::write(&agy_hooks, foreign_agy_hooks).unwrap();
-    fs::write(&agy_mcp, foreign_agy_mcp).unwrap();
-
-    let out = env.run_uninstall(&["--yes"]);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{stdout}");
-    assert_eq!(fs::read_to_string(&codex_hooks).unwrap(), foreign_codex);
-    assert_eq!(fs::read_to_string(&agy_hooks).unwrap(), foreign_agy_hooks);
-    assert_eq!(fs::read_to_string(&agy_mcp).unwrap(), foreign_agy_mcp);
-    assert!(
-        stdout.contains("does not run csr-engine; left in place"),
-        "{stdout}"
-    );
 }

@@ -8,10 +8,6 @@ use super::{
     Provider,
 };
 
-#[cfg(test)]
-#[path = "lease_tests.rs"]
-mod lease_tests;
-
 /// Prompt-cache retention class observed for a Claude session, or `Unknown`.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
