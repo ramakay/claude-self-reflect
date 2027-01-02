@@ -4,7 +4,9 @@
 /* ---------------- 1. nav glow: the live page's four colours, blur, drift and timing */
 .nav-glow { position: fixed; z-index: 59; top: -70px; left: 50%; width: min(1280px, 112vw); height: 250px; transform: translateX(-50%); pointer-events: none; opacity: 0; transition: opacity .7s ease;
   -webkit-mask-image: linear-gradient(#000 35%, transparent); mask-image: linear-gradient(#000 35%, transparent); }
-.nav-glow i { position: absolute; border-radius: 50%; filter: blur(46px); mix-blend-mode: multiply; animation: nav-drift 18s ease-in-out infinite alternate; }
+.nav-glow i { position: absolute; border-radius: 50%; filter: blur(46px); mix-blend-mode: multiply; }
+/* The colours drift as the page is scrolled. On a clock they cost a sixth of a processor core on a page at rest. */
+@supports (animation-timeline: scroll()) { @media (prefers-reduced-motion: no-preference) { .nav-glow i { animation: nav-drift 1ms ease-in-out both; animation-duration: auto; animation-timeline: scroll(root); animation-iteration-count: 6; animation-direction: alternate; } } }
 .nav-glow i:nth-child(1) { left: 6%;  top: 34px; width: 34%; height: 150px; background: rgba(226, 85, 58, .55); }
 .nav-glow i:nth-child(2) { left: 30%; top: 20px; width: 30%; height: 130px; background: rgba(236, 140, 160, .50); animation-delay: -6s; }
 .nav-glow i:nth-child(3) { left: 54%; top: 40px; width: 32%; height: 140px; background: rgba(244, 186, 74, .55); animation-delay: -11s; }

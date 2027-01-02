@@ -3,7 +3,7 @@
    Three layouts, one markup:
      wide    text | machine | picture, machine and picture stand still, the text moves
      mid     text with its picture under it | machine stands still
-     narrow  machine stands still at the top, text and picture move under it            */
+     narrow  the machine stands over the first slide only, the picture is under its text  */
 
 .an {
   --an-nav: 78px;                       /* free space for the page's bar */
@@ -31,11 +31,55 @@
 
 /* ------------------------------------------------------------ text */
 .an-list { position: relative; z-index: 2; pointer-events: none; }
-.an-ch > * { pointer-events: auto; }
 .an-text h2 { margin-top: 12px; font: 400 clamp(32px, 2.95vw, 50px)/1.05 var(--display); letter-spacing: -.045em; text-wrap: balance; }
 .an-text p:not(.an-kicker) { margin-top: 18px; max-width: 42ch; text-wrap: pretty; }
 .an-text .an-small { font-size: 15px; line-height: 1.5; color: var(--muted); }
 .an-text code { font-size: .92em; overflow-wrap: anywhere; }
+
+/* ------------------------------------------------------------ the first slide */
+.an-kicker span { color: var(--muted); font-weight: 500; }
+.an-kicker span::after { content: " ·"; }
+.an-hook { position: relative; }
+.an-hook > * { pointer-events: auto; }
+.an-hook .an-text h2 { font-size: clamp(34px, 4.1vw, 66px); line-height: 1.02; }
+.an-gets { display: grid; gap: 10px; margin-top: clamp(14px, 2.4svh, 26px); }
+.an-hook .an-text .an-gets p { margin: 0; max-width: 46ch; padding: 12px 18px 14px; border-radius: 18px; background: var(--well); box-shadow: var(--press-sm); font: 500 15px/1.5 var(--mono); }
+.an-hook .an-text .an-gets p + p { background: var(--ground); box-shadow: var(--raise-sm); }
+.an-gets small { display: block; margin-bottom: 2px; font: 620 14px/1.4 var(--sans); color: var(--muted); }
+.an-gets p + p small { color: var(--accent-text); }
+.an-hook-agent .an-text > p:not([class]) { max-width: 50ch; }
+.an-hook .an-text .an-num { display: flex; align-items: center; gap: 18px; margin-top: clamp(24px, 4.4svh, 44px); max-width: none; }
+.an-num b { font: 400 clamp(70px, 7vw, 116px)/.84 var(--display); letter-spacing: -.03em; font-variant-numeric: lining-nums; }
+.an-num span { max-width: 21ch; font-weight: 600; line-height: 1.35; }
+.an-num em { display: block; font-style: normal; font-weight: 500; color: var(--muted); }
+.an-hook .an-text .an-small { max-width: 50ch; }
+.an-hook-agent .an-text .an-num + .an-small { margin-top: clamp(18px, 3svh, 28px); }
+
+/* ------------------------------------------------------------ the rows: one screen, a switch on top, one feature open at a time */
+.an-ex { position: relative; z-index: 1; }
+.an-ex > * { pointer-events: auto; }
+.an-ex .an-who { margin: 0; border: 0; width: fit-content; max-width: 100%; min-width: 0; }
+.an-ex .an-who[hidden] { display: none; }
+.an-who label { min-height: 42px; padding: 0 clamp(10px, 1.1vw, 17px); min-width: 0; font-size: 16px; white-space: nowrap; }
+.an-set h2 { margin: clamp(16px, 2.6svh, 26px) 0 clamp(12px, 2svh, 20px); font: 400 clamp(32px, 2.95vw, 50px)/1.05 var(--display); letter-spacing: -.045em; text-wrap: balance; }
+.an-row { border-top: 1px solid color-mix(in srgb, var(--ink) 13%, transparent); }
+.an-row:last-child { border-bottom: 1px solid color-mix(in srgb, var(--ink) 13%, transparent); }
+.an-row summary { position: relative; display: block; padding: 11px 30px 11px 0; line-height: 1.35; cursor: pointer; list-style: none; }
+.an-row summary::-webkit-details-marker { display: none; }
+.an-row summary::after { content: ""; position: absolute; right: 7px; top: 1.05em; width: 9px; height: 9px; border: solid var(--accent); border-width: 0 2px 2px 0; rotate: 45deg; transition: rotate .25s ease, translate .25s ease; }
+.an-row[open] summary::after { rotate: 225deg; translate: 0 4px; }
+.an-row summary b { margin-right: .3em; font-size: 18px; font-weight: 660; }
+.an-row summary span { font-size: 16px; color: var(--muted); }
+.an-row:not([open]) summary:hover b { text-decoration: underline; text-decoration-color: var(--accent); text-decoration-thickness: 2px; text-underline-offset: 5px; }
+.an-row summary:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
+.an-row[open] summary b { color: var(--accent-text); }
+.an-body { padding-bottom: 18px; }
+.an-body .an-text p:not(.an-kicker) { max-width: 48ch; font-size: 17px; line-height: 1.5; margin-top: 10px; }
+.an-body .an-text p:first-child:not(.an-kicker) { margin-top: 0; }
+.an-body .an-text .an-small.an-small { font-size: 15px; }
+.an-body .an-duck { margin-top: 12px; grid-template-columns: minmax(0, 1fr) 78px; }
+.an-body .an-duck svg { width: 68px; height: 68px; }
+@media (prefers-reduced-motion: no-preference) { .an-row[open] .an-body { animation: an-duck-in .35s ease both; } }
 
 /* ------------------------------------------------------------ the Duck: 10 s, once. scenes.js sets data-run; without it the finished still shows. */
 .an-duck { display: grid; grid-template-columns: minmax(0, 1fr) 92px; gap: 4px 16px; align-items: center; margin-top: 20px; max-width: 420px; }
@@ -116,20 +160,25 @@
   .an-stage::after { background: linear-gradient(0deg, var(--ground) 74px, transparent 150px, transparent calc(100% - 130px), var(--ground)); }
   .an-stage[data-taken]::before, .an-stage[data-taken]::after { opacity: 1; }
 
-  .an-list { width: calc(var(--an-text) + var(--an-side)); padding: 0 0 12svh var(--an-side); }
+  .an-list { padding: 0 var(--an-side) 0; }
+  .an-ex { width: var(--an-text); min-height: max(620px, 100svh); padding-block: calc(var(--an-nav) + clamp(14px, 4.5svh, 54px)) 40px; }
   /* First the machine alone, for three quarters of a screen. The strip also stays at the top later: the text fades before it goes behind the page's bar. */
-  .an-list::before { content: ""; position: sticky; z-index: 1; top: 0; display: block; height: calc(var(--an-nav) + 34px); margin: 0 -14px calc(74svh - var(--an-nav) - 34px); background: linear-gradient(var(--ground) calc(100% - 40px), transparent); opacity: 0; transition: opacity .4s ease; }
+  .an-list::before { content: ""; position: sticky; z-index: 1; top: 0; display: block; height: calc(var(--an-nav) + 34px); width: calc(var(--an-text) + 28px); margin: 0 -14px calc(-1 * var(--an-nav) - 34px); background: linear-gradient(var(--ground) calc(100% - 40px), transparent); opacity: 0; transition: opacity .4s ease; }
   .an[data-taken] .an-list::before { opacity: 1; }
-  .an-ch { min-height: max(560px, 92svh); display: grid; align-content: center; gap: 26px; padding-block: 40px; scroll-margin-top: 0; }
-  .an-fig { width: min(100%, max(66svh, 420px) * var(--an-w)); }
+  .an-hook.an-hook, .an-ex { scroll-margin-top: -96px; }  /* takes back the page's own scroll-padding: a slide fills the screen */
+  .an-hook { min-height: max(620px, 100svh); display: grid; align-content: center; padding-block: calc(var(--an-nav) + 14px) 30px; }
+  .an-hook-agent .an-text { width: min(41vw, 640px); }
+  .an-hook-agent { z-index: 1; }
+  .an-row { scroll-margin-top: 0; }
+  .an-fig { width: min(100%, max(56svh, 420px) * var(--an-w)); margin-top: 20px; }
   .an-fig .an-panel { box-shadow: var(--raise); }
   .an-fig .an-note { margin-top: 16px; }
 }
 
 /* ------------------------------------------------------------ wide: the picture stands beside the machine */
 @media (min-width: 1240px) and (min-height: 600px) {
-  .an { --an-layout: wide; --an-line: .5; --an-text: clamp(310px, 24vw, 430px);
-    --an-desk: min(31vw, 500px, max(300px, (100svh - var(--an-nav) - 190px) * var(--an-w))); }
+  .an { --an-layout: wide; --an-line: .5; --an-text: clamp(350px, 28vw, 480px);
+    --an-desk: min(29vw, 500px, max(300px, (100svh - var(--an-nav) - 190px) * var(--an-w))); }
   .an-stage { grid-template-columns: var(--an-text) minmax(0, 1fr) var(--an-desk); column-gap: clamp(26px, 2.6vw, 56px); }
   .an-free { grid-area: 1 / 2; }
   .an-read { justify-self: center; text-align: center; max-width: 36ch; }
@@ -150,8 +199,6 @@
   .an-side .an-pick { transition: translate .42s var(--an-out); }
   .an-side[data-tall] .an-pick { translate: 0 14px; }
   .an-desk .an-fig[data-tall] { inset: 0 auto auto 50%; translate: -50%; height: calc(100% * 1); aspect-ratio: var(--an-ratio); }
-  .an-ch { min-height: max(560px, 80svh); }
-  .an-ch .an-fig { display: none; }
 
   /* On the desk the panel turns a page: the next one comes up over the last one, in the same light. */
   .an-desk .an-fig { position: absolute; inset: 0 0 auto; opacity: 0; visibility: hidden; width: auto; transition: opacity .42s ease, visibility 0s .42s; }
@@ -162,29 +209,36 @@
 
 /* ------------------------------------------------------------ narrow */
 @media (max-width: 899.98px) and (min-height: 520.02px), (max-width: 699.98px) {
-  .an { --an-layout: narrow; --an-line: .7; --an-tall: clamp(150px, 27svh, 380px); --an-bar: 52px; }
+  .an { --an-layout: narrow; --an-line: .7; --an-tall: clamp(150px, 27svh, 380px); --an-bar: 0px; }
   .an-stage { z-index: 3; height: calc(var(--an-nav) + var(--an-tall) + var(--an-bar)); grid-template: minmax(0, 1fr) var(--an-bar) / minmax(0, 1fr); padding: var(--an-nav) var(--an-gut) 0; background: var(--ground); overflow: visible; }
   .an-draw { inset: 0 0 var(--an-bar); overflow: hidden; }
   .an-side { display: none; }
   .an-read { display: none; }
-  .an-pick { grid-area: 2 / 1; z-index: 2; place-self: center stretch; justify-content: space-between; }
+  .an-pick { display: none; }  /* on a phone the pictures keep the page's own light */
   .an-stage::before { bottom: var(--an-bar); opacity: 1; background: linear-gradient(0deg, var(--ground), transparent 26px, transparent calc(100% - var(--an-nav) - 6px), var(--ground) calc(100% - var(--an-nav) + 26px)); }
   .an-stage::after { inset: auto 0 -22px; height: 22px; opacity: 1; background: linear-gradient(var(--ground), transparent); }
 
-  .an-list { padding: calc(var(--an-nav) + var(--an-tall) + var(--an-bar) + 18px) var(--an-gut) 0; }
-  .an-ch { display: grid; gap: 22px; padding-block: 22px 40px; scroll-margin-top: calc(var(--an-nav) + var(--an-tall) + var(--an-bar)); }
-  .an-text h2 { font-size: clamp(31px, 8.4vw, 42px); }
+  .an-list { padding: calc(var(--an-nav) + var(--an-tall) + 18px) var(--an-gut) 0; }
+  .an-ex { padding-block: calc(var(--an-nav) + 6px) 36px; scroll-margin-top: -96px; }
+  .an-ex .an-who { margin-inline: auto; }
+  .an-row { scroll-margin-top: 0; }
+  .an-row summary { padding-block: 13px; }
+  .an-hook.an-hook-agent { scroll-margin-top: calc(var(--an-nav) + var(--an-tall) - 30px); padding-bottom: 72px; }
+  .an-stage { transition: opacity .3s ease, visibility 0s; }
+  .an[data-you] .an-stage { opacity: 0; visibility: hidden; transition: opacity .3s ease, visibility 0s .3s; }
+  .an-text h2, .an-set h2 { font-size: clamp(31px, 8.4vw, 42px); }
   .an-text p:not(.an-kicker) { margin-top: 14px; }
-  .an-ch ~ .an-ch .an-note { display: none; }  /* the first picture says it for all */
-  .an-fig { justify-self: center; width: min(100%, (100svh - var(--an-nav) - var(--an-tall) - var(--an-bar) + 28px) * var(--an-w)); min-width: min(100%, 290px); }
+  .an-fig { width: min(100%, 350px); margin: 20px auto 6px; }
+  #day-home .an-panel { aspect-ratio: 960 / 806; }  /* the upper half, so the other names stay near */
   .an-fig .an-panel { box-shadow: var(--raise); }
-  .an-fig .an-note { margin-top: 16px; }
+  .an-fig .an-note { margin-top: 14px; text-align: center; }
 }
 @media (min-width: 640px) and (max-width: 899.98px) and (min-height: 520.02px) {
   .an { --an-tall: clamp(200px, 36svh, 440px); }
-  .an-ch { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 40px; padding-block: 34px 64px; }
+  .an-row[open] .an-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; gap: 34px; }
+  .an-fig { margin-top: 0; }
 }
-@media (max-width: 380px) { .an-pick { font-size: 14px; } .an-seg label { min-width: 50px; padding: 0 10px; } }
+@media (max-width: 380px) { .an-ex .an-who label { font-size: 14px; padding: 0 9px; } }
 
 /* ------------------------------------------------------------ the drawing: every colour is mixed from the page's own */
 .an-draw {

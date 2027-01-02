@@ -4,31 +4,6 @@ const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const root = document.documentElement;
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 
-/* ------------------------------------------------------------ bar and theme */
-(() => {
-  const bar = $('.bar');
-  const menu = $('.menu-btn');
-  new IntersectionObserver(([e]) => root.toggleAttribute('data-past-film', !e.isIntersecting), { rootMargin: '-270px 0px 0px 0px' }).observe($('.film'));
-  const open = (on, back) => {
-    bar.toggleAttribute('data-open', on);
-    menu.setAttribute('aria-expanded', String(on));
-    if (!on && back) menu.focus();
-  };
-  menu.addEventListener('click', () => open(!bar.hasAttribute('data-open')));
-  addEventListener('keydown', (e) => { if (e.key === 'Escape' && bar.hasAttribute('data-open')) open(false, true); });
-  addEventListener('click', (e) => { if (!e.target.closest('.bar') || e.target.closest('.links a')) open(false); });
-  bar.addEventListener('focusout', (e) => { if (e.relatedTarget && !bar.contains(e.relatedTarget)) open(false); });
-
-  const toggle = $('.theme-btn');
-  const say = () => toggle.setAttribute('aria-label', root.dataset.theme === 'dark' ? 'Use light colours' : 'Use dark colours');
-  toggle.addEventListener('click', () => {
-    root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
-    try { localStorage.setItem('csr-theme', root.dataset.theme); } catch { /* private window */ }
-    say();
-  });
-  say();
-})();
-
 /* ------------------------------------------------------------ pull the cable */
 (() => {
   const cable = $('.cable');
@@ -60,16 +35,41 @@ const calm = matchMedia('(prefers-reduced-motion: reduce)');
 })();
 
 /* ------------------------------------------------------------ the 676 questions */
+// Both boards fill in reading order and at one pace, and each number counts its own lit pegs. Once, when they come into view.
 (() => {
   const bench = $('.bench');
-  const count = $('.score b');
-  const label = $('.score span');
-  const seen = { sr: ['442', 'of 676 with the right answer first'], funes: ['295', 'of 676 with the right answer first'] };
-  $$('.seg button', bench).forEach((b) => b.addEventListener('click', () => {
-    bench.dataset.who = b.dataset.who;
-    [count.textContent, label.textContent] = seen[b.dataset.who];
-    $$('.seg button', bench).forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
-  }));
+  if (calm.matches || bench.getBoundingClientRect().top < innerHeight) return;
+  const STEP = 4.4, NS = 'http://www.w3.org/2000/svg';
+  const sides = $$('.board', bench).map((board) => {
+    const spots = $$('.pegs.on', board).flatMap((use) => [...$(use.getAttribute('href')).getAttribute('d').matchAll(/M(\d+) (\d+)/g)].map(([, x, y]) => [+x, +y, (y - 10) / 20 * 26 + (x - 10) / 20]));
+    return { svg: $('svg', board), count: $('.score b', board), spots: spots.sort((a, b) => a[2] - b[2]) };
+  });
+  bench.classList.add('wait');
+  new IntersectionObserver(([e], o) => {
+    if (!e.isIntersecting) return;
+    o.disconnect();
+    if (calm.matches) return bench.classList.remove('wait');
+    const groups = sides.map(({ svg, spots }) => {
+      const g = document.createElementNS(NS, 'g');
+      g.append(...spots.map(([cx, cy, i]) => {
+        const c = document.createElementNS(NS, 'circle');
+        for (const [k, v] of Object.entries({ class: 'lit', cx, cy, r: 6.25, style: `--i:${i}` })) c.setAttribute(k, v);
+        return c;
+      }));
+      svg.append(g);
+      return g;
+    });
+    bench.classList.replace('wait', 'go');
+    const start = performance.now(), end = Math.max(...sides.map((s) => s.spots.at(-1)[2])) * STEP + 420;
+    const tick = (now) => {
+      const gone = now - start;
+      for (const s of sides) s.count.textContent = gone >= end ? s.spots.length : s.spots.filter(([, , i]) => i * STEP + 120 <= gone).length;
+      if (gone < end) return requestAnimationFrame(tick);
+      bench.classList.remove('go');
+      groups.forEach((g) => g.remove());
+    };
+    requestAnimationFrame(tick);
+  }, { threshold: 0.45 }).observe(bench);
 })();
 
 /* ------------------------------------------------------------ ask the session */

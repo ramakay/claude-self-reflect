@@ -1,5 +1,7 @@
 # Self-Reflect — Action Guide (10.x)
 
+**Read [FEATURES.md](FEATURES.md) first:** every shipped feature, its limits and its proof.
+
 ## Version reality — read before claiming anything is shipped
 
 **10.1.x is the shipped series.** This guide documents the branch it sits on, which can be ahead

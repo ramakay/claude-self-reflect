@@ -1,6 +1,6 @@
 # Features
 
-Each feature in one line, with the page that explains it.
+Each feature in one line, with the page that explains it. Agents and researchers: read [FEATURES.md](https://github.com/ramakay/claude-self-reflect/blob/main/FEATURES.md) for how each one works and its limits.
 
 ## The six main features
 

@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en" data-theme="light" data-past-film>
+<head>
+<meta charset="utf-8">
+<script>
+(function () {
+  var saved = null; try { saved = localStorage.getItem('csr-theme'); } catch (e) {}
+  document.documentElement.dataset.theme = saved === 'light' || saved === 'dark' ? saved : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+})();
+</script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Self-Reflect benchmark: 676 public questions</title>
+<meta name="description" content="676 public questions about old coding chats. Self-Reflect 10.1.6 had the right source in its first result 442 times, Funes 1.14.0 295 times. The board, the limits and the data.">
+<meta name="theme-color" content="#eae6e0" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#423d39" media="(prefers-color-scheme: dark)">
+<link rel="canonical" href="https://ramakay.github.io/claude-self-reflect/benchmark/">
+<link rel="icon" href="../assets/favicon.png" type="image/png">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Self-Reflect">
+<meta property="og:title" content="676 questions. Who finds it first?">
+<meta property="og:description" content="Self-Reflect 10.1.6: 442. Funes 1.14.0: 295. Public questions, also used during development. The board, the limits and the data.">
+<meta property="og:url" content="https://ramakay.github.io/claude-self-reflect/benchmark/">
+<meta property="og:image" content="https://ramakay.github.io/claude-self-reflect/benchmark/share.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A white clay duck stands on the last of 17 orange slabs. A marble stopped on the twelfth. Self-Reflect: 442. Funes 1.14.0: 295.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="../assets/site.css">
+<link rel="stylesheet" href="../assets/anatomy/anatomy.css">
+<link rel="stylesheet" href="../assets/st.css">
+<link rel="stylesheet" href="benchmark.css">
+</head>
+<body>
+<a class="skip" href="#board">Skip the race</a>
+<header class="bar">
+  <a class="brand" href="../" aria-label="Self-Reflect, to the homepage"><i aria-hidden="true"></i>Self-Reflect</a>
+  <div class="bar-side">
+    <nav class="links" id="links" aria-label="Page">
+      <a href="../#your-agent">Your agent</a>
+      <a href="../#what-you-see">What you see</a>
+      <a href="./" aria-current="page">Benchmark</a>
+      <a href="../#everything">Everything</a>
+      <a href="../docs/">Docs</a>
+      <a href="https://github.com/ramakay/claude-self-reflect">GitHub</a>
+    </nav>
+    <button class="icon-btn theme-btn" type="button" aria-label="Use dark colours">
+      <svg class="i-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></svg>
+      <svg class="i-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.5 1.5M17.2 17.2l1.5 1.5M18.7 5.3l-1.5 1.5M6.8 17.2l-1.5 1.5"/></svg>
+    </button>
+    <a class="bar-install" href="../#install">Install</a>
+    <button class="menu-btn" type="button" aria-expanded="false" aria-controls="links">Menu</button>
+  </div>
+</header>
+
+<main>
+<!-- The race. The video is a picture of the two scores: it plays once and stays on its last frame, which is also the still. -->
+<section class="race" id="top" aria-labelledby="t-h">
+  <div class="race-words">
+    <h1 id="t-h">676 questions. Who finds it first?</h1>
+    <dl class="race-score">
+      <div class="us"><dt>Self-Reflect</dt><dd data-to="442">442</dd></div>
+      <div class="them"><dt>Funes 1.14.0</dt><dd data-to="295">295</dd></div>
+    </dl>
+  </div>
+  <div class="race-film" role="img" aria-label="Two rows of 26 clay slabs. A white clay duck hops along one and stops on slab 17, which is 442 questions. A marble hops along the other and stops early on slab 12, which is 295.">
+    <video muted playsinline preload="none" tabindex="-1" disablepictureinpicture disableremoteplayback></video>
+  </div>
+  <div class="race-foot">
+    <p>One slab is 26 questions with the right source in the first result. <span class="mark">The questions are public, and we also used them while we built the search.</span> In the first eight results it is 604 against 601, too close to call.</p>
+    <button class="btn" type="button" hidden>Hop again</button>
+  </div>
+</section>
+
+<!-- The board. Without the script every row is open and its table holds the numbers. board.js draws the pegs and moves them from row to row. -->
+<section class="rail" id="board" aria-labelledby="bo-h">
+  <div class="rail-pin">
+    <header class="rail-head">
+      <p class="an-kicker">One peg is one question</p>
+      <h2 id="bo-h">Five questions for the board.</h2>
+    </header>
+    <div class="rail-stage" hidden><div class="rail-wells" aria-hidden="true"></div><canvas aria-hidden="true"></canvas><div class="rail-labels" aria-live="polite"></div></div>
+    <div class="rail-rows">
+      <details class="an-row" id="depth" data-view="depth" open>
+        <summary><b>How far down?</b> <span>The results you have to read.</span></summary>
+        <div class="an-body"><div class="an-text">
+          <p>Read one result with Self-Reflect, and the right source is there 442 times. With Funes it takes two results to pass that: 443.</p>
+          <p class="reach" hidden><label for="reach">Results you read</label> <output for="reach">1</output><input id="reach" type="range" min="1" max="8" value="1"></p>
+          <details class="numbers"><summary>Show the numbers</summary><div><table><caption>Questions answered within that many results, of 676</caption><thead><tr><th scope="col">Results read</th><th scope="col">1</th><th scope="col">2</th><th scope="col">3</th><th scope="col">4</th><th scope="col">5</th><th scope="col">6</th><th scope="col">7</th><th scope="col">8</th></tr></thead><tbody><tr><th scope="row">Self-Reflect</th><td>442</td><td>541</td><td>566</td><td>584</td><td>599</td><td>604</td><td>604</td><td>604</td></tr><tr><th scope="row">Funes</th><td>295</td><td>443</td><td>497</td><td>538</td><td>567</td><td>580</td><td>591</td><td>601</td></tr></tbody></table></div></details>
+        </div></div>
+      </details>
+      <details class="an-row" id="sets" data-view="sets" open>
+        <summary><b>Which chats?</b> <span>Six sets, three languages.</span></summary>
+        <div class="an-body"><div class="an-text">
+          <p>Ahead on the first result in all six. The gap is widest in Chinese programming chats. It is narrowest in the chats that built Funes.</p>
+          <details class="numbers"><summary>Show the numbers</summary><div><table><caption>Right source found, by set</caption><thead><tr><th scope="col">Set</th><th scope="col">Asked</th><th scope="col">Ours first</th><th scope="col">Funes first</th><th scope="col">Ours in eight</th><th scope="col">Funes in eight</th></tr></thead><tbody><tr><th scope="row">Code, Chinese</th><td>100</td><td>77</td><td>23</td><td>98</td><td>98</td></tr><tr><th scope="row">Code, English</th><td>100</td><td>81</td><td>49</td><td>99</td><td>99</td></tr><tr><th scope="row">16 projects</th><td>100</td><td>59</td><td>38</td><td>86</td><td>87</td></tr><tr><th scope="row">Agents, Portuguese</th><td>36</td><td>25</td><td>18</td><td>34</td><td>33</td></tr><tr><th scope="row">Agents, Chinese</th><td>100</td><td>67</td><td>50</td><td>88</td><td>88</td></tr><tr><th scope="row">Building Funes</th><td>240</td><td>133</td><td>117</td><td>199</td><td>196</td></tr><tr><th scope="row">All</th><td>676</td><td>442</td><td>295</td><td>604</td><td>601</td></tr></tbody></table></div></details>
+        </div></div>
+      </details>
+      <details class="an-row" id="apart" data-view="apart" open>
+        <summary><b>Who missed what?</b> <span>One board on the other.</span></summary>
+        <div class="an-body"><div class="an-text">
+          <p>Same question, two searches. 287 times both had the right source first. 155 times only Self-Reflect did, and 8 times only Funes. 226 times neither.</p>
+        </div></div>
+      </details>
+      <details class="an-row" id="machine" data-view="machine" open>
+        <summary><b>What about your machine?</b> <span>Two rankings.</span></summary>
+        <div class="an-body"><div class="an-text">
+          <p>Without a GPU, and on Linux, you get quick ranking: 421 first and 585 in the first eight. <span class="mark">That is fewer than Funes, 601.</span></p>
+          <p>A Mac with a supported GPU ranks in full: 442 and 602. On Linux you can choose full ranking. It takes longer.</p>
+          <details class="numbers"><summary>Show the numbers</summary><div><table><caption>Right source found, of 676</caption><thead><tr><th scope="col">Search</th><th scope="col">First</th><th scope="col">Top eight</th></tr></thead><tbody><tr><th scope="row">Quick: no GPU, and Linux</th><td>421</td><td>585</td></tr><tr><th scope="row">Full: a Mac with a supported GPU</th><td>442</td><td>602</td></tr><tr><th scope="row">Full: Linux, if you choose it</th><td>442</td><td>604</td></tr><tr><th scope="row">Funes 1.14.0</th><td>295</td><td>601</td></tr></tbody></table></div></details>
+        </div></div>
+      </details>
+      <details class="an-row" id="private" data-view="private" open>
+        <summary><b>And unseen questions?</b> <span>101, asked once.</span></summary>
+        <div class="an-body"><div class="an-text">
+          <p>We wrote 101 questions about one person’s private chats, sealed them, then asked once. This is our new search against our earlier one. Funes was not in this test.</p>
+          <p class="an-small">The main measure was the answer anywhere on the page. It was too close to call: 60 against 62 in one project, 49 against 42 across all.</p>
+          <details class="numbers"><summary>Show the numbers</summary><div><table><caption>Private questions, of 101</caption><thead><tr><th scope="col">Scope</th><th scope="col">First, new</th><th scope="col">First, earlier</th><th scope="col">Anywhere on the page, new</th><th scope="col">Anywhere on the page, earlier</th></tr></thead><tbody><tr><th scope="row">One project</th><td>47</td><td>26</td><td>60</td><td>62</td></tr><tr><th scope="row">All projects</th><td>31</td><td>20</td><td>49</td><td>42</td></tr></tbody></table></div></details>
+        </div></div>
+      </details>
+    </div>
+  </div>
+</section>
+
+<section class="sec b-two" id="boards" aria-labelledby="sc-h">
+  <figure class="panel b-clip">
+    <video poster="score.webp" width="1280" height="720" playsinline preload="none" aria-label="The duck watches two peg boards fill. Self-Reflect: 442. Funes: 295."></video>
+    <button class="btn btn-main" type="button" hidden>Play, with sound</button>
+  </figure>
+  <div>
+    <h2 id="sc-h">The duck has seen the score.</h2>
+    <p class="quiet">“Don’t tell it. It will be unbearable.”</p>
+  </div>
+</section>
+
+<section class="sec" id="limits" aria-labelledby="li-h">
+  <h2 id="li-h">What this does not show.</h2>
+  <dl class="fine">
+    <div><dt>That an agent answers better.</dt><dd>“Right” means the result holds the message the question is about. Nobody graded an answer.</dd></div>
+    <div><dt>A score on unseen questions.</dt><dd>We picked the page layout by its score on these 676.</dd></div>
+    <div><dt>Anything about newer Funes.</dt><dd>We compared version 1.14.0, with its own published results.</dd></div>
+    <div><dt>One message against one message.</dt><dd>Our first result showed 3.6 messages on average, theirs 2.5. More messages are more chances to match.</dd></div>
+    <div><dt>Speed.</dt><dd>The hops have one pace for both. Full ranking on a CPU takes longer.</dd></div>
+    <div><dt>Self-Reflect 10.1.7.</dt><dd>These are 10.1.6 numbers. We have no 10.1.7 score.</dd></div>
+  </dl>
+</section>
+
+<section class="sec" id="check" aria-labelledby="ch-h">
+  <div class="panel b-check">
+    <h2 id="ch-h">Check it yourself.</h2>
+    <p class="lead">The questions are Hugging Face’s, and so is the scorer. Our file has the rank of the right source for all 676. A blank means it was not in the first eight.</p>
+    <p class="b-links"><a class="btn btn-main" href="results.csv" download="self-reflect-10.1.6-recall-eval.csv">Download our results</a>
+      <a class="btn" href="https://huggingface.co/datasets/huggingface/recall-eval">The questions</a>
+      <a class="btn" href="https://huggingface.co/datasets/dacorvo/funes-recall-eval">Funes’s results</a>
+      <a class="btn" href="../docs/#/docs/recall-eval">How we ran it</a></p>
+    <p class="quiet small">The search method follows <a href="https://github.com/huggingface/funes">Funes 1.14.0</a> (Apache-2.0), in our own engine. Thank you.</p>
+  </div>
+</section>
+</main>
+
+<footer class="foot">
+  <p class="foot-name" aria-hidden="true"><span class="em"><i></i></span>Self-Reflect</p>
+  <p class="small quiet"><a href="../">Self-Reflect</a> · <a href="../docs/">Docs</a> · <a href="https://github.com/ramakay/claude-self-reflect">GitHub</a> · MIT licence. Funes belongs to its owners.</p>
+</footer>
+<script type="application/json" id="ranks">{"sets":[{"name":"Programming chats","lang":"Chinese","short":"Code, Chinese"},{"name":"Programming chats","lang":"English","short":"Code, English"},{"name":"One developer, 16 projects","lang":"English","short":"16 projects"},{"name":"Agent chats","lang":"Portuguese","short":"Agents, Portuguese"},{"name":"Agent chats","lang":"Chinese","short":"Agents, Chinese"},{"name":"Building Funes","lang":"English","short":"Building Funes"}],"set":"5555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555552222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222333333333333333333333333333333333333444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444411111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","sr":"0140231211101141122000512301112511112121121103011101111112211012120120001011111061403112110121250111233231213101011130110121114110111110601101501114111111110111101112051112314002412231211011110155101604111101401111514512111111141132111153010111211010111424010421112315211122211120111111011101011123210162134101211112111104211011112201111111102122112135101111111111311261111111111110101111201110110211112111121221110310105111111111121111312411021221211111101121322111001211111111111111111111111111111111111111111211122112111211032111111111212112111111111111211131122111112211221111111111111111111111111111111111121115011314121105211121211211211111111111123121111211111211222122","quick":"0470103011302171123000314102114611131111101100011111121114012001110110002001211041600114114121230111120211110101021140120121214210111110301101301123011111110111102112001112113001513111211021110320701700111101101112220614211111101130111103000111111010111024045112134110211141111110211111011101211211210111121101211102011101111011111301211111102153111045101211112311211241111141111110111311601225110231112111101121120110105121111111161121211512031411211111101121031115061111111111111111111111111111111111111111111211122112221211042121111132211211111111111111213141111122112111221111111111111111111111111111111111221124011314121104221121112221121111121111123121311211122211221222","funes":"0140341711101141321000612301112021212131121101031101181112211012120120001010111061403110110211250111243361216801011140110121138110111210102501501114310111111111108113662115315002412131511011110178004605121101401111518524111111161132113274010211221010112056010321112478211125323130111113713501022133510184244351311152121204331017182201651111102122152134401111121113422071111211111110101135202110115213314211431221110510107111221222113101511411021221221111401171336211001211711222212122122122121212141111121212112312122115111211052111111111413124114122123113321431352113122313242122212212222212121222212212222822131215021527441104211232422241412432432211326253145352311222224264"}</script>
+<script src="../assets/bar.js"></script>
+<script src="../assets/st.js" defer></script>
+<script src="board.js" defer></script>
+</body>
+</html>
