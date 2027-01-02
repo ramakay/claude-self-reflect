@@ -1,8 +1,6 @@
 //! What the bar says after a press on the copy icon: the truth about the clipboard, for as long as
 //! it takes to read. The clipboard here is a program of the test's own, first on the PATH.
-use super::title_cases::{alone, Bar, SIZES};
-#[cfg(target_os = "macos")]
-use super::title_cases::{TITLE, WORK};
+use super::title_cases::{alone, Bar, SIZES, TITLE, WORK};
 use super::*;
 use csr_engine::companion::clipboard;
 
@@ -29,7 +27,6 @@ fn copy(bar: &mut Bar) -> CopyEnd {
     end
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn copied_is_said_for_a_moment_when_the_clipboard_has_it() {
     let name = "copied_is_said_for_a_moment_when_the_clipboard_has_it";

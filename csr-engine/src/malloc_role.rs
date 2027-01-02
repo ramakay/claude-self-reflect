@@ -142,12 +142,11 @@ pub fn prepare(daemon: bool, mcp_server: bool) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
     /// What a program this process starts sees of the malloc variables and the guard.
-    #[cfg(target_os = "macos")]
     fn seen_by_a_child() -> String {
         let out = std::process::Command::new("/usr/bin/env").output().unwrap();
         String::from_utf8_lossy(&out.stdout)
@@ -161,7 +160,6 @@ mod tests {
             .join(" ")
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_child_inherits_the_persons_own_setting_and_never_the_one_this_module_gave() {
         for role in [Role::Pane, Role::Relay] {

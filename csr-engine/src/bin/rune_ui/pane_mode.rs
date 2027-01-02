@@ -1299,6 +1299,6 @@ mod target_cases;
 #[cfg(test)]
 #[path = "title_cases.rs"]
 mod title_cases;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[path = "title_told_cases.rs"]
 mod title_told_cases;

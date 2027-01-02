@@ -4,6 +4,7 @@
 use super::*;
 use native_cases::pane_home::{args, state_home, NOW};
 
+#[cfg(target_os = "macos")]
 pub(super) const TITLE: &str = "Tidy the harbour map before spring 2";
 pub(super) const WORK: &str = "Lantern Route Survey";
 
@@ -92,6 +93,7 @@ impl Bar {
         bar
     }
     /// A titled session with another work name, in a room where a question waits for it.
+    #[cfg(target_os = "macos")]
     pub fn titled(size: (usize, usize)) -> Self {
         Self::new("sess-now", size, |paths| {
             registry(paths, TITLE, "auto");

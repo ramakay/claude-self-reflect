@@ -8,14 +8,15 @@
 mod exec_script;
 #[path = "support/goal_pane_pty.rs"]
 mod goal_pane;
-
+#[path = "support/spawn_retry.rs"]
+mod spawn_retry;
 use std::{
     fs,
     io::Read,
     os::fd::{AsRawFd, FromRawFd},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -30,11 +31,71 @@ const SID: &str = "hup-test";
 /// master and slave closed on exec.
 static SPAWN: Mutex<()> = Mutex::new(());
 
+#[test]
+fn a_dormant_pane_execs_the_replaced_image_on_its_first_heartbeat() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = home.path().join("csr-engine");
+    let replacement = home.path().join("replacement");
+    exec_script::copy_executable(Path::new(env!("CARGO_BIN_EXE_csr-engine")), &engine);
+    exec_script::write_executable(
+        &replacement,
+        b"#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/watch-argv\"\n",
+    );
+    let args = [
+        "companion",
+        "pane",
+        "--watch",
+        "--repo",
+        home.path().to_str().unwrap(),
+        "--sid",
+        SID,
+    ];
+    let mut pane = spawn_retry::ChildGuard(spawn_retry::spawn_retrying(
+        Command::new(&engine)
+            .args(args)
+            .arg("--dormant")
+            .env("HOME", home.path())
+            .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("HERDR_PANE_ID")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null()),
+    ));
+    let pid_file = home.path().join(format!(
+        ".claude-self-reflect/csr-companion/panes/{SID}.json"
+    ));
+    let start = Instant::now();
+    while !pid_file.exists() {
+        assert!(start.elapsed() < Duration::from_secs(15) && pane.0.try_wait().unwrap().is_none());
+        thread::sleep(Duration::from_millis(25));
+    }
+    fs::rename(replacement, &engine).unwrap();
+    let swapped = Instant::now();
+    loop {
+        if let Some(status) = pane.0.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(
+            swapped.elapsed() < Duration::from_secs(8),
+            "missed first five-second look"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        fs::read_to_string(home.path().join("watch-argv"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        args
+    );
+}
+
 struct Pane {
     child: Child,
     // `Some` until the terminal is closed.
     master: Option<(JoinHandle<fs::File>, Arc<AtomicBool>)>,
     // Everything the pane wrote to its terminal.
+    shown: Arc<Mutex<Vec<u8>>>,
     home: tempfile::TempDir,
 }
 impl Drop for Pane {
@@ -45,6 +106,12 @@ impl Drop for Pane {
     }
 }
 impl Pane {
+    /// Start `companion pane --watch` on a fresh pty. With `controlling`, the pty is the pane's
+    /// controlling terminal in a session of its own, as in a terminal emulator: its hangup then
+    /// also sends SIGHUP.
+    fn start(controlling: bool) -> Self {
+        Self::start_in(tempfile::tempdir().unwrap(), controlling, &[])
+    }
     fn start_in(home: tempfile::TempDir, controlling: bool, envs: &[(&str, &str)]) -> Self {
         Self::start_at(
             home,
@@ -129,12 +196,14 @@ impl Pane {
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
         let stop = Arc::new(AtomicBool::new(false));
         let ended = stop.clone();
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let kept = shown.clone();
         let drain = thread::spawn(move || {
             let mut master = master;
             let mut sink = [0u8; 8192];
             while !ended.load(Ordering::Relaxed) {
                 match master.read(&mut sink) {
-                    Ok(1..) => {}
+                    Ok(n @ 1..) => kept.lock().unwrap().extend_from_slice(&sink[..n]),
                     _ => thread::sleep(Duration::from_millis(5)),
                 }
             }
@@ -143,6 +212,7 @@ impl Pane {
         let pane = Self {
             child,
             master: Some((drain, stop)),
+            shown,
             home,
         };
         let up = Instant::now();
@@ -162,6 +232,48 @@ impl Pane {
     fn wake(&self) -> PathBuf {
         self.panes().join(format!("{SID}.{}.wake", self.child.id()))
     }
+    fn lock(&self) -> PathBuf {
+        self.panes().join(format!("{SID}.{}.lock", self.child.id()))
+    }
+    fn pid_file(&self) -> PathBuf {
+        self.panes().join(format!("{SID}.json"))
+    }
+    /// The terminal goes away: its emulator (or multiplexer) dies and the master is closed.
+    fn close_terminal(&mut self) {
+        let (drain, stop) = self.master.take().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        drop(drain.join().unwrap());
+    }
+    fn signal(&self, signal: libc::c_int) {
+        assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
+    }
+    fn terminate(&self) {
+        self.signal(libc::SIGTERM);
+    }
+    /// Whether the pane gave the terminal back (cursor shown again) before it ended.
+    fn restored_the_terminal(&self) -> bool {
+        let shown = self.shown.lock().unwrap();
+        shown.windows(6).any(|w| w == b"\x1b[?25h")
+    }
+    /// The exit status, if the pane ends within `within`.
+    fn ends_within(&mut self, within: Duration) -> Option<ExitStatus> {
+        let start = Instant::now();
+        while start.elapsed() < within {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return Some(status);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.child.try_wait().unwrap()
+    }
+    fn left_nothing_behind(&self) {
+        for left in [self.wake(), self.lock(), self.pid_file()] {
+            assert!(!exists(&left), "{} was left behind", left.display());
+        }
+    }
+}
+fn exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
 }
 
 #[test]
@@ -224,4 +336,42 @@ fn queued_mouse_down_is_logged_once_and_escape_is_replayed() {
     let row = clicks().remove(1);
     assert_eq!(row["popup"], false);
     assert_eq!(row["dropped"], false);
+}
+
+#[test]
+fn a_pane_whose_terminal_hung_up_ends_and_cleans_up() {
+    let mut pane = Pane::start(false);
+    pane.close_terminal();
+    assert!(
+        pane.ends_within(Duration::from_secs(3)).is_some(),
+        "the pane outlived its terminal"
+    );
+    pane.left_nothing_behind();
+}
+
+#[test]
+fn a_pane_whose_controlling_terminal_hung_up_ends_and_cleans_up() {
+    let mut pane = Pane::start(true);
+    pane.close_terminal();
+    assert!(
+        pane.ends_within(Duration::from_secs(3)).is_some(),
+        "the pane outlived its controlling terminal"
+    );
+    pane.left_nothing_behind();
+}
+
+#[test]
+fn sigterm_ends_an_idle_pane_and_cleans_up() {
+    let mut pane = Pane::start(false);
+    pane.terminate();
+    assert!(
+        pane.ends_within(Duration::from_secs(2)).is_some(),
+        "SIGTERM did not end an idle pane"
+    );
+    pane.left_nothing_behind();
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        pane.restored_the_terminal(),
+        "a live terminal was left as the pane had it"
+    );
 }
