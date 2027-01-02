@@ -457,6 +457,7 @@ pub(super) fn run_with_message_io(
                     observed_at: now,
                     ttl_secs: None,
                 },
+                false,
             )?;
             let projects = super::claude_agents::projects_dir().unwrap_or_default();
             let _ = super::lead::drive::tick(keep, &projects, &room, super::store::now_secs());
@@ -777,7 +778,7 @@ pub(super) fn lead_elect_output_at(
     };
     let codex_weekly = super::lead::report::cached_codex_weekly(cfg.as_ref(), keep, now);
     super::lead::candidates::apply_cached_codex_weekly(&mut cands, cfg.as_ref(), codex_weekly);
-    let outcome = super::lead::election::elect_challenge(
+    let outcome = super::lead::election::elect_with_standing_lead(
         &cands,
         &policy,
         super::lead::election::seed(&room, next_term),

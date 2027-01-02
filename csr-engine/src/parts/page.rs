@@ -32,6 +32,7 @@ const LEAST_HIT_CHARS: usize = 120;
 const LEAD: usize = 60;
 /// What `verbatim` puts around a text.
 const MARKS: &str = "<![CDATA[]]>";
+const PARTIAL: &str = " partial=\"true\"";
 /// Up to this many characters together, the pieces of a small scope are all
 /// offered to the page.
 const SMALL_SCOPE_CHARS: usize = 6_000;
@@ -111,6 +112,7 @@ impl Facts {
 }
 
 fn escape(text: &str) -> String {
+    let text = crate::redact::redact_secrets(text);
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -127,6 +129,20 @@ fn escape(text: &str) -> String {
 /// `text` between CDATA marks. A text that holds the closing mark is split.
 fn verbatim(text: &str) -> String {
     format!("<![CDATA[{}]]>", text.replace("]]>", "]]]]><![CDATA[>"))
+}
+
+/// Scrub a part before cutting an excerpt. If a piece crosses a credential,
+/// the clean whole part supplies its excerpt rather than exposing a fragment.
+fn scrub_hit(hit: &mut Hit) {
+    let body = &hit.piece.body;
+    if crate::redact::may_hold_secret(&body.text) {
+        if let std::borrow::Cow::Owned(clean) = crate::redact::redact_secrets(&body.text) {
+            let body = Arc::make_mut(&mut hit.piece.body);
+            body.text = clean;
+            hit.piece.start = 0;
+            hit.piece.stop = body.text.len();
+        }
+    }
 }
 
 fn chars(text: &str) -> usize {
@@ -454,7 +470,7 @@ impl Row {
     /// The one line that opens a row: where it ranks, when, who wrote it and
     /// the ids a reader follows. The project is named here only when the rows
     /// of the page are not all of one.
-    fn head(&self, rank: usize, about: &About<'_>, shared: bool) -> String {
+    fn head(&self, rank: usize, about: &About<'_>, shared: bool, partial: bool) -> String {
         let mut out = format!("    <r rank=\"{}\"", about.skip + rank + 1);
         if about.reranked {
             let _ = write!(out, " score=\"{:.3}\"", self.hit.score);
@@ -469,6 +485,9 @@ impl Row {
         );
         if self.hit.literal {
             out.push_str(" exact=\"true\"");
+        }
+        if partial {
+            out.push_str(PARTIAL);
         }
         if !shared {
             let _ = write!(out, " project=\"{}\"", escape(&self.project));
@@ -534,11 +553,34 @@ fn exchange(store: &PartStore, conv: i64, seq: i64) -> Result<Exchange> {
     })
 }
 
-/// The text a copy of this hit is known by, unless copies keep their places.
-fn copied(hit: &Hit, settings: &PartSettings) -> Option<String> {
+impl Exchange {
+    // A transcript can start in the middle of a thread. Two messages before
+    // its first recorded prompt have no evidence of sharing an exchange.
+    fn key(self, hit: &Hit) -> (i64, i64) {
+        let body = &hit.piece.body;
+        (body.conv, self.opening.unwrap_or(body.seq))
+    }
+}
+
+type CopyKey = (Role, Kind, String);
+
+/// A quote in a tool result cannot stand in for its author's instruction.
+fn copied(hit: &Hit, settings: &PartSettings) -> Option<CopyKey> {
+    let body = &hit.piece.body;
     let text = hit.piece.text();
-    (settings.collapse_copies && chars(text) >= COPY_MIN_CHARS)
-        .then(|| text.split_whitespace().collect::<Vec<_>>().join(" "))
+    (settings.collapse_copies && chars(text) >= COPY_MIN_CHARS).then(|| {
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        (body.role, body.kind, words)
+    })
+}
+
+/// A user can reinstate a decision after pausing it in the same conversation.
+fn repeated_directive(hit: &Hit, previous: (i64, i64)) -> bool {
+    let body = &hit.piece.body;
+    body.role == Role::User
+        && body.kind == Kind::Text
+        && body.conv == previous.0
+        && body.seq != previous.1
 }
 
 /// The hits behind the first `skip` entries of the page these hits make. An
@@ -554,22 +596,24 @@ pub fn past(
         return Ok(hits);
     }
     let one_each = settings.merge_exchanges || settings.group_exchanges;
-    let (mut entries, mut texts) = (0, HashSet::new());
-    let mut shown: HashSet<(i64, Option<i64>)> = HashSet::new();
+    let (mut entries, mut texts) = (0, HashMap::new());
+    let mut shown = HashSet::new();
     let mut left = Vec::new();
     for hit in hits {
         let text = copied(&hit, settings);
-        if text.as_ref().is_some_and(|text| texts.contains(text)) {
-            continue;
+        if let Some(&previous) = text.as_ref().and_then(|text| texts.get(text)) {
+            if !repeated_directive(&hit, previous) {
+                continue;
+            }
         }
-        let conv = hit.piece.body.conv;
-        let place = (conv, exchange(store, conv, hit.piece.body.seq)?.opening);
+        let (conv, seq) = (hit.piece.body.conv, hit.piece.body.seq);
+        let place = exchange(store, conv, seq)?.key(&hit);
         if one_each && shown.contains(&place) {
-            texts.extend(text);
+            texts.extend(text.map(|key| (key, (conv, seq))));
         } else if entries < skip {
             entries += 1;
             shown.insert(place);
-            texts.extend(text);
+            texts.extend(text.map(|key| (key, (conv, seq))));
         } else {
             left.push(hit);
         }
@@ -590,8 +634,23 @@ pub fn entries(
         return Ok(rows.len());
     }
     let shown = rows.iter().zip(&exchanges);
-    let shown = shown.map(|(row, around)| (row.hit.piece.body.conv, around.opening));
+    let shown = shown.map(|(row, around)| around.key(&row.hit));
     Ok(shown.collect::<HashSet<_>>().len())
+}
+
+/// The opening hits of the same page, for the terminal reader.
+pub(crate) fn primary_hits(
+    store: &PartStore,
+    found: super::recall::Found,
+    limit: usize,
+    settings: &PartSettings,
+    facts: &dyn Fn(&Hit) -> Facts,
+) -> Result<Vec<Hit>> {
+    let (rows, _, _) = rows(store, found.hits, limit, found.all, settings, facts)?;
+    let mut hits: Vec<Hit> = rows.into_iter().take(limit).map(|row| row.hit).collect();
+    // An index built before the rules knew a kind of key still holds it, as for `build`.
+    hits.iter_mut().for_each(scrub_hit);
+    Ok(hits)
 }
 
 /// Choose the rows: the first `limit` hits, or with grouping the first hit of
@@ -617,8 +676,8 @@ fn rows(
     let mut rows: Vec<Row> = Vec::new();
     let mut exchanges: Vec<Exchange> = Vec::new();
     let mut joined = Vec::new();
-    let mut place: HashMap<(i64, Option<i64>), usize> = HashMap::new();
-    let mut texts: HashMap<String, usize> = HashMap::new();
+    let mut place = HashMap::new();
+    let mut texts: HashMap<CopyKey, usize> = HashMap::new();
     for (rank, hit) in hits.into_iter().enumerate() {
         let (conv, seq) = (hit.piece.body.conv, hit.piece.body.seq);
         let Some((conversation_id, project)) = store.conversation_of(conv)? else {
@@ -626,14 +685,18 @@ fn rows(
         };
         let text = copied(&hit, settings);
         if let Some(&at) = text.as_ref().and_then(|text| texts.get(text)) {
-            if rows[at].conversation_id != conversation_id {
-                rows[at].copies.push((conversation_id, hit.piece.body.id));
+            let previous = &rows[at].hit.piece.body;
+            if !repeated_directive(&hit, (previous.conv, previous.seq)) {
+                if rows[at].conversation_id != conversation_id {
+                    rows[at].copies.push((conversation_id, hit.piece.body.id));
+                }
+                continue;
             }
-            continue;
         }
         let around = exchange(store, conv, seq)?;
+        let key = around.key(&hit);
         if settings.group_exchanges {
-            if let Some(&row) = place.get(&(conv, around.opening)) {
+            if let Some(&row) = place.get(&key) {
                 let note = facts(&hit).line();
                 joined.push(Joined {
                     row,
@@ -644,7 +707,7 @@ fn rows(
                 continue;
             }
         }
-        let known = place.get(&(conv, around.opening)).copied();
+        let known = place.get(&key).copied();
         if small && rows.len() >= limit && (known.is_some() || place.len() >= limit) {
             let nearest = || {
                 let beside = rows.iter().enumerate();
@@ -670,7 +733,7 @@ fn rows(
             }
             break;
         }
-        place.insert((conv, around.opening), rows.len());
+        place.insert(key, rows.len());
         if let Some(text) = text {
             texts.insert(text, rows.len());
         }
@@ -739,7 +802,7 @@ fn offers(
                     parts: parts.iter().map(|part| part.id).collect(),
                     text: parts
                         .iter()
-                        .map(|part| part.text.trim())
+                        .map(|part| crate::redact::redact_secrets(part.text.trim()))
                         .collect::<Vec<_>>()
                         .join("\n\n"),
                 },
@@ -903,6 +966,12 @@ pub fn build(
     let top = hits.iter().map(|hit| hit.score).fold(0.0, f32::max);
     let (mut rows, mut exchanges, mut joined) =
         rows(store, hits, about.limit, about.all, settings, facts)?;
+    for row in &mut rows {
+        scrub_hit(&mut row.hit);
+    }
+    for item in &mut joined {
+        scrub_hit(&mut item.hit);
+    }
     // Every word of the question marks the stretch worth showing.
     let asked = words::different(about.query);
     // Every row's place, without its text. Rows go from the end if even short
@@ -913,7 +982,7 @@ pub fn build(
         let places: Vec<(String, String)> = rows
             .iter()
             .enumerate()
-            .map(|(rank, row)| (row.head(rank, about, project.is_some()), row.tail()))
+            .map(|(rank, row)| (row.head(rank, about, project.is_some(), false), row.tail()))
             .collect();
         let wrap = MARKS.len() + "\n    </r>\n".len();
         let taken: usize = chars(&head)
@@ -926,7 +995,22 @@ pub fn build(
             .iter()
             .map(|row| chars(&verbatim(row.hit.piece.text())) - MARKS.len())
             .collect();
-        let cut = cut_to_fit(&lengths, room.saturating_sub(taken));
+        let available = room.saturating_sub(taken);
+        let mut cut = cut_to_fit(&lengths, available);
+        // Reserve the XML attribute only for hits that may need it. A smaller
+        // cut can make more hits partial, so converge before filling context.
+        loop {
+            let partial = rows
+                .iter()
+                .zip(&lengths)
+                .filter(|(row, len)| !row.hit.piece.is_whole() || **len > cut)
+                .count();
+            let next = cut_to_fit(&lengths, available.saturating_sub(partial * PARTIAL.len()));
+            if next == cut {
+                break;
+            }
+            cut = next;
+        }
         let fits = lengths.iter().all(|len| cut >= (*len).min(LEAST_HIT_CHARS));
         if fits || rows.is_empty() {
             break (head, foot, places, cut);
@@ -949,7 +1033,13 @@ pub fn build(
             }
         })
         .collect();
-    let used: usize = chars(&head)
+    let partial = rows
+        .iter()
+        .zip(&excerpts)
+        .filter(|(row, text)| text.trim() != row.hit.piece.body.text.trim())
+        .count();
+    let used: usize = partial * PARTIAL.len()
+        + chars(&head)
         + chars(&foot)
         + excerpts
             .iter()
@@ -1019,9 +1109,9 @@ pub fn build(
     // The page is chosen; only now are hits of one exchange put together, so
     // nothing chosen is lost and the result is never longer.
     let mut entries: Vec<Vec<usize>> = Vec::new();
-    let mut entry_of: HashMap<(i64, Option<i64>), usize> = HashMap::new();
+    let mut entry_of: HashMap<(i64, i64), usize> = HashMap::new();
     for (at, (row, around)) in rows.iter().zip(&exchanges).enumerate() {
-        let key = (row.hit.piece.body.conv, around.opening);
+        let key = around.key(&row.hit);
         match entry_of.get(&key).filter(|_| settings.merge_exchanges) {
             Some(&entry) => entries[entry].push(at),
             None => {
@@ -1062,7 +1152,12 @@ pub fn build(
             .filter_map(|offer| offer.mark(&rows[offer.row].facts, offer.shown.as_deref()?))
             .collect();
         mark_once(&mut entry, &marked);
-        page.push_str(&rows[held[0]].head(rank, about, project.is_some()));
+        let first = &rows[held[0]];
+        let body = &first.hit.piece.body;
+        let complete = entry
+            .iter()
+            .any(|shown| shown.parts.contains(&body.id) && is_complete(shown, &body.text));
+        page.push_str(&first.head(rank, about, project.is_some(), !complete));
         for shown in &entry {
             page.push_str(&shown.render());
         }

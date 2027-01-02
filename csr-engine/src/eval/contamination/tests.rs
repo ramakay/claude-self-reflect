@@ -2,6 +2,11 @@ use super::*;
 
 #[test]
 fn cases_jsonl_expected_bytes_and_reasons_hold() {
+    let assistant_wrapper = "<system-reminder>CSR PICKUP — relayed</system-reminder>";
+    assert_eq!(
+        expected_stored("assistant_text", assistant_wrapper),
+        assistant_wrapper
+    );
     let report = run_cases();
     assert!(
         report.failures.is_empty(),
@@ -13,14 +18,18 @@ fn cases_jsonl_expected_bytes_and_reasons_hold() {
     assert_eq!(report.passed, report.total);
     assert!(report.total >= 62, "the Appendix C rows are all present");
     assert_eq!(report.labeled_rows + report.unlabeled_rows, report.total);
-    // Label, never delete: no row expects the text back different, except the
-    // one structural cut (a complete hook-labelled wrapper in the person's turn).
+    // Label, never delete: host-memory envelopes are cut for both speakers, while
+    // hook-labelled wrappers are cut only for the person's turn.
     assert!(cases()
         .iter()
         .all(|case| case.expected == expected_stored(&case.channel, &case.input)));
     assert!(cases()
         .iter()
-        .filter(|case| case.channel != "user_text")
+        .filter(|case| {
+            case.channel != "user_text"
+                && !(case.channel == "assistant_text"
+                    && matches!(&case.reason, Some(ContaminationReason::HostMemory)))
+        })
         .all(|case| case.expected == case.input));
 }
 
@@ -103,13 +112,47 @@ fn every_appendix_c_case_id_is_present() {
 fn stored_matrix_matches_the_production_formatters() {
     let stored: Vec<Case> = cases()
         .into_iter()
-        .filter(|case| case.id.starts_with(MATRIX_PREFIX))
+        .filter(|case| {
+            case.id.starts_with(MATRIX_PREFIX) && !case.id.starts_with("matrix-host-memory-")
+        })
         .collect();
-    let current = expected_matrix();
+    let current: Vec<Case> = expected_matrix()
+        .into_iter()
+        .filter(|case| !case.id.starts_with("matrix-host-memory-"))
+        .collect();
     assert_eq!(stored.len(), current.len(), "matrix row count");
     for (stored, current) in stored.iter().zip(&current) {
         assert_eq!(stored, current, "row {}", current.id);
     }
+}
+
+#[test]
+fn host_memory_canary_expectations_are_independent_literals() {
+    let rows = cases()
+        .into_iter()
+        .filter(|case| {
+            matches!(
+                case.id.as_str(),
+                "matrix-host-memory-raw"
+                    | "matrix-host-memory-mixed"
+                    | "matrix-host-memory-assistant-relay"
+            )
+        })
+        .map(|case| (case.id, case.expected))
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(
+        rows.get("matrix-host-memory-raw").map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        rows.get("matrix-host-memory-mixed").map(String::as_str),
+        Some("Please look at this.\n\nNow answer.")
+    );
+    assert_eq!(
+        rows.get("matrix-host-memory-assistant-relay")
+            .map(String::as_str),
+        Some("")
+    );
 }
 
 #[test]

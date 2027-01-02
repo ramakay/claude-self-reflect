@@ -13,7 +13,7 @@ curl -fsSL https://raw.githubusercontent.com/ramakay/claude-self-reflect/main/sc
 
 [![npm version](https://img.shields.io/npm/v/claude-self-reflect?label=npm&color=fe6e3e&labelColor=262421)](https://www.npmjs.com/package/claude-self-reflect) [![npm downloads a month](https://img.shields.io/npm/dm/claude-self-reflect?label=downloads&color=fe6e3e&labelColor=262421)](https://www.npmjs.com/package/claude-self-reflect) [![Release](https://img.shields.io/github/v/release/ramakay/claude-self-reflect?label=release&color=fe6e3e&labelColor=262421)](https://github.com/ramakay/claude-self-reflect/releases/latest) [![Written in Rust](https://img.shields.io/badge/written_in-Rust-fe6e3e?logo=rust&logoColor=white&labelColor=262421)](https://github.com/ramakay/claude-self-reflect/tree/main/csr-engine) [![MCP server](https://img.shields.io/badge/MCP-server-fe6e3e?labelColor=262421)](https://modelcontextprotocol.io/) [![Local search](https://img.shields.io/badge/search-local-fe6e3e?labelColor=262421)](#local-recall) [![MIT](https://img.shields.io/badge/license-MIT-fe6e3e?labelColor=262421)](LICENSE) [![GitHub stars](https://img.shields.io/github/stars/ramakay/claude-self-reflect?style=flat&label=stars&color=fe6e3e&labelColor=262421)](https://github.com/ramakay/claude-self-reflect)
 
-**[Watch the film](https://ramakay.github.io/claude-self-reflect/)** · [Three agents](#three-agents-one-memory) · [See it work](#see-it-work) · [Local recall](#local-recall) · [Install](#install) · [Benchmark](#benchmark) · [Companion](#companion) · [New in 10.1.6](#new-in-1016) · [Docs](https://ramakay.github.io/claude-self-reflect/docs/)
+**[Watch the film](https://ramakay.github.io/claude-self-reflect/)** · [Three agents](#three-agents-one-memory) · [See it work](#see-it-work) · [Local recall](#local-recall) · [Install](#install) · [Benchmark](#benchmark) · [Companion](#companion) · [New in 10.1.7](#new-in-1017) · [Docs](https://ramakay.github.io/claude-self-reflect/docs/)
 
 ## Three agents, one memory
 
@@ -72,7 +72,7 @@ You ask in plain words. The answer can come from another agent's session. In the
   <img src="docs-site/public/images/readme/score-light.webp" alt="Two boards of 676 pegs. Self-Reflect had the right answer first on 442 questions, Funes 1.14.0 on 295.">
 </picture>
 
-> **v10.1.6** · 676 public questions, also used during development, with full ranking on Linux. Within eight results it is too close to call: 604 against 601. Without a supported GPU, and on Linux, quick ranking puts 421 first and finds 585, fewer than Funes. [Method and limits](https://ramakay.github.io/claude-self-reflect/docs/#/docs/recall-eval)
+> **v10.1.7** · The benchmark was run on 10.1.6: 676 public questions, also used during development, with full ranking on Linux. Within eight results it is too close to call: 604 against 601. Without a supported GPU, and on Linux, quick ranking puts 421 first and finds 585, fewer than Funes. [Method and limits](https://ramakay.github.io/claude-self-reflect/docs/#/docs/recall-eval)
 
 ## Install
 
@@ -81,6 +81,8 @@ Use the command above, or `npm install -g claude-self-reflect` and `claude-self-
 1. Choose in setup what to enable. If the installer skipped it, run the setup command it prints.
 2. Restart your agent. In Codex, approve the hooks in `/hooks`.
 3. Ask: "What did we decide last week, and why? Show me the original turn."
+
+On Linux and WSL2, setup does not start the background service. Search works without it. To bring in new Codex and agy sessions and to check decisions with git, leave `csr-engine daemon` running.
 
 | Platform | |
 |---|---|
@@ -125,9 +127,14 @@ Where the work stands, This session, Context, Agents, Dreams, Bridge overview, B
 
 [Every page](https://ramakay.github.io/claude-self-reflect/#companion) · [The pane guide](https://ramakay.github.io/claude-self-reflect/docs/#/docs/companion)
 
-## New in 10.1.6
+## New in 10.1.7
 
-Search that finds the message, a picture panel, and recap, recall and edit tracking for Codex and agy. [What's new](https://ramakay.github.io/claude-self-reflect/docs/#/docs/whats-new) · [Changelog](CHANGELOG.md)
+- **Search from your shell.** `csr-engine recall "why do retries wait a random time?"` finds the message, and `csr-engine show <id>` opens the original. No agent needed.
+- **A question can wake an idle agent.** With the Bridge on, a question or a task sent to an idle Claude Code or Codex session can start its turn, in any terminal. agy needs herdr. An agent you stopped yourself may stay idle until you type. At most six times an hour for each session, and it uses that agent's plan. `csr-engine companion bridge wake off` stops it.
+- **A stopped import picks up where it left off,** and repairs what an earlier version cut short.
+- **More kinds of secrets are removed,** also from text stored earlier in the main database.
+
+[What's new](https://ramakay.github.io/claude-self-reflect/docs/#/docs/whats-new) · [Changelog](CHANGELOG.md)
 
 ## Papers and help wanted
 

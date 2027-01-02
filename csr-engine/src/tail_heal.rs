@@ -17,6 +17,7 @@ use crate::storage::{queries, Storage};
 pub(crate) const KEY: &str = "tail_heal_v1";
 const FILES: &str = "tail_heal_v1_files";
 const SUMMARY: &str = "tail_heal_v1_summary";
+pub(crate) const FRONTIERS: &str = "false_legacy_frontiers_v1";
 
 pub(crate) fn disabled() -> bool {
     std::env::var("CSR_NO_TAIL_HEAL")
@@ -126,17 +127,60 @@ fn snapshot(storage: &Storage, projects: &Path) -> Result<Vec<PathBuf>> {
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
+    Ok(transcripts_under(&root, paths))
+}
+
+/// The transcripts among `paths` that are still files under `root`, each once.
+fn transcripts_under(root: &Path, paths: Vec<String>) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::new();
-    Ok(paths
+    paths
         .into_iter()
         .map(PathBuf::from)
         .filter(|path| {
             path.extension().is_some_and(|ext| ext == "jsonl")
                 && path
                     .canonicalize()
-                    .is_ok_and(|p| p.starts_with(&root) && p.is_file() && seen.insert(p))
+                    .is_ok_and(|p| p.starts_with(root) && p.is_file() && seen.insert(p))
         })
-        .collect())
+        .collect()
+}
+
+/// Nothing left to do: the pass is done and the false frontiers were looked for.
+fn finished(storage: &Storage) -> Result<bool> {
+    Ok(storage.get_meta(KEY)?.as_deref() == Some("done")
+        && storage.get_meta(FRONTIERS)?.as_deref() == Some("done"))
+}
+
+/// Once per store: drop the frontiers an interrupted or doubled import left on
+/// conversations that are not legacy, and put their transcripts on the work list.
+fn queue_false_frontiers(storage: &Storage, projects: &Path) -> Result<()> {
+    if storage.get_meta(FRONTIERS)?.as_deref() == Some("done") {
+        return Ok(());
+    }
+    storage.with_transaction(|tx| {
+        let paths = crate::storage::legacy_frontier::retire_false_frontiers(tx)?;
+        let files = match projects.canonicalize() {
+            Ok(root) => transcripts_under(&root, paths),
+            Err(_) => Vec::new(),
+        };
+        let list = match queries::get_meta(tx, KEY)? {
+            // The full pass has not begun: it compares every transcript.
+            None => None,
+            Some(mark) if mark == "done" => Some((Progress::default(), Vec::new())),
+            Some(mark) => {
+                let listed =
+                    queries::get_meta(tx, FILES)?.context("tail repair work list missing")?;
+                Some((serde_json::from_str(&mark)?, serde_json::from_str(&listed)?))
+            }
+        };
+        if let Some((mut progress, mut listed)) = list.filter(|_| !files.is_empty()) {
+            listed.extend(files);
+            progress.total = listed.len();
+            queries::set_meta(tx, FILES, &serde_json::to_string(&listed)?)?;
+            queries::set_meta(tx, KEY, &serde_json::to_string(&progress)?)?;
+        }
+        queries::set_meta(tx, FRONTIERS, "done")
+    })
 }
 
 pub(crate) struct Pass {
@@ -152,12 +196,13 @@ pub(crate) struct Pass {
 impl Pass {
     pub(crate) fn open(engine: &Engine) -> Result<Option<Self>> {
         let storage = engine.storage();
-        if disabled() || storage.get_meta(KEY)?.as_deref() == Some("done") {
+        if disabled() || finished(storage)? {
             return Ok(None);
         }
         let Some(lock) = try_lock(engine.data_dir())? else {
             return Ok(None);
         };
+        queue_false_frontiers(storage, engine.projects_dir())?;
         let (files, progress) = match storage.get_meta(KEY)? {
             Some(mark) if mark == "done" => return Ok(None),
             Some(mark) => {
@@ -308,7 +353,7 @@ async fn refresh_cache(engine: &Engine, path: &Path) -> Result<()> {
 /// Foreground setup/ordinary import only. A scheduled Mac daemon performs
 /// the pass in its idle loop; standalone imports do it before normal import.
 pub async fn foreground(engine: &Engine, daemon_follows: bool) -> Result<()> {
-    if daemon_follows || disabled() || engine.storage().get_meta(KEY)?.as_deref() == Some("done") {
+    if daemon_follows || disabled() || finished(engine.storage())? {
         return Ok(());
     }
     if !indexes_ready(engine.storage())? {
@@ -327,7 +372,7 @@ pub async fn foreground(engine: &Engine, daemon_follows: bool) -> Result<()> {
 }
 
 pub async fn foreground_import(engine: &Engine, db_path: &Path) -> Result<()> {
-    if disabled() || engine.storage().get_meta(KEY)?.as_deref() == Some("done") {
+    if disabled() || finished(engine.storage())? {
         return Ok(());
     }
     let opted_out = std::env::var("CSR_NO_DAEMON").is_ok_and(|v| matches!(v.trim(), "1" | "true"));

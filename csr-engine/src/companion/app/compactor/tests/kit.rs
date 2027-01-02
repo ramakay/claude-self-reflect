@@ -188,6 +188,8 @@ struct HostState {
     headless: bool,
     skip: Option<&'static str>,
     compact_fails: bool,
+    /// What `session.compact` refuses with, while set.
+    refusal: Option<&'static str>,
     compacted: Vec<Value>,
     appended: Vec<String>,
     logged: Vec<String>,
@@ -227,6 +229,9 @@ impl TestHost {
             "config.list" => Ok(json!([{ "key": AUTO_KEY, "kind": "enum", "value": s.setting }])),
             "session.compact" => {
                 s.compacted.push(first);
+                if let Some(said) = s.refusal {
+                    return Err(said.into());
+                }
                 if s.compact_fails {
                     return Err("summary failed".into());
                 }
@@ -537,6 +542,11 @@ impl Kit {
 
     pub fn set_ctx(&self, ctx: f64) {
         self.host.state().ctx = ctx;
+    }
+
+    /// `session.compact` refuses with these words, until told none.
+    pub fn refuse(&self, said: Option<&'static str>) {
+        self.host.state().refusal = said;
     }
 
     /// A Notify hook: every entry of `key` runs, a failure fails the test.

@@ -125,11 +125,11 @@ jobs:
               git hash-object --stdin
           }
           tree=$(program_tree HEAD)
-          # Prints "<rehearsal run> <CI run> <commit>" of the newest green rehearsal of this program
-          # tree that still holds all three platform files. The CI run is "-" when that commit has no
-          # green CI run. A rehearsal that itself took another run's files holds none, so it is passed over.
+          # Prints "<rehearsal run> <commit>" of the newest green rehearsal of this program tree that
+          # still holds all three platform files. A rehearsal that itself took another run's files holds
+          # none, so it is passed over.
           find_rehearsal() {
-            local cutoff candidates run_id sha candidate_tree files ci
+            local cutoff candidates run_id sha candidate_tree files
             cutoff=$(date -u -d '7 days ago' +%FT%TZ) || return 1
             candidates=$(gh api --method GET --paginate \
               "repos/${GITHUB_REPOSITORY}/actions/workflows/release.yml/runs" \
@@ -151,10 +151,38 @@ jobs:
                        or . == "release-binary-x86_64-unknown-linux-gnu"
                        or . == "release-binary-aarch64-unknown-linux-gnu")] | unique | length' </dev/null) || return 1
               [ "$files" = 3 ] || continue
-              ci=$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs" \
-                -f head_sha="$sha" -f event=pull_request -f status=success \
-                --jq '[.workflow_runs[] | select(.conclusion == "success") | .id][0] // "-"' </dev/null) || return 1
-              printf '%s %s %s\n' "$run_id" "$ci" "$sha"
+              printf '%s %s\n' "$run_id" "$sha"
+              return 0
+            done <<< "$candidates"
+            return 0
+          }
+          # Prints "<CI run> <commit>" of the newest green pull request CI run on exactly these files,
+          # README and docs included, because npm ships the README. Such a run tests the merge with main,
+          # so it counts only when its commit already held all of main: then the merge is the commit.
+          find_tests() {
+            local cutoff base full candidates run_id sha held
+            cutoff=$(date -u -d '7 days ago' +%FT%TZ) || return 1
+            full=$(git rev-parse 'HEAD^{tree}') || return 1
+            if [ "$EVENT" = push ] || [ "$publish" = true ]; then
+              base=$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${GITHUB_SHA}" --jq '.parents[0].sha') || return 1
+            else
+              base=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha) || return 1
+            fi
+            [[ "$base" =~ ^[0-9a-f]{40}$ ]] || return 1
+            candidates=$(gh api --method GET --paginate \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs" \
+              -f event=pull_request -f status=success -f created=">=${cutoff}" -F per_page=100 |
+              jq -r --arg repo "$GITHUB_REPOSITORY" --arg tree "$full" '
+                .workflow_runs[]
+                | select(.event == "pull_request" and .conclusion == "success"
+                    and .head_repository.full_name == $repo and .head_commit.tree_id == $tree)
+                | [.id, .head_sha] | @tsv
+              ') || return 1
+            while IFS=$'\t' read -r run_id sha; do
+              [ -n "$run_id" ] || continue
+              held=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${base}...${sha}" --jq .status </dev/null) || return 1
+              case "$held" in ahead|identical) ;; *) continue ;; esac
+              printf '%s %s\n' "$run_id" "$sha"
               return 0
             done <<< "$candidates"
             return 0
@@ -162,6 +190,7 @@ jobs:
 
           rehearsal_run=
           tests_run=
+          tests_sha=
           from=
           files_plan="build"
           if [[ "$EVENT" == push && "$REF" == refs/tags/v* ]] || [ "${PROMOTE:-false}" = true ]; then
@@ -172,13 +201,17 @@ jobs:
             fi
             files_plan="build (no green rehearsal of this program tree)"
             if [ -n "$found" ]; then
-              read -r rehearsal_run tests_run from <<< "$found"
-              [ "$tests_run" != - ] || tests_run=
+              read -r rehearsal_run from <<< "$found"
               files_plan="take the files of rehearsal #${rehearsal_run} (${from})"
             elif [ "$publish" = false ]; then
               echo "::error::promote needs a green rehearsal of this program tree, and there is none."
               exit 1
             fi
+            if ! found=$(find_tests); then
+              echo "::warning::Test lookup failed. Testing again."
+              found=
+            fi
+            [ -z "$found" ] || read -r tests_run tests_sha <<< "$found"
           fi
           # macos-14 arm64 was retired 2026-11-02 (actions/runner-images#13518). ubuntu-24.04 is pinned,
           # not ubuntu-latest: that label moves to 26.04 (actions/runner-images#14748) and would raise
@@ -196,10 +229,12 @@ jobs:
           else
             targets=$(jq -c '[{"target":"aarch64-apple-darwin","os":"macos-15"}] + .' <<< "$targets")
           fi
-          if [ "$publish" = false ]; then
+          if [ -n "$tests_run" ]; then
+            test_plan="passed in CI run #${tests_run} on ${tests_sha}"
+          elif [ "${PROMOTE:-false}" = true ]; then
+            test_plan="a tag run would run them again (no green CI run on exactly these files)"
+          elif [ "$publish" = false ]; then
             test_plan="none here, the pull request's CI runs them"
-          elif [ -n "$tests_run" ]; then
-            test_plan="passed in CI run #${tests_run} on ${from}"
           else
             test_plan="run"
           fi
@@ -226,7 +261,7 @@ jobs:
   # The same job CI runs on every pull request (fetch-depth 0 for the goldens'
   # commit, the gate profile, the per-target timeouts and TZ, the installer tests
   # and npm pack, the plugin job), called rather than copied so the two cannot drift.
-  # Only a publishing run needs it, and only when no green CI run stands behind its program tree.
+  # Only a publishing run needs it, and only when no green CI run stands behind exactly these files.
   test:
     needs: plan
     if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.tests_run == ''

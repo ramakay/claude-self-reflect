@@ -940,6 +940,7 @@ fn command(c: &Config, r: &Run, prompt: &str) -> Result<Command> {
         cmd.env("CSR_BRIDGE_RUN", &r.id);
     }
     match r.provider {
+        item::Provider::Pi => bail!("Pi accepts addressed items in an existing session only"),
         item::Provider::Agy => {
             cmd.current_dir(&r.directory)
                 .args([

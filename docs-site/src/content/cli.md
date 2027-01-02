@@ -20,6 +20,8 @@ Transcript, mirror and Bridge commands serve Claude Code, Codex and agy. `compan
 
 Plain `setup` imports conversations and checks MCP registration for Claude Code, Codex and agy. It registers detected hosts, installs local memory hooks and tries to install the Claude Code plugin. On macOS it also configures the launch agent unless daemon setup is disabled. `--no-companion` skips the plugin. `--anthropic-key` saves a key for API narrative enrichment.
 
+Setup fetches missing search and import models for your settings and reports offline readiness. A failed model download is reported and setup continues. If MiniLM is unavailable, the foreground import and enrichment wait for a later run.
+
 `setup --codex-only` checks or repairs the Codex MCP registration. It also applies the Codex compaction choice after successful registration.
 
 `setup --host-memory codex agy` accepts one or both hosts. You cannot combine it with `--anthropic-key`, `--no-companion` or `--codex-only`. It installs three local memory hooks per host (`session-start-memory`, `prompt-submit-memory` / `pre-invocation-memory`, `post-tool-use-local`). It adds `stop-what-if` if what-if questions are on and the full Bridge Stop hook is absent. It leaves the database, Bridge consent, `.hook-trust` and MCP registrations alone. Review hooks in Codex with `/hooks` or start a new agy session.
@@ -43,6 +45,8 @@ The command accepts only the default database path. If removal cannot finish, it
 
 `status` and `status --json` print JSON. `--stale` checks for stale processes without gathering database statistics. `--deep` requests fresh integrity and provenance checks and is ignored in compact mode.
 
+Full status includes `offline_ready` in JSON and prints `Offline ready: yes` when the needed models are verified on disk and the message index can answer with the current settings. Status gives the command to run when models or the index are missing.
+
 For one line, run `csr-engine status --compact`. For the macOS menu bar, install SwiftBar and copy `scripts/csr-status.30s.sh` from the repository into its plugins folder. It runs `status --swiftbar`. If you use the npm package and already have a Claude Code status line wrapper, `claude-self-reflect statusline` adds the compact line to it, and `claude-self-reflect statusline --restore` undoes that.
 
 ### hook
@@ -51,7 +55,16 @@ For one line, run `csr-engine status --compact`. For the macOS menu bar, install
 
 ## Search and build the index
 
-Searching happens through your agent's [MCP tools](#/docs/mcp-tools). The daemon builds the message index, or an open session when no daemon runs. These commands build it by hand. A build downloads [the models it needs](#/docs/installation#what-the-first-run-downloads) first. The whole first run downloads at most 1,650 MB.
+Search through your agent's [MCP tools](#/docs/mcp-tools) or directly from the terminal.
+
+| Command | Effect |
+|---|---|
+| `recall "<question>" [--all] [--limit <n>] [--json]` | Print matching messages, with their local date, agent, project and a command to open the message. The default limit is 5 and the maximum is 20. |
+| `show <id> [--around <n>]` | Open the message by its recall ID. Add up to five messages on each side. The output names the live transcript or the saved copy it read. |
+
+Recall uses the message index from the current project's family. Use `--all` to search every project. It needs the index and models on disk and never starts a download.
+
+The daemon builds the message index, or an open session when no daemon runs. These commands build it by hand. A build downloads [the models it needs](#/docs/installation#what-the-first-run-downloads) first. The whole first run downloads at most 1,650 MB.
 
 | Command | Effect |
 |---|---|
@@ -111,12 +124,13 @@ Prefix each entry in this section with `csr-engine companion bridge`. For exampl
 | `config check [--repo <path>]` | Validate effective Bridge settings and print their source lines. |
 | `lead elect [--stats] [--json]`, then `lead take [--force]` | Inspect the candidates with `lead elect` and the current lead with `team`. Taking the lead transfers worker routing to your session. Use `--force` to override an active lead only on the owner’s explicit instruction. |
 | `lead say <text>`, `lead wake` | Send an ask to the lead. The headless lead-seat wake entry is disabled. |
+| `wake [on\|off]` | Show or change automatic wakes for addressed asks and tasks. The setting defaults to on. |
 | `codex-compact set <mode>` | Choose for every Codex session: `auto`, `ask` (default), `off`, or `same` to follow Claude Code's choice. [What each one does](#/docs/compaction#ask-auto-or-off). |
 | `codex-compact status --thread <id>`, `now --thread <id>`, `cancel --thread <id>` | Show the state for one Codex session, compact it now when it is idle, or cancel an offer. |
 
 | Message command | Effect |
 |---|---|
-| `publish --kind <kind> --summary <text> [--data <json>] [--to <target>] [--wake]` | Publish from the enrolled caller. An explicitly requested wake targets a verified idle, unfocused pane with a pull-by-ID prompt. |
+| `publish --kind <kind> --summary <text> [--data <json>] [--to <target>] [--wake\|--no-wake]` | Publish from the enrolled caller. Addressed asks and tasks can wake idle peers by default. Request a wake with `--wake`, or skip it with `--no-wake`. |
 | `publish` attachment options | Supply `--body <text>` or `--body-file <file>`. `--body-kind <kind>` accepts `diff`, `file`, `transcript` or `tool_output`. Use `--caused-by <id>`, `--event-key <key>` and `--ttl-secs <n>` for threading, retry identity and expiry. |
 | `pull [--kinds <list>] [--limit <n>] [--since-seq <seq>] [--since <seconds>] [--before <seconds>] [--thread <id>]` | Read the caller's room items. Here `--since` is an inclusive Unix timestamp and `--before` is exclusive. Kinds are comma-separated. |
 | `read <id> [--offset <bytes>]`, `ack <id>...` | Read an item and its body page, or acknowledge items for the caller. |
@@ -234,6 +248,7 @@ Most people never need these. Run `--help` for their options. Before you change 
 | `backfill-stories`, `backfill-coedit`, `backfill intent` | Rebuild historical records. Each takes `--dry-run`. |
 | `backfill-codex-timestamps`, `backfill-codex-harness-strip` | Repair imported Codex rows. |
 | `backfill scrub --dry-run` | Preview what a reparse would change. The engine refuses to apply it, so it deletes nothing. |
+| `backfill secrets [--dry-run]` | Resume cleaning secrets from text in the main database. With `--dry-run`, print counts by table and kind without writing. `CSR_NO_SECRET_SCRUB=1` disables the pass. The `secret_sweep` status field reports completion and the number of changed texts. |
 | `backfill skill-rows [--apply/--restore]` | Count, mark or restore older skill text rows. Close the daemon and other database clients first. Without a flag nothing changes. |
 | `identifiers backfill`, `identifiers coverage`, `provenance backfill-artifacts`, `provenance backfill`, `codegraph backfill`, `codegraph drain`, `codegraph backfill-repo-root`, `codegraph backfill-attribution`, `codegraph stamp-spans` | Fill or inspect derived evidence. |
 | `quality <file>` | Analyze a source file with AST patterns. |

@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.1.7] - 2027-01-01
+
+### Transcript size
+
+- When a text slice contains the same complete tool output more than once, Self-Reflect shows the first copy and points back to it from later turns on that page. This applies to outputs of at least 256 bytes. Requests and errors stay visible. Request JSON, set `result_chars` or use `CSR_NO_ECHO_FOLD=1` to read every copy.
+- New mirror writes recognize images inside structured tool results and replace the payload with a marker. Set `CSR_MIRROR_KEEP_IMAGES=1` to retain images in the mirror. Original transcripts and existing archives stay intact.
+
+### Search
+
+- **Recaps stay in context.** The agent can still find past decisions in search. Session summaries filter out repeated memory blocks and distinguish replies based on recalled history from fresh evidence.
+- **Find the later decision.** If you pause a request and later repeat it in the same conversation, search keeps the two matching user turns separately addressable. A matching assistant quote no longer hides the user’s words. A shortened primary result carries `partial="true"` so the reader knows to open its source.
+- **Search from the terminal.** `csr-engine recall "why do retries wait a random time?"` prints up to five matching messages, each with its date, agent and project. `csr-engine show <id>` opens one; `--around 2` adds the messages beside it. It searches the current project, or everything with `--all`. In a folder with no stored chats it searches everything and says so. `--json` is for scripts. No agent is needed, and it never downloads anything.
+- **Status says if search works offline.** Setup fetches the models that import and search need. `csr-engine status` prints `Offline ready: yes` once those models are checked on disk and the message index can answer. If something is missing, it names the command to run.
+- **`csr_why` shows what changed.** An entry whose code a later commit changed is marked `[evolved]`, and `[stale anchor]` if the function is gone. Both name the commit, as in search results. The order does not change.
+- **Turn off past work in prompts.** `CSR_NO_PROMPT_RECALL=1` stops it in Claude Code, Codex and agy. Bridge notes and dreams sent to your agent still arrive. It stays on by default.
+
+### Import
+
+- **A stopped import picks up where it left off.** If the first import of a conversation stopped halfway, or two imports of it met, the rest of a long message could stay out of search for good, or the conversation went without its summary. The next import now stores what is missing. After the upgrade, a one-time repair looks for conversations an earlier version cut short and reads their transcripts again. It needs the transcript to still be on disk.
+- **A helper agent's words do not count as yours.** If nothing on record shows which message started a helper agent, its text no longer gets the extra weight that your own words get in search.
+
+### Privacy
+
+- **More kinds of secrets are removed before storage.** The list grew from 13 kinds to 19: Hugging Face, xAI and GitLab tokens, bearer tokens, passwords inside web addresses, and values named as a key, token or password, also in the fields of a tool call. Plain words such as `designToken = "color-blue-500"` stay.
+- **Corrections are cleaned too.** What you corrected, the claim before it and an assistant message carried with it now lose secrets and `<private>` text before they are stored. Rows stored earlier are cleaned once.
+- **Old text gets the new rules.** In the background, the daemon looks through the text already in the main database and removes secrets an earlier version missed, also one that was cut between two stored passages. When the rules change, it does so again. `csr-engine backfill secrets --dry-run` counts them first. Copies that earlier versions kept, such as the transcript mirror and the message index, stay as they are on disk; secrets in them are removed when the text is shown. `CSR_NO_SECRET_SCRUB=1` turns all of this off.
+
+### Dreams
+
+- **Dreams and Duck share a card.** The Companion keeps the Auto switch and acceptance count in view. When a question arrives, the same card expands to show the question and its actions.
+- **One "no" counts for all three agents.** If you decline what-if questions in setup, live looks stop in Claude Code, Codex and agy. A later "yes" for one agent stays through upgrades, also one you gave in 10.1.6.
+- **A dream shows its tokens.** The card says how many tokens the look used.
+
+### Bridge
+
+- **Retire a goal without losing its history.** Preview a change before closing, archiving, superseding or reopening a goal. Closed and expired goals leave the active list, and the history keeps the reason.
+- **Check the room without waking a peer.** `csr_bridge_status` reads the current team's status, pending counts and cached usage for the caller's room.
+- **The Companion stays on the main agy conversation.** Starting a side request no longer makes the panel switch conversations and redraw repeatedly.
+- **Check permissions before using automatic wake.** A wake can start a turn while you are away. The turn uses the receiving session’s permissions and quota. Pass `--no-wake` or `wake: false` to send a note without starting a turn.
+- **An addressed ask or task can wake an idle peer.** It sends a pointer asking the agent to pull the item and answer the sender, once per item and up to six automatic wakes per recipient per hour. Codex uses `codex queue` when its thread is loaded in the app-server or its own process holds the thread's writer lock. A Codex stopped with Esc stays idle when the server reports the interruption, and the note arrives with the next prompt. Older Codex versions and agy need a verified idle herdr pane with an empty prompt. An explicitly requested Codex wake can also use herdr when the app-server is unreachable and no live writer is found. The turn spends the recipient's quota. Use `csr-engine companion bridge wake off` to turn automatic wakes off.
+- **Claude Code wakes in any terminal.** An interactive session's Stop hook waits for a Bridge pointer and leaves the user's draft in place. When no waiter is live, the wake uses the verified herdr path. Claude Code and Codex pick up a pending addressed ask or task when the running turn ends.
+- **An answer goes back to the asker.** An answer with a causal ask or task and no address goes to the peer who sent it. An explicit address still wins.
+- **Notes for you come first.** `csr_bridge_pull` without a cursor or filter starts with unread notes addressed to your session, newest first, on at most half of the page. `csr-engine companion bridge pull` does the same. Paging by sequence is unchanged.
+- **A live lead keeps its seat.** Typing in another window, a quiet lead window or a higher score moved the seat before. Now it moves when you hand it over or take it, when the lead is gone with work waiting, when its model cannot lead, or when its week is nearly used up. `election.challenge` and `election.pickup_secs` in an existing file still load and do nothing.
+
+### Compaction
+
+- **A due compaction is not lost.** On Auto, a queued prompt could start the next turn just before a forced compaction, and the compaction was dropped. It now runs at the end of that turn. If you are typing by then, you get the usual countdown first. Cancel, more typing or `off` still stops it.
+- **You are told once.** When a running turn passes the forced line, one line says how full the context is and that Self-Reflect will compact when the turn ends. It cannot compact inside a running turn.
+- **The log and the settings text are right.** A skipped compaction is logged with its real reason. The setting now names both forced lines: 247,000 tokens while Claude Code's own auto-compact is on (`autoCompactWindow` moves it, to 269,000 at most), and 305,000 while it is off.
+
 ## [10.1.6] - 2026-12-28
 
 Search shows more of the original passages and puts them at the top of the page. A new side panel opens beside Claude Code, Codex and agy. Setup registers search and local memory in each detected Claude Code, Codex and agy installation, without requiring the Bridge. MiniLM stays the default embedder and Gemma is opt-in. Upgrading from 10.1.5 needs no manual migration.

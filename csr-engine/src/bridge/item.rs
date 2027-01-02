@@ -20,6 +20,7 @@ pub enum Provider {
     Claude,
     Codex,
     Agy,
+    Pi,
 }
 
 impl Provider {
@@ -28,6 +29,7 @@ impl Provider {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Agy => "agy",
+            Self::Pi => "pi",
         }
     }
 
@@ -37,6 +39,7 @@ impl Provider {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
             Self::Agy => "Neon",
+            Self::Pi => "Pi",
         }
     }
 
@@ -45,6 +48,7 @@ impl Provider {
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
             "agy" | "neon" => Some(Self::Agy),
+            "pi" => Some(Self::Pi),
             _ => None,
         }
     }

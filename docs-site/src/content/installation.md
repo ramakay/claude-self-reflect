@@ -80,7 +80,7 @@ The package downloads the binary from GitHub Releases and checks its SHA-256. If
 
 ### Pin a version or install from a file
 
-Pin the shell installer with `--version v10.1.6` or `CSR_VERSION=10.1.6`. To install from a local file, set `CSR_TARBALL` to the release tarball. Put `checksums.txt` beside it, or set `CSR_CHECKSUMS`. Or point `CSR_RELEASE_BASE_URL` at a directory that holds both files. The installer stops if it cannot verify the checksum.
+Pin the shell installer with `--version v10.1.7` or `CSR_VERSION=10.1.7`. To install from a local file, set `CSR_TARBALL` to the release tarball. Put `checksums.txt` beside it, or set `CSR_CHECKSUMS`. Or point `CSR_RELEASE_BASE_URL` at a directory that holds both files. The installer stops if it cannot verify the checksum.
 
 The program installs from a local file; a fresh machine still fetches the search models once. Setup loads the small model in its first step. With no network and no cached copy, setup stops there.
 

@@ -35,9 +35,12 @@ pub struct PublishArgs {
     data: String,
     #[arg(long)]
     to: Option<String>,
-    /// Try to wake the addressed recipient's verified idle Herdr pane.
+    /// Request a wake of the addressed idle recipient.
     #[arg(long, requires = "to")]
     wake: bool,
+    /// Publish without waking the recipient.
+    #[arg(long, conflicts_with = "wake")]
+    no_wake: bool,
     #[arg(long, conflicts_with = "body_file")]
     body: Option<String>,
     #[arg(long)]
@@ -91,7 +94,13 @@ fn parse_publish(args: &PublishArgs) -> Result<BridgePublishParams> {
         summary: args.summary.clone(),
         data: Some(serde_json::from_str(&args.data).context("parsing --data JSON")?),
         to: args.to.clone(),
-        wake: Some(args.wake),
+        wake: if args.wake {
+            Some(true)
+        } else if args.no_wake {
+            Some(false)
+        } else {
+            None
+        },
         body,
         body_kind: args.body_kind.clone(),
         caused_by: args.caused_by.clone(),
@@ -136,3 +145,7 @@ pub(super) fn run(keep: &Path, command: &Commands) -> Result<()> {
     println!("{}", bridge::redact_cli_output(output));
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "message_cli_tests.rs"]
+mod tests;

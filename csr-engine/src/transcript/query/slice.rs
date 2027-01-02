@@ -642,6 +642,48 @@ fn redacted_copies(entries: &[&Entry]) -> Vec<Option<Entry>> {
         .collect()
 }
 
+/// An exact repeat may refer only to an earlier, complete result in this
+/// response. Text pages are emitted in prefix order. A fresh range, including
+/// a continuation, therefore always carries its own first copy. Do not fold
+/// prefixes, errors, dialogue, multiple results or sidechains.
+fn fold_tool_echo<'a>(
+    seen: &mut std::collections::HashMap<&'a str, usize>,
+    entry: &'a Entry,
+    limit: usize,
+    item: &mut RenderItem,
+) {
+    let [result] = entry.tool_results.as_slice() else {
+        return;
+    };
+    if entry.role != Role::User
+        || entry.is_sidechain
+        || entry.is_meta
+        || !entry.text.trim().is_empty()
+        || !entry.tool_uses.is_empty()
+        || result.is_error
+        || result.failure_marker
+    {
+        return;
+    }
+    let Some(full) = result.full.as_deref() else {
+        return;
+    };
+    if full.len() < 256 || full.len() != result.byte_size || cap_chars(full, limit).1 {
+        return;
+    }
+    // No digest of a private result is exposed. The map compares the body
+    // itself and holds only references into this already selected slice.
+    let first = *seen.entry(full).or_insert(entry.turn);
+    if first < entry.turn {
+        let marker = format!("[identical tool output to turn {first}]");
+        let body = escape_block(full);
+        if marker.len() < body.len() && item.text.ends_with(&body) {
+            item.text.truncate(item.text.len() - body.len());
+            item.text.push_str(&marker);
+        }
+    }
+}
+
 /// The view of `entries`. The request's `offset` starts the first turn's text part-way in.
 fn slice_view(entries: &[&Entry], req: &TranscriptRequest) -> ViewData {
     // A turn with many large results can pass the whole budget. It would then
@@ -659,7 +701,15 @@ fn slice_view(entries: &[&Entry], req: &TranscriptRequest) -> ViewData {
     };
 
     let mut items: Vec<RenderItem> = Vec::with_capacity(entries.len());
+    let fold = !req.json
+        && !req.include_system
+        && req.result_chars.is_none()
+        && std::env::var_os("CSR_NO_ECHO_FOLD").is_none();
+    let mut seen = std::collections::HashMap::new();
     for (i, entry) in entries.iter().enumerate() {
+        if entry.is_compact_boundary() {
+            seen.clear();
+        }
         let start = if i == 0 { req.offset } else { 0 };
         if req.json && start > 0 {
             let total = entry.text.chars().count();
@@ -722,6 +772,9 @@ fn slice_view(entries: &[&Entry], req: &TranscriptRequest) -> ViewData {
                     continue;
                 }
             }
+        }
+        if fold {
+            fold_tool_echo(&mut seen, entry, limit, &mut item);
         }
         items.push(item);
     }

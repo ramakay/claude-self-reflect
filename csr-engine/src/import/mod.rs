@@ -27,8 +27,10 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use uuid::Uuid;
 
+use crate::redact::redact_content_secrets;
 pub(crate) use harness_rows::{classify_message_author, SKILL_BODIES_SUPPRESSED_KEY};
 use harness_rows::{is_harness_written_row, is_meta_row, RowText, SkillBodyCut};
+pub(crate) mod recall_origin;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConversationAttribution {
@@ -120,12 +122,9 @@ pub(crate) struct CsrSuppressionStats {
 }
 
 struct CsrMessageSanitizer {
-    /// Derived artifacts (learnings, episodes, narratives, recap feeds) may skip
-    /// CSR's own text; the stored conversation never does. Chunk import keeps
-    /// every byte a grammar matches and only cuts what is structural: CSR's
-    /// own tool calls and results, the printed result of a CSR call inside a
-    /// Codex script, and a complete hook-labelled wrapper.
+    /// Derived artifacts skip more pasted material than chunk import.
     derived: bool,
+    recall_origin: recall_origin::RecallOrigin,
     suppressed_tool_use_ids: HashSet<String>,
     /// Codex code-mode scripts that call a CSR tool among other work. Their
     /// output keeps every line except a printed CSR result.
@@ -140,6 +139,7 @@ impl CsrMessageSanitizer {
     fn for_chunks() -> Self {
         Self {
             derived: false,
+            recall_origin: recall_origin::RecallOrigin::default(),
             suppressed_tool_use_ids: HashSet::new(),
             csr_mixed_script_ids: HashSet::new(),
             skill_launches: HashSet::new(),
@@ -828,15 +828,14 @@ fn parse_jsonl_reader_resuming<R: BufRead>(
             }
         }
 
-        // Extract text content + tool context + tool RESULTS (all stripped of private tags).
-        // tool_result blocks carry the substance of research conversations — fetched docs,
-        // file contents, and subagent reports. Without them, ~90% of a session's content is
-        // invisible to search and recall collapses to the opening user prompt.
+        // Tool results carry research evidence alongside conversation prose.
         let text = extract_message_text(&parsed);
         let tool_context = strip_private_tags(&extract_tool_context(&parsed));
         let mut components: Vec<(String, String)> = Vec::new();
         if !text.trim().is_empty() {
-            let channel = if msg_type == "assistant" {
+            let channel = if msg_type == "assistant" && recall_origin::is_recalled(&parsed) {
+                recall_origin::CHANNEL
+            } else if msg_type == "assistant" {
                 "assistant_message"
             } else if is_meta_row(&parsed) {
                 crate::provenance::HARNESS_CHANNEL
@@ -1606,6 +1605,27 @@ fn sanitize_message_for_search(
     message: &mut serde_json::Value,
     sanitizer: &mut CsrMessageSanitizer,
 ) {
+    sanitize_message(message, sanitizer, true);
+}
+
+fn sanitize_message_for_mirror(
+    message: &mut serde_json::Value,
+    sanitizer: &mut CsrMessageSanitizer,
+) {
+    sanitize_message(message, sanitizer, false);
+}
+
+fn sanitize_message(
+    message: &mut serde_json::Value,
+    sanitizer: &mut CsrMessageSanitizer,
+    strip_images_for_index: bool,
+) {
+    // Indexes always elide image payloads. Mirror rows retain their media until
+    // write_mirror_row applies the user-facing mirror policy and override.
+    if strip_images_for_index {
+        crate::mirror_images::strip_value_for_index(message);
+    }
+    sanitizer.recall_origin.observe(message);
     let msg_type = message
         .get("type")
         .and_then(|value| value.as_str())
@@ -1636,57 +1656,6 @@ fn sanitize_message_for_search(
         }
     }
     sanitizer.stats.skill_bodies_suppressed += skill.count();
-}
-
-/// Redact credentials from every string in a message's content: prose, tool
-/// inputs and tool results alike. Runs on the whole string, ahead of the
-/// per-field truncation and the chunk budget, so a key is never cut in half
-/// and left half-visible. Object keys are redacted too.
-fn redact_content_secrets(value: &mut serde_json::Value, counts: &mut crate::redact::SecretCounts) {
-    match value {
-        serde_json::Value::String(text) => {
-            if let std::borrow::Cow::Owned(redacted) =
-                crate::redact::redact_secrets_counted(text, counts)
-            {
-                *text = redacted;
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                redact_content_secrets(item, counts);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            // Keys too: a token-to-account map keeps its credential in the key.
-            // Keys the scrub leaves alone go in first, so a renamed key never
-            // lands on one of them (it may sort before or after); two keys that
-            // redact to the same marker stay apart (`#2`).
-            let mut renamed = Vec::new();
-            for (key, mut item) in std::mem::take(map) {
-                redact_content_secrets(&mut item, counts);
-                let redacted = match crate::redact::redact_secrets_counted(&key, counts) {
-                    std::borrow::Cow::Owned(redacted) => Some(redacted),
-                    std::borrow::Cow::Borrowed(_) => None,
-                };
-                match redacted {
-                    Some(base) => renamed.push((base, item)),
-                    None => {
-                        map.insert(key, item);
-                    }
-                }
-            }
-            for (base, item) in renamed {
-                let mut name = base.clone();
-                let mut n = 1;
-                while map.contains_key(&name) {
-                    n += 1;
-                    name = format!("{base} #{n}");
-                }
-                map.insert(name, item);
-            }
-        }
-        _ => {}
-    }
 }
 
 fn sanitize_content(
@@ -1762,22 +1731,19 @@ fn sanitize_content(
     *items = kept;
 }
 
-/// One text span's search-sanitization. The stored conversation keeps every
-/// byte except a complete hook-labelled `<system-reminder>` wrapper in the
-/// person's turn (`scrub_wrappers`), which the importer has always cut. A
-/// derived artifact additionally drops a pasted dreams-CLI card's judgment
-/// spans, a pasted handoff draft's CSR-authored sections and whatever the CSR
-/// text detector matches: those inputs are not the conversation, and must not
-/// teach a summary CSR's own words.
+/// Cut explicit host envelopes in indexed text. Derived artifacts also drop
+/// recognized pasted CSR material so it cannot teach a summary its own words.
 fn sanitize_text_for_search(
     text: &str,
     scrub_wrappers: bool,
     sanitizer: &mut CsrMessageSanitizer,
 ) -> String {
     let stripped = if sanitizer.derived {
-        crate::storage::dream_attribution::strip_pasted_csr_spans(text)
+        crate::storage::dream_attribution::strip_pasted_csr_spans(
+            &crate::extraction::provenance::strip_host_memory(text),
+        )
     } else {
-        text.to_string()
+        crate::extraction::provenance::strip_bounded_host_memory(text)
     };
     let unwrapped = if scrub_wrappers {
         scrub_csr_system_reminders(&stripped, &mut sanitizer.stats.csr_hook_wrappers_scrubbed)
@@ -1888,70 +1854,9 @@ pub(crate) fn strip_private_tags(text: &str) -> String {
     result
 }
 
-/// Characters of a `command` input kept in a tool_use marker.
-pub(crate) const TOOL_COMMAND_DETAIL_CHARS: usize = 120;
-
-/// Extract searchable context from tool_use blocks in a message.
-///
-/// Coding sessions are dominated by tool calls (Read, Edit, Bash, Grep, etc.).
-/// Without this, 70%+ of a session's activity is invisible to search.
-/// Extracts tool name + key parameters (file_path, command, pattern, query).
-fn extract_tool_context(msg: &serde_json::Value) -> String {
-    let content = msg
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(|c| c.as_array());
-
-    let content = match content {
-        Some(c) => c,
-        None => return String::new(),
-    };
-
-    let mut tool_lines: Vec<String> = Vec::new();
-
-    for item in content {
-        if item.get("type").and_then(|t| t.as_str()) != Some("tool_use") {
-            continue;
-        }
-
-        let name = item
-            .get("name")
-            .and_then(|n| n.as_str())
-            .unwrap_or("unknown");
-        let input = match item.get("input") {
-            Some(i) => i,
-            None => {
-                tool_lines.push(format!("[{}]", name));
-                continue;
-            }
-        };
-
-        // Extract the most searchable parameter for each tool type
-        let detail = if let Some(fp) = input.get("file_path").and_then(|v| v.as_str()) {
-            // Shorten to last 2 path components for searchability
-            let parts: Vec<&str> = fp.rsplit('/').take(2).collect();
-            parts.into_iter().rev().collect::<Vec<_>>().join("/")
-        } else if let Some(cmd) = input.get("command").and_then(|v| v.as_str()) {
-            // Truncate long commands
-            let truncated: String = cmd.chars().take(TOOL_COMMAND_DETAIL_CHARS).collect();
-            truncated
-        } else if let Some(pat) = input.get("pattern").and_then(|v| v.as_str()) {
-            pat.to_string()
-        } else if let Some(q) = input.get("query").and_then(|v| v.as_str()) {
-            q.to_string()
-        } else {
-            String::new()
-        };
-
-        if detail.is_empty() {
-            tool_lines.push(format!("[{}]", name));
-        } else {
-            tool_lines.push(format!("[{}: {}]", name, detail));
-        }
-    }
-
-    tool_lines.join(" ")
-}
+mod tool_context;
+use tool_context::extract_tool_context;
+pub(crate) use tool_context::TOOL_COMMAND_DETAIL_CHARS;
 
 /// A tool-use marker has the shape `[Word]` or `[Word: detail]` (produced by
 /// extract_tool_context). Returns true if `text`, after trimming, consists ONLY of

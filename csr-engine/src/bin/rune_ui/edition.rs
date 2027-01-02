@@ -140,7 +140,15 @@ fn open_dreamer(s: &State, w: f32, h: f32, radius: f32, p: Palette, reduced: boo
 }
 /// The answers under a dream on the picture tiles: the row and the air under it.
 const STORY_ROW: f32 = dream_actions::ROW + 6.;
-fn story_card(s: &State, w: f32, h: f32, p: Palette, reduced: bool, dream: bool) -> El {
+fn story_card(
+    s: &State,
+    w: f32,
+    h: f32,
+    p: Palette,
+    reduced: bool,
+    dream: bool,
+    fit: tiles::Fit,
+) -> El {
     let stamp = s.stamp;
     let (head, footer) = if dream {
         let q = s
@@ -168,11 +176,21 @@ fn story_card(s: &State, w: f32, h: f32, p: Palette, reduced: bool, dream: bool)
     let name = if dream { "Dreams" } else { "Derived goals" };
     let selected = dream.then(|| current_home_dream(s)).flatten();
     let choices = selected.is_some();
-    // Reserve the original tile footprint. With controls the name sits over the sky.
-    let cover = if choices {
-        h - STORY_ROW - 69.
+    let empty_dream = dream && !choices;
+    let content_h = if empty_dream {
+        64.
+    } else if dream {
+        h - fit.gap - rsi::height(s.look.soft())
     } else {
-        h - 124.
+        h
+    };
+    // Reserve the original tile footprint. With controls the name sits over the sky.
+    let cover = if empty_dream {
+        0.
+    } else if choices {
+        content_h - STORY_ROW - 69.
+    } else {
+        content_h - 124.
     };
     let title_y = if choices { 12. } else { cover + 9. };
     let text_y = cover + if choices { 4. } else { 30. };
@@ -194,7 +212,9 @@ fn story_card(s: &State, w: f32, h: f32, p: Palette, reduced: bool, dream: bool)
     }
     .key(format!("open-{i}"))
     .label(name)
-    .child(covers::cover(s, w, cover, dream, p.opaque).key(format!("art-{i}")))
+    .children(
+        (!empty_dream).then(|| covers::cover(s, w, cover, dream, p.opaque).key(format!("art-{i}"))),
+    )
     .child(
         icon(&GLYPHS[i], 15.)
             .color(c(0xffffff, 1.))
@@ -206,24 +226,28 @@ fn story_card(s: &State, w: f32, h: f32, p: Palette, reduced: bool, dream: bool)
             .text_shadow(0., 1., 4., c(0x020b20, 0.6))
             .absolute(35., title_y),
     )
-    .child(
+    .children((!empty_dream).then(|| {
         styled_label(head, typeface::HEADING, 0xffffff)
             .text_shadow(0., 1., 4., c(0x020b20, 0.6))
             .absolute(14., text_y)
             .size(w - 28., 61.)
             .wrap()
-            .max_lines(3),
-    )
+            .max_lines(3)
+    }))
     .child(
         styled_label(footer, typeface::CAPTION, 0xf5f6ff)
             .text_shadow(0., 1., 4., c(0x020b20, 0.6))
-            .absolute(14., h - 26.)
+            .absolute(14., content_h - 26.)
             .size(w - 50., 17.)
             .truncate(),
     );
     if dream {
-        let body_h = h - if choices { STORY_ROW } else { 0. };
+        let body_h = content_h - if choices { STORY_ROW } else { 0. };
         card = card.child(open_dreamer(s, w, body_h, 20., p, reduced));
+        card = card.child(
+            rsi::embedded_summary(s, w, rsi::height(s.look.soft()), p, reduced, choices)
+                .absolute(0., content_h + fit.gap),
+        );
     } else {
         card = card.on_press(move |s: &mut State| {
             if stamp != s.stamp || s.pane.editing_goal() {
@@ -245,7 +269,7 @@ fn story_card(s: &State, w: f32, h: f32, p: Palette, reduced: bool, dream: bool)
         let room = w - 28.;
         if let Some(selected) = selected {
             // The last word may come a little nearer the edge than the question does.
-            let at = [14., h - STORY_ROW, room + 8.];
+            let at = [14., content_h - STORY_ROW, room + 8.];
             let row = dream_actions::row(s, &selected, at, ink, reduced, dream_actions::HOME);
             card = card.child(row);
         }
@@ -253,7 +277,7 @@ fn story_card(s: &State, w: f32, h: f32, p: Palette, reduced: bool, dream: bool)
         let y = if choices {
             34.
         } else {
-            h - 7. - dream_actions::note_height(s, room)
+            content_h - 7. - dream_actions::note_height(s, room)
         };
         if let Some(note) = dream_actions::note_line(s, [14., y, room], ink) {
             card = card.child(note);
@@ -494,6 +518,31 @@ fn home_room(s: &State, w: f32, h: f32) -> f32 {
     });
     h - SOFT_VIEW - note - service_room(s, w) + tiles::said(s, w - 32.)
 }
+fn hard_story_rects(
+    inner: f32,
+    y: f32,
+    gap: f32,
+    top: f32,
+    dream_base: f32,
+    duck: f32,
+) -> ([[f32; 4]; 2], f32) {
+    let combined = dream_base + gap + duck;
+    if inner >= 600. {
+        let pair = (inner - gap) / 2.;
+        let dream_y = y;
+        let dream_x = 16. + pair + gap;
+        (
+            [[16., y, pair, top], [dream_x, dream_y, pair, combined]],
+            dream_y + dream_base + gap,
+        )
+    } else {
+        let goals_y = y + combined + gap;
+        (
+            [[16., goals_y, inner, top], [16., y, inner, combined]],
+            y + dream_base + gap,
+        )
+    }
+}
 /// The loosest setting that shows the Home whole above the bar. None does: the tightest, so that
 /// the first screen holds as much as it can, and the rest scrolls.
 fn home_fit(s: &State, w: f32, h: f32) -> tiles::Fit {
@@ -514,21 +563,23 @@ const SOFT_VIEW: f32 = 56. + 70.;
 fn fitted_rects(s: &State, w: f32, h: f32, fit: tiles::Fit) -> [[f32; 4]; 8] {
     let inner = w - 32.;
     let gap = fit.gap;
-    let pair = (inner - gap) / 2.;
     let top = (h - 721.).clamp(224., 273.);
     let bridge = bridge_height(s);
     let duck = rsi::height(s.look.soft());
-    // From top to bottom: Bridge, Usage, the dream, the Duck, the goals, the small cards. The
-    // dream asks something, so its answers come before what can wait: a full room pushes the last
-    // cards below the edge. The order is the same without a dream: no card changes its place.
+    let dream_base = if current_home_dream(s).is_some() {
+        top
+    } else {
+        64.
+    };
+    // Dreams and Duck share the dream's rectangle. Its actions stay above the Duck section; a
+    // full room pushes the last cards below the edge.
     let usage_y = bridge + gap;
     let used = focus::usage_plot::home_height(s, inner);
     let y = usage_y + used + gap;
     let ([goals, dream], duck_y) = if s.look.soft() {
         tiles::rects(s, inner, y, duck, fit)
     } else {
-        let goals = [16., y, pair, top];
-        ([goals, [16. + pair + gap, y, pair, top]], y + top + gap)
+        hard_story_rects(inner, y, gap, top, dream_base, duck)
     };
     let ends = |r: [f32; 4]| r[1] + r[3];
     let tools_y = ends(goals).max(duck_y + duck) + gap;
@@ -548,6 +599,29 @@ fn fitted_rects(s: &State, w: f32, h: f32, fit: tiles::Fit) -> [[f32; 4]; 8] {
         [16. + ctx + gap, tools_y, small, 96.],
         [16. + ctx + gap + small + gap, tools_y, small, 96.],
     ]
+}
+
+#[cfg(test)]
+mod home_layout_tests {
+    use super::hard_story_rects;
+
+    #[test]
+    fn dark_home_keeps_duck_inside_dream_card_at_both_widths() {
+        let (wide, wide_duck_y) = hard_story_rects(600., 100., 11., 273., 273., 124.);
+        assert_eq!(wide[0], [16., 100., 294.5, 273.]);
+        assert_eq!(wide[1], [321.5, 100., 294.5, 408.]);
+        assert_eq!(wide_duck_y, 384.);
+
+        let (narrow, narrow_duck_y) = hard_story_rects(420., 100., 11., 273., 273., 124.);
+        assert_eq!(narrow[0], [16., 519., 420., 273.]);
+        assert_eq!(narrow[1], [16., 100., 420., 408.]);
+        assert_eq!(narrow_duck_y, 384.);
+
+        let (idle, idle_duck_y) = hard_story_rects(420., 100., 11., 273., 64., 124.);
+        assert_eq!(idle[0], [16., 310., 420., 273.]);
+        assert_eq!(idle[1], [16., 100., 420., 199.]);
+        assert_eq!(idle_duck_y, 175.);
+    }
 }
 /// What the old page says over its cards: a handoff that waits, or what a key just did. A press
 /// opens Bridge, where a handoff is accepted.
@@ -599,13 +673,14 @@ pub(super) fn board(s: &State, w: f32, h: f32, p: Palette, reduced: bool) -> El 
         )
     } else {
         (
-            story_card(s, gw, gh, p, reduced, false),
-            story_card(s, dw, dh, p, reduced, true),
+            story_card(s, gw, gh, p, reduced, false, fit),
+            story_card(s, dw, dh, p, reduced, true, fit),
         )
     };
     let cards = [
         bridge(s, at[0][2], at[0][3], p, reduced),
-        rsi::summary(s, at[1][2], at[1][3], p, reduced),
+        // Duck is rendered inside the shared Dreams card at the same home coordinates.
+        el().size(at[1][2], at[1][3]),
         goals,
         dream,
         focus::usage_plot::home(s, at[4][2], at[4][3], p, reduced),

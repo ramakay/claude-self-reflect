@@ -90,12 +90,16 @@ fn row_is_labelable(case: &Case) -> bool {
     labelable(Some(&case.source), Some(author))
 }
 
-/// The text a row is expected to be stored as: the input itself, except that a
-/// complete hook-labelled `<system-reminder>` wrapper in the person's turn is
-/// the one structural cut the importer has always made.
+/// The text a row is expected to be stored as after the importer’s two
+/// structural cuts: host-memory envelopes and complete hook-labelled wrappers.
 pub fn expected_stored(channel: &str, input: &str) -> String {
-    if channel == "user_text" {
-        crate::import::contamination::remove_hook_wrappers(input, &mut 0)
+    if matches!(channel, "user_text" | "assistant_text") {
+        let stripped = crate::extraction::provenance::strip_bounded_host_memory(input);
+        if channel == "user_text" {
+            crate::import::contamination::remove_hook_wrappers(&stripped, &mut 0)
+        } else {
+            stripped
+        }
     } else {
         input.to_string()
     }
@@ -499,6 +503,14 @@ pub fn engine_outputs() -> Vec<Output> {
         "bridge_brief",
         R::BridgeBrief,
         crate::bridge::brief::render(&crate::bridge::brief::sample_view()),
+    ));
+    out.push(output(
+        "host-memory",
+        "host_memory",
+        R::HostMemory,
+        crate::extraction::provenance::host_memory_envelope(
+            crate::hooks::session_start::HOST_MANIFEST_LINE,
+        ),
     ));
 
     // Tier-0 blocks: CONTINUUM with and without NEXT/TODOS, anchors with and

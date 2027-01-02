@@ -3070,7 +3070,7 @@ fn migrate_artifact_provenance(conn: &Connection) -> Result<()> {
 /// Only the `min_trust` cache may change. The complete preexisting intent
 /// payload and its transcript identity remain append-only, including nullable
 /// fields.
-const INTENT_EVENTS_NO_UPDATE_SCOPED: &str =
+pub(super) const INTENT_EVENTS_NO_UPDATE_SCOPED: &str =
     "CREATE TRIGGER intent_events_no_update BEFORE UPDATE ON intent_events
         WHEN NEW.id IS NOT OLD.id OR NEW.session_id IS NOT OLD.session_id
           OR NEW.project IS NOT OLD.project OR NEW.turn IS NOT OLD.turn

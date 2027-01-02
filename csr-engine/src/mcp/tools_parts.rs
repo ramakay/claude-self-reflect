@@ -181,8 +181,11 @@ fn unlabelled(piece: &Piece) -> &str {
 }
 
 impl Asked<'_> {
-    fn page(&self, held: &models::Loaded) -> Result<String> {
-        let scope = resolve_search_scope(self.storage, self.project)?;
+    fn find(
+        &self,
+        held: &models::Loaded,
+        scope: &SearchProjectScope,
+    ) -> Result<(Found, HashMap<i64, Facts>)> {
         let search = Search {
             store: self.store,
             models: held,
@@ -221,6 +224,12 @@ impl Asked<'_> {
         )?;
         move_up_dates(&mut found, self.hints);
         let facts = self.settle(&mut found.hits)?;
+        Ok((found, facts))
+    }
+
+    fn page(&self, held: &models::Loaded) -> Result<String> {
+        let scope = resolve_search_scope(self.storage, self.project)?;
+        let (mut found, facts) = self.find(held, &scope)?;
         let skip = if self.after_first {
             let first = found.hits.clone();
             page::entries(self.store, first, self.skip, found.all, self.settings)?
@@ -538,6 +547,59 @@ impl Asked<'_> {
         })
     }
 }
+
+/// The CLI uses the same search, screening and verdict order as MCP. The flag says that every
+/// project was searched unasked: no conversation from this folder is stored.
+pub(crate) fn cli_hits(
+    storage: &Arc<Storage>,
+    store: &PartStore,
+    settings: &PartSettings,
+    held: &models::Loaded,
+    query: &str,
+    scope: (Option<&str>, &str),
+    limit: usize,
+) -> Result<(Vec<crate::parts::cli::RecallHit>, bool)> {
+    let (project, cwd) = scope;
+    let scope = resolve_search_scope_with(storage, project, None, Some(cwd), None)?;
+    let unknown_folder = project.is_none() && scope.effective_project.is_none();
+    let hints = Hints::default();
+    let asked = Asked {
+        storage,
+        store,
+        settings,
+        query,
+        limit,
+        skip: 0,
+        after_first: true,
+        project,
+        hints: &hints,
+        live: None,
+    };
+    let (found, facts) = asked.find(held, &scope)?;
+    let facts = |hit: &Hit| facts.get(&hit.piece.id).cloned().unwrap_or_default();
+    let rows = page::primary_hits(store, found, limit, settings, &facts)?;
+    let hits = rows
+        .into_iter()
+        .map(|hit| {
+            let (session, project) = store
+                .conversation_of(hit.piece.body.conv)?
+                .ok_or_else(|| anyhow::anyhow!("Message has no session"))?;
+            Ok(crate::parts::cli::RecallHit {
+                id: hit.piece.id,
+                date: crate::parts::reader::local_date(&hit.piece.body.at),
+                agent: crate::parts::reader::agent(&session),
+                project,
+                passage: crate::parts::cli::passage_preview(hit.piece.text()),
+                session,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((hits, unknown_folder))
+}
+
+#[cfg(test)]
+#[path = "tools_parts_cli_tests.rs"]
+mod cli_tests;
 
 /// A row from the time the caller remembers goes up one place, as on the chunk
 /// page.

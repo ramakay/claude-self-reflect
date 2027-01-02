@@ -52,6 +52,43 @@ static RECEIPT_OID_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid receipt OID regex")
 });
 
+/// Exclusions for automatic context only. Explicit retrieval keeps the
+/// original source and its provenance. A correction can invalidate an exact
+/// earlier claim from the same primary transcript, never similar prose in
+/// another session or a sibling agent's correction.
+pub(crate) fn automatic_exclusions(
+    conn: &rusqlite::Connection,
+    ids: &[String],
+) -> Result<std::collections::HashSet<String>> {
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let ids = serde_json::to_string(ids)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT c.id FROM chunks c WHERE c.id IN (SELECT value FROM json_each(?1))
+           AND (c.source = 'native_compact'
+             OR EXISTS (SELECT 1 FROM chunk_spans s JOIN provenance_events e ON e.event_id = s.event_id
+                         WHERE s.chunk_id = c.id AND e.channel = ?2)
+             OR EXISTS (SELECT 1 FROM resolution_ledger r
+                         WHERE r.chunk_id = c.id AND r.source = 'user_confirmed'
+                           AND r.status = 'resolved' AND r.id = (SELECT MAX(latest.id)
+                             FROM resolution_ledger latest WHERE latest.chunk_id = c.id
+                               AND latest.source = 'user_confirmed'))
+             OR EXISTS (SELECT 1 FROM intent_events i
+                         WHERE i.session_id = c.conversation_id AND i.project = c.project_name
+                           AND i.kind = 'correction' AND julianday(i.ts) > julianday(c.timestamp)
+                           AND instr(i.transcript_path, '/subagents/') = 0
+                           AND substr(i.transcript_path, -length(c.conversation_id) - 7)
+                               = '/' || c.conversation_id || '.jsonl'
+                           AND length(trim(i.prior_claim)) >= 24
+                           AND instr(c.content, i.prior_claim) > 0))",
+    )?;
+    let rows = stmt.query_map(params![ids, crate::import::recall_origin::CHANNEL], |row| {
+        row.get(0)
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Keep receipts compact: prefer a git-style short OID, otherwise a short
 /// human-readable preview of the evidence text.
 pub(super) fn shorten_receipt(evidence: &str) -> String {
@@ -71,6 +108,49 @@ pub(super) fn shorten_receipt(evidence: &str) -> String {
 }
 
 impl Storage {
+    /// Corrections from the episode's own primary transcript. This narrow
+    /// join is safe after the host verifies the root belongs to its workspace.
+    pub(crate) fn scoped_host_corrections(
+        &self,
+        project: &str,
+        session_id: &str,
+        since: &str,
+    ) -> Result<Vec<CorrectionLine>> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT quote, turn, substr(datetime(ts),1,10) FROM intent_events
+                 WHERE project=?1 AND session_id=?2 AND kind='correction'
+                   AND julianday(ts) >= julianday(?3)
+                   AND instr(transcript_path, '/subagents/')=0
+                   AND substr(transcript_path, -length(?2)-7) = '/' || ?2 || '.jsonl'
+                 ORDER BY julianday(ts) DESC, id DESC LIMIT 2",
+            )?;
+            let rows = stmt
+                .query_map(params![project, session_id, since], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, u32>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|(quote, turn, date)| {
+                    let decoded =
+                        serde_json::from_str::<String>(&format!("\"{quote}\"")).unwrap_or(quote);
+                    let quote = crate::extraction::provenance::extractable(&decoded)?;
+                    Some(CorrectionLine {
+                        quote,
+                        session8: session_id.chars().take(8).collect(),
+                        turn,
+                        date,
+                    })
+                })
+                .collect())
+        })
+    }
+
     /// Newest correction/redirect receipts for the project since `since_ts`.
     pub fn recap_corrections(
         &self,
@@ -399,23 +479,31 @@ impl Storage {
     /// conversation chunk of the session is newer than the summary. Work after the compact
     /// may have closed what the summary left pending, so its list would be stale.
     pub fn newest_native_summary_unanswered(&self, session_id: &str) -> Result<Option<String>> {
+        Ok(self.native_summary_state(session_id)?.flatten())
+    }
+
+    /// Outer None means no persisted summary. Some(None) means it exists but
+    /// later work superseded it, so the caller must not retry via a raw tail.
+    pub(crate) fn native_summary_state(&self, session_id: &str) -> Result<Option<Option<String>>> {
         let conn = self
             .conn
             .lock()
             .map_err(|error| anyhow::anyhow!("lock: {error}"))?;
         let mut stmt = conn.prepare_cached(
-            "SELECT s.content FROM chunks s INDEXED BY idx_chunks_conversation
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM chunks c INDEXED BY idx_chunks_conversation
+                   WHERE c.conversation_id = ?1 AND c.source IN ('conversation', 'codex_rollout')
+                     AND julianday(c.timestamp) >= julianday(s.timestamp)
+                     AND (julianday(c.timestamp) > julianday(s.timestamp) OR c.seq > s.seq))
+                   THEN NULL ELSE s.content END
+             FROM chunks s INDEXED BY idx_chunks_conversation
              WHERE s.conversation_id = ?1 AND s.source = 'native_compact'
-               AND NOT EXISTS (SELECT 1 FROM chunks c INDEXED BY idx_chunks_conversation
-                   WHERE c.conversation_id = ?1 AND c.source = 'conversation'
-                     AND c.timestamp > s.timestamp)
-             ORDER BY s.timestamp DESC LIMIT 1",
+             ORDER BY julianday(s.timestamp) DESC, s.seq DESC LIMIT 1",
         )?;
         // A chunk newer than the newest summary is newer than every older one too, so the
         // newest summary is either this one or not shown at all.
         let mut rows = stmt.query([session_id])?;
         Ok(match rows.next()? {
-            Some(row) => Some(row.get(0)?),
+            Some(row) => Some(row.get::<_, Option<String>>(0)?),
             None => None,
         })
     }
@@ -1356,5 +1444,7 @@ mod tests {
             storage.newest_native_summary_unanswered("s1").unwrap(),
             None
         );
+        assert_eq!(storage.native_summary_state("s1").unwrap(), Some(None));
+        assert_eq!(storage.native_summary_state("other").unwrap(), None);
     }
 }

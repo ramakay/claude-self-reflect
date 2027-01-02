@@ -9,9 +9,10 @@
 pub mod bash_writes;
 pub mod deadline;
 pub mod dream_match;
+mod episode_selection;
 pub mod exposure;
 pub(crate) mod host_memory_settings;
-mod host_scope;
+pub(crate) mod host_scope;
 pub mod install;
 pub mod install_codex;
 pub mod intent;
@@ -58,6 +59,12 @@ use crate::search::cross_project::resolve_project_from_cwd;
 pub(crate) fn host_memory_disabled() -> bool {
     std::env::var("CSR_NO_HOST_MEMORY")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+/// `CSR_NO_PROMPT_RECALL=1`: a prompt brings no past work with it, in any host.
+/// The rest of the prompt hook runs.
+pub(crate) fn prompt_recall_disabled() -> bool {
+    std::env::var("CSR_NO_PROMPT_RECALL").as_deref() == Ok("1")
 }
 
 /// Input received from Claude Code via stdin JSON.

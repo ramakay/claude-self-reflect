@@ -58,7 +58,7 @@ The offset counts characters in the first turn of the slice.
 
 ## Check what a purge would remove
 
-The copy can be the last one left. New copies hold a short marker in place of each picture. `CSR_MIRROR_KEEP_IMAGES=1` keeps pictures, and `CSR_NO_MIRROR=1` stops new copies.
+The copy can be the last one left. New copies hold a short marker in place of each picture, also a picture inside a tool result. `CSR_MIRROR_KEEP_IMAGES=1` keeps pictures, and `CSR_NO_MIRROR=1` stops new copies.
 
 A plain uninstall keeps your database and transcript copies, and deletes the downloaded models. `--purge` deletes everything in `~/.claude-self-reflect/` except the transcript mirror: database, message index, saved reflections, Bridge notes, settings and backups. `--purge-mirror` includes `--purge` and deletes the mirror too.
 

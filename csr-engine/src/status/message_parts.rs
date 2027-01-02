@@ -94,12 +94,22 @@ fn said(parts: Option<&MessagePartsStatus>) -> impl Iterator<Item = &str> {
         .filter_map(Option::as_deref)
 }
 
-pub(super) fn eprint_lines(first: &str, parts: Option<&MessagePartsStatus>) {
+pub(super) fn eprint_lines(first: &str, parts: Option<&MessagePartsStatus>, offline: Option<&str>) {
     crate::hooks::install_codex::eprint_memory_status();
     eprintln!("{first}");
+    if let Some(offline) = offline {
+        eprintln!("Offline ready: {offline}");
+    }
     for line in said(parts) {
         eprintln!("{line}");
     }
+}
+
+pub(super) fn offline_ready(db_path: &Path, daemon_up: bool) -> String {
+    crate::parts::offline::status(
+        db_path.parent().unwrap_or_else(|| Path::new(".")),
+        daemon_up,
+    )
 }
 
 /// `None` when there is no index.

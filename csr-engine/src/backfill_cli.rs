@@ -47,4 +47,26 @@ pub(crate) enum BackfillAction {
     /// Count the stored skill instructions that were indexed as the person's
     /// own words. Writes nothing unless --apply or --restore is given.
     SkillRows(SkillRowsArgs),
+    /// Clean secrets from previously stored text.
+    Secrets {
+        /// Count changes by table and kind without writing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+pub(crate) fn storage_action(
+    action: &BackfillAction,
+    db: &std::path::Path,
+    projects: &std::path::Path,
+) -> Option<anyhow::Result<()>> {
+    match action {
+        BackfillAction::Secrets { dry_run } => {
+            Some(csr_engine::secret_sweep::command(db, *dry_run))
+        }
+        BackfillAction::SkillRows(flags) => Some(csr_engine::import::scrub::skill_rows::cli::run(
+            flags, db, projects,
+        )),
+        _ => None,
+    }
 }

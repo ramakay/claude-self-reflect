@@ -94,7 +94,7 @@ fn person_text(content: &Value) -> Option<String> {
             .collect::<Vec<_>>()
             .join("\n"),
     };
-    if text.starts_with("CSR bridge item ") {
+    if crate::bridge::herdr_wake::wake_id(&text).is_some() {
         return None;
     }
     let own = own_words(&strip_forwards(&text));

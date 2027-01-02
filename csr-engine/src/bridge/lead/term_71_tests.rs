@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn better_candidate_without_typing_can_challenge_after_the_term() {
+fn better_candidate_without_typing_does_not_replace_a_live_lead_after_the_term() {
     let room = Room::new();
     let process = scope::proc_info(std::process::id()).unwrap();
     store::explicit_join(
@@ -33,7 +33,7 @@ fn better_candidate_without_typing_can_challenge_after_the_term() {
         .touch_session(&codex.session, None, None, room.now + 600.)
         .unwrap();
     room.tick(901.);
-    assert_eq!(room.state().lead, codex);
+    assert_eq!(room.state().lead, room.lead);
 }
 
 #[test]

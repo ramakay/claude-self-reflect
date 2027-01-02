@@ -287,8 +287,8 @@ fn of_record_with_seat_lookup(
             // An older record says nothing: a Claude lead is a person's session; a Codex or
             // agy lead that ended is a headless run between turns (the owner's Codex exec lead).
             Provider::Claude => Mode::Interactive,
-            Provider::Codex | Provider::Agy if rec.ended => Mode::Headless,
-            Provider::Codex | Provider::Agy => Mode::Interactive,
+            Provider::Codex | Provider::Agy | Provider::Pi if rec.ended => Mode::Headless,
+            Provider::Codex | Provider::Agy | Provider::Pi => Mode::Interactive,
         }),
     };
     let quiet = (now - last_active).max(0.);
@@ -445,22 +445,25 @@ pub(super) fn caller_mode(
 /// How the agent process `pid` runs: a script (`codex exec`, `agy -p`, `claude -p`) or a
 /// person's terminal. Unknown reads as interactive, the old behavior.
 pub(super) fn process_mode(provider: Provider, pid: u32) -> Mode {
-    let Some(args) = command_line(pid) else {
-        return Mode::Interactive;
-    };
+    verified_process_mode(provider, pid).unwrap_or(Mode::Interactive)
+}
+
+pub(super) fn verified_process_mode(provider: Provider, pid: u32) -> Option<Mode> {
+    let args = command_line(pid).filter(|args| !args.is_empty())?;
     let headless = args.split_whitespace().skip(1).any(|arg| {
         let flag = arg.split('=').next().unwrap_or(arg);
         match provider {
             Provider::Codex => arg == "exec",
+            Provider::Pi => matches!(flag, "-p" | "--print" | "--mode"),
             Provider::Agy => matches!(flag, "-p" | "--print" | "--prompt"),
             Provider::Claude => matches!(flag, "-p" | "--print"),
         }
     });
-    if headless {
+    Some(if headless {
         Mode::Headless
     } else {
         Mode::Interactive
-    }
+    })
 }
 
 /// The live, enrolled session in `room` that started this headless process: the first process

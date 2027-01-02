@@ -693,31 +693,13 @@ impl Storage {
         queries::list_provenance_backfill_candidates(&conn, after, limit, retry)
     }
 
+    #[cfg(test)]
     pub(crate) fn replace_backfill_evidence_batch(
         &self,
         evidence: &[crate::provenance::ChunkEvidence],
     ) -> Result<usize> {
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
         queries::replace_backfill_evidence_batch(&conn, evidence, sidechain_provenance::relink)
-    }
-
-    /// [`Self::replace_backfill_evidence_batch`] for the daemon's few rows: what follows from them
-    /// is worked out for their conversations and those that came from them. For the whole store
-    /// that reads every chunk and every receipt, with the write lock held.
-    pub(crate) fn replace_backfill_evidence_of_few(
-        &self,
-        evidence: &[crate::provenance::ChunkEvidence],
-    ) -> Result<usize> {
-        let of: std::collections::BTreeSet<String> = evidence
-            .iter()
-            .flat_map(|chunk| &chunk.events)
-            .map(|event| event.conversation_id.clone())
-            .collect();
-        let of: Vec<String> = of.into_iter().collect();
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        queries::replace_backfill_evidence_batch(&conn, evidence, |tx| {
-            sidechain_provenance::relink_conversations(tx, &of)
-        })
     }
 
     pub fn provenance_tier_histogram(&self) -> Result<Vec<(crate::provenance::TrustTier, i64)>> {

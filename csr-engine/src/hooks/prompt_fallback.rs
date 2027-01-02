@@ -172,6 +172,10 @@ pub(crate) fn render_with(
     if order.is_empty() {
         return None;
     }
+    if input.host_memory {
+        let excluded = crate::storage::recap_feeds::automatic_exclusions(&conn, &order).ok()?;
+        order.retain(|id| !excluded.contains(id));
+    }
 
     let mut candidates = load_candidates(
         &conn,
@@ -189,6 +193,7 @@ pub(crate) fn render_with(
         let cwd = Path::new(input.cwd.as_deref()?);
         let local = super::host_scope::verified_sqlite(&conn, cwd, &ids);
         candidates.retain(|row| local.contains(&row.conversation_id));
+        candidates.retain(|row| !crate::search::rerank::is_scaffold_text(&row.content));
     }
     if candidates.is_empty() || out_of_time(deadline) {
         return None;
@@ -375,12 +380,12 @@ fn load_candidates(
 ) -> rusqlite::Result<Vec<Candidate>> {
     let wanted = serde_json::to_string(ids).unwrap_or_else(|_| "[]".into());
     let mut stmt = conn.prepare(
-        "SELECT id, conversation_id, source, min_trust, substr(content, 1, ?2)
+        "SELECT id, conversation_id, source, min_trust, content
          FROM chunks
          WHERE id IN (SELECT value FROM json_each(?1)) AND is_sidechain = 0",
     )?;
     let rows = stmt
-        .query_map(rusqlite::params![wanted, (SCORED_CHARS * 2) as i64], |r| {
+        .query_map([wanted], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,

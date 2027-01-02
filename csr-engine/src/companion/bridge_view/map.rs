@@ -378,6 +378,7 @@ fn loose_node(b: &BridgeSnapshot, node: &BridgeNode, n: usize, now: f64) -> MapN
         BridgeLane::Claude => "claude",
         BridgeLane::Codex => "codex",
         BridgeLane::Agy => "agy",
+        BridgeLane::Pi => "pi",
         BridgeLane::Neon => "neon",
     };
     let session = node.sessions.first().map(|s| team::bare(s).to_owned());

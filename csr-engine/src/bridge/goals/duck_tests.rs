@@ -124,7 +124,66 @@ fn dream(id: &str) -> Dream {
         line: "Which verifier check would settle “Pillar 3 — Safety”?".into(),
         title: "Check “Pillar 3 — Safety”".into(),
         text: "It has no receipt.".into(),
+        goal_ref: None,
     }
+}
+
+#[test]
+fn closing_goal_retires_queued_verifier_dream_and_refuses_replay() {
+    use crate::bridge::goals::{
+        lifecycle::{Action, Change, GoalRef},
+        store::Proposal,
+    };
+    let rig = Rig::new();
+    let goal = rig
+        .db
+        .propose_goal(
+            ROOM,
+            &Proposal {
+                scope: "project",
+                title: "Pillar 3 — Safety",
+                actor: "Owner",
+                origin: "test",
+                alias: "pillar",
+                shared: true,
+                candidate: false,
+                criterion: "",
+            },
+        )
+        .unwrap();
+    let mut dream = dream("goal-dream");
+    dream.goal_ref = Some(GoalRef {
+        room: ROOM.into(),
+        id: goal.id,
+        revision: goal.revision,
+    });
+    assert_eq!(
+        rig.with(&rig.db, 1., |at| ask_queued(at, &dream).unwrap()),
+        Ok(State::Handed)
+    );
+    let close = Change {
+        action: Action::Close,
+        reason: "Owner closed the goal",
+        evidence: "receipt",
+        successor: None,
+        expires_at: None,
+    };
+    let preview = rig
+        .db
+        .preview_goal_lifecycle(ROOM, goal.id, &close)
+        .unwrap();
+    rig.db
+        .change_goal_lifecycle(ROOM, goal.id, preview.revision, preview.epoch, &close)
+        .unwrap();
+    assert!(rig.next_message(2.).is_none());
+    assert_eq!(
+        rig.with(&rig.db, 2., |at| settle(at).unwrap()),
+        Some((dream.id.clone(), State::Expired))
+    );
+    assert!(rig
+        .with(&rig.db, 3., |at| ask_queued(at, &dream).unwrap())
+        .is_err());
+    assert_eq!(rig.herdr.typed(), 0);
 }
 
 #[test]

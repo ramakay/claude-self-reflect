@@ -652,7 +652,6 @@ impl Engine {
         // failing the import costs the corpus.
         import::dream_marker::bind_markers(&self.storage, &conversation_id, &chunks);
 
-        let prev_count = self.storage.get_imported_chunk_count(file_path)?;
         let reindexed = import::watcher::reindex_chunks(
             &self.storage,
             &self.embeddings,
@@ -662,61 +661,25 @@ impl Engine {
             &evidence,
         )
         .await?;
-        let recorded = stored_chunks + chunks.len();
-        if reindexed == 0 {
-            // Nothing new — just update mtime
-            self.storage.mark_file_imported_with_suppression_at(
-                file_path,
-                recorded,
-                suppression,
-                parsed_mtime,
-            )?;
-            self.storage.relink_conversation(&conversation_id)?;
-            self.index_queued_prompts(&conversation_id, attribution, &queued)
-                .await;
-            return Ok(0);
-        }
-
-        self.storage.mark_file_imported_with_suppression_at(
-            file_path,
-            recorded,
-            suppression,
-            parsed_mtime,
-        )?;
         self.storage.relink_conversation(&conversation_id)?;
         self.index_queued_prompts(&conversation_id, attribution, &queued)
             .await;
-
-        // Layer 1: Heuristic enrichment only on first import (not incremental updates)
-        if prev_count == 0 {
-            let conv_id = file_path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            if !self
-                .storage
-                .is_conversation_enriched(&conv_id, "heuristic")
-                .unwrap_or(false)
-            {
-                if let Err(e) = crate::extraction::heuristic::enrich_conversation(
-                    file_path,
-                    &conv_id,
-                    &attribution.project_name,
-                    &self.storage,
-                    &self.embeddings,
-                    &self.search,
-                )
-                .await
-                {
-                    tracing::warn!(
-                        conv = %conv_id,
-                        error = %e,
-                        "heuristic enrichment failed (non-fatal)"
-                    );
-                }
-            }
-        }
+        import::watcher::enrich_once(
+            file_path,
+            &conversation_id,
+            &attribution.project_name,
+            &self.storage,
+            &self.embeddings,
+            &self.search,
+        )
+        .await;
+        // Last: an import that stops before this line is run again.
+        self.storage.mark_file_imported_with_suppression_at(
+            file_path,
+            stored_chunks + chunks.len(),
+            suppression,
+            parsed_mtime,
+        )?;
 
         Ok(reindexed)
     }

@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -13,8 +15,10 @@ use crate::search::cross_encoder::{self, RetrievalPolicy, CE_POOL};
 use crate::search::cross_project;
 use crate::search::decay;
 use crate::search::SearchEngine;
+#[cfg(test)]
 use crate::storage::chunk_binding::ChunkWitnessVerdict;
 use crate::storage::recap_feeds::{dream_consumption_mode, ConsumptionMode};
+#[cfg(test)]
 use crate::storage::witness_verdicts::VerdictChannel;
 use crate::storage::Storage;
 use crate::temporal;
@@ -611,6 +615,7 @@ pub(crate) async fn stamp_whole_call(
 /// Full semantic search with rich XML results.
 #[path = "tools_multiquery.rs"]
 mod multiquery_recall;
+pub(crate) use multiquery_recall::cli_hits;
 pub use multiquery_recall::reflect_on_past;
 pub(super) use multiquery_recall::{keyword_recall, more_from_parts, reflect_with_hints};
 
@@ -1000,6 +1005,11 @@ fn sink_live_session(enriched: &mut [EnrichedResult], storage: &Storage, query: 
     sink_session_hits(enriched, storage, live.as_deref(), query);
 }
 
+#[path = "code_marks.rs"]
+mod code_marks;
+pub(crate) use code_marks::ConvValidity;
+#[cfg(test)]
+use code_marks::{reduce_validity_hits, short_oid, validity_note};
 #[path = "echo_recall.rs"]
 mod echo_recall;
 #[path = "echo_turn.rs"]
@@ -4982,8 +4992,8 @@ async fn why_untimed(
 }
 
 /// The one rendering of csr_why evidence, ranked or keyword: label the chunks
-/// that hold CSR text, sink their evidence below the clean evidence, print, and
-/// add the memory hop. Nothing is dropped.
+/// that hold CSR text, sink their evidence below the clean evidence, print with
+/// the code marks search prints, and add the memory hop. Nothing is dropped.
 fn render_why_evidence(
     storage: &Arc<Storage>,
     query: &str,
@@ -4994,7 +5004,10 @@ fn render_why_evidence(
     let items = super::why_echo::sink_echoes(storage, query, items);
     let labels = why_csr_text_labels(storage, &items);
     let items = sink_labeled_evidence(items, &labels);
-    let mut rendered = format_why_labeled(query, &items, hoisted_chunk_ids, trace, &labels);
+    // Read after the ordering, so a mark never moves an entry.
+    let mode = consumption_mode_for_partition(validity_partition_enabled());
+    let marks = code_marks::evidence_marks(storage, &items, mode);
+    let mut rendered = format_why_labeled(query, &items, hoisted_chunk_ids, trace, &labels, &marks);
     append_memory_provenance_hop(storage, &items, &mut rendered)?;
     Ok(rendered)
 }
@@ -5097,7 +5110,8 @@ pub(crate) fn format_why(
     hoisted_chunk_ids: &HashSet<String>,
     trace: &crate::search::reinstatement::ReinstateTrace,
 ) -> String {
-    format_why_labeled(query, items, hoisted_chunk_ids, trace, &HashMap::new())
+    let none = HashMap::new();
+    format_why_labeled(query, items, hoisted_chunk_ids, trace, &none, &none)
 }
 
 pub(crate) fn format_why_labeled(
@@ -5106,6 +5120,7 @@ pub(crate) fn format_why_labeled(
     hoisted_chunk_ids: &HashSet<String>,
     trace: &crate::search::reinstatement::ReinstateTrace,
     labels: &HashMap<String, String>,
+    marks: &HashMap<String, String>,
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!("WHY: {query}\n\n"));
@@ -5168,8 +5183,10 @@ pub(crate) fn format_why_labeled(
                     it.conversation_id,
                     it.excerpt
                 ));
-                if let Some(note) = labels.get(&it.chunk_id) {
-                    out.push_str(&format!("    {note}\n"));
+                for notes in [marks, labels] {
+                    if let Some(note) = notes.get(&it.chunk_id) {
+                        out.push_str(&format!("    {note}\n"));
+                    }
                 }
             }
             out.push('\n');
@@ -5463,9 +5480,8 @@ pub(crate) enum ConversationLookup {
     Ambiguous(Vec<(String, String)>),
 }
 
-/// Locate a conversation's JSONL file by id across `projects_dir`, including a
-/// subagent's `<session>/subagents/agent-*.jsonl` (optionally scoped to a
-/// project-name substring). Shared by `get_full_conversation` and
+/// Locate a conversation or subagent JSONL by id, scoped to a project when supplied.
+/// Shared by `get_full_conversation` and
 /// `crate::transcript::resolve_session_path` so both surfaces agree on exactly
 /// one lookup rule: an exact stem match always wins outright; otherwise every
 /// distinct substring match is collected and, if more than one remains, the
@@ -5797,18 +5813,6 @@ fn fetch_enrich_partition_adaptive(
 // the limit cut, so a demoted chunk never occupies a page slot that should
 // go to the next best non-demoted candidate.
 
-/// Per-chunk dream-verdict decision. Maps are keyed by chunk id; an absent
-/// chunk has no verdict even when a sibling from the same conversation does.
-/// `note` is the exact search-facing annotation string.
-#[derive(Debug, Clone)]
-pub(crate) struct ConvValidity {
-    pub(crate) demote: bool,
-    pub(crate) note: String,
-    /// `demote` is set only because the chunk holds CSR text, not because of a
-    /// dream verdict: the dream-verdict footer does not count it.
-    pub(crate) csr_only_demote: bool,
-}
-
 /// Signals that may influence one search pass. Release ancestry is trusted
 /// only when the validity batch covering the same candidates completed: if
 /// that read fails, the existing validity partition still fails open, while
@@ -5998,21 +6002,15 @@ fn resolve_validity_checked(
     }
     // The dream switch turns the dream's own verdict notes off; labeling CSR's
     // text is a separate feature and does not depend on it.
-    let mut validity = if consumption_mode == ConsumptionMode::Off {
-        HashMap::new()
-    } else {
-        let identities: Vec<(String, String)> = chunks
-            .iter()
-            .map(|chunk| (chunk.id.clone(), chunk.conversation_id.clone()))
-            .collect();
-        let s_start = Instant::now();
-        let hits = storage.witness_verdicts_for_chunks(&identities)?;
-        super::stage_timing::stage("s_witness", s_start);
-        reduce_validity_hits(hits, chunks)
-    };
+    let identities: Vec<(String, String)> = chunks
+        .iter()
+        .map(|chunk| (chunk.id.clone(), chunk.conversation_id.clone()))
+        .collect();
+    let s_start = Instant::now();
     // The dream mode gates what a dream verdict may do; CSR-text labels and their
     // demotion come after it and do not depend on it.
-    normalize_validity_for_mode(&mut validity, consumption_mode);
+    let mut validity = code_marks::verdicts(storage, &identities, consumption_mode)?;
+    super::stage_timing::stage("s_witness", s_start);
     add_csr_text_labels(&mut validity, storage, chunks);
     Ok(validity)
 }
@@ -6121,111 +6119,7 @@ pub(crate) fn resolve_validity_for_ancestry(
     if !validity_partition_enabled() {
         return None;
     }
-    let consumption_mode = dream_consumption_mode();
-    if consumption_mode == ConsumptionMode::Off || chunks.is_empty() {
-        return Some(HashMap::new());
-    }
-    let hits = storage.witness_verdicts_for_chunks(chunks).ok()?;
-    let mut validity = reduce_validity_hit_identities(hits, chunks);
-    normalize_validity_for_mode(&mut validity, consumption_mode);
-    Some(validity)
-}
-
-fn normalize_validity_for_mode(
-    validity: &mut HashMap<String, ConvValidity>,
-    consumption_mode: ConsumptionMode,
-) {
-    if consumption_mode != ConsumptionMode::Full {
-        for verdict in validity.values_mut() {
-            verdict.demote = false;
-        }
-    }
-}
-
-fn reduce_validity_hits(
-    hits: BTreeMap<String, Vec<ChunkWitnessVerdict>>,
-    chunks: &[crate::import::ConversationChunk],
-) -> HashMap<String, ConvValidity> {
-    let identities: Vec<(String, String)> = chunks
-        .iter()
-        .map(|chunk| (chunk.id.clone(), chunk.conversation_id.clone()))
-        .collect();
-    reduce_validity_hit_identities(hits, &identities)
-}
-
-fn reduce_validity_hit_identities(
-    hits: BTreeMap<String, Vec<ChunkWitnessVerdict>>,
-    chunks: &[(String, String)],
-) -> HashMap<String, ConvValidity> {
-    let chunk_ids: HashSet<&str> = chunks.iter().map(|(id, _)| id.as_str()).collect();
-    let mut by_chunk: HashMap<String, Vec<ChunkWitnessVerdict>> = HashMap::new();
-    for (stored_chunk_id, chunk_hits) in hits {
-        if !chunk_ids.contains(stored_chunk_id.as_str()) {
-            continue;
-        }
-        for hit in chunk_hits {
-            if hit.chunk_id != stored_chunk_id {
-                continue;
-            }
-            by_chunk
-                .entry(stored_chunk_id.clone())
-                .or_default()
-                .push(hit);
-        }
-    }
-
-    by_chunk
-        .into_iter()
-        .filter_map(|(chunk_id, list)| {
-            let chosen = choose_validity_hit(list.iter())?;
-            Some((
-                chunk_id,
-                ConvValidity {
-                    demote: chosen.channel == VerdictChannel::Demote,
-                    note: validity_note(chosen),
-                    csr_only_demote: false,
-                },
-            ))
-        })
-        .collect()
-}
-
-fn choose_validity_hit<'a>(
-    hits: impl Iterator<Item = &'a ChunkWitnessVerdict>,
-) -> Option<&'a ChunkWitnessVerdict> {
-    let hits: Vec<&ChunkWitnessVerdict> = hits.collect();
-    hits.iter()
-        .copied()
-        .find(|hit| hit.channel == VerdictChannel::Demote)
-        .or_else(|| {
-            hits.iter()
-                .copied()
-                .find(|hit| hit.channel == VerdictChannel::Annotate)
-        })
-}
-
-/// Render one dream-verdict hit as the search-facing annotation string —
-/// exact wording is part of the v10 contract (tests match on it verbatim).
-fn validity_note(hit: &ChunkWitnessVerdict) -> String {
-    let symbol = hit.symbol.as_deref().unwrap_or(hit.file.as_str());
-    let receipt = short_oid(hit.receipt_oid.as_deref().unwrap_or("unknown"));
-    match hit.channel {
-        VerdictChannel::Demote => {
-            format!("[stale anchor] {symbol} no longer in current code (receipt {receipt})")
-        }
-        VerdictChannel::Annotate => {
-            format!("[evolved] {symbol} changed since this conversation (as of {receipt})")
-        }
-    }
-}
-
-/// First 7 chars of a receipt oid (git short-SHA convention) — char-boundary
-/// safe and never panics on a shorter fixture oid in tests.
-fn short_oid(oid: &str) -> &str {
-    match oid.char_indices().nth(7) {
-        Some((byte_idx, _)) => &oid[..byte_idx],
-        None => oid,
-    }
+    code_marks::verdicts(storage, chunks, dream_consumption_mode()).ok()
 }
 
 /// `true` iff `chunk_id` is Demote-channel per `validity`. The ONE predicate

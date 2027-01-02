@@ -229,6 +229,7 @@ impl Herdr for Fix1bHerdr {
         }
         let panes = self.panes.get(socket)?;
         match args {
+            ["agent", "read", ..] => Some(EMPTY_PROMPT.into()),
             ["agent", "list", ..] => {
                 if let Some(cb) = self.on_agent_list.lock().unwrap().as_mut() {
                     cb();
@@ -1290,11 +1291,11 @@ fn test_fix1c_2_two_codex_panes_same_cwd_both_wake_own_pane() {
         herdr.prompts_sent()
             == vec![
                 format!(
-                    "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+                    "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID and answer the sender.",
                     ask_s.item.id
                 ),
                 format!(
-                    "agent prompt w5:p2 CSR bridge item {} is pending. Pull it by ID.",
+                    "agent prompt w5:p2 CSR bridge item {} is pending. Pull it by ID and answer the sender.",
                     ask_t.item.id
                 ),
             ],
@@ -1344,7 +1345,7 @@ fn test_fix1c_3_title_and_cwd_change_still_wake_bound_pane() {
     assert!(
         after_move.prompts_sent()
             == vec![format!(
-                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID and answer the sender.",
                 ask.item.id
             )],
         "pane binding"
@@ -1624,7 +1625,7 @@ fn test_fix2_1_dead_socket_plus_live_codex_no_binding_submits() {
     assert!(
         herdr.prompts_sent()
             == vec![format!(
-                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID and answer the sender.",
                 ask.item.id
             )],
         "pane binding"
@@ -1672,7 +1673,7 @@ fn test_fix2_2_dead_socket_plus_live_codex_with_binding_submits() {
     assert!(
         herdr.prompts_sent()
             == vec![format!(
-                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID.",
+                "agent prompt w5:p1 CSR bridge item {} is pending. Pull it by ID and answer the sender.",
                 ask.item.id
             )],
         "pane binding"

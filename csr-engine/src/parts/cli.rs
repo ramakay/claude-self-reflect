@@ -16,6 +16,101 @@ fn data_dir(db_path: &Path) -> &Path {
     db_path.parent().unwrap_or_else(|| Path::new("."))
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct RecallHit {
+    pub id: i64,
+    pub date: String,
+    pub agent: &'static str,
+    pub project: String,
+    pub session: String,
+    pub passage: String,
+}
+
+/// Keep the ellipsis within both the line and character limits.
+pub(crate) fn passage_preview(text: &str) -> String {
+    let mut lines = 1;
+    let mut previous = 0;
+    for (count, (at, ch)) in text.char_indices().enumerate() {
+        if count == 600 || (ch == '\n' && lines == 6) {
+            let end = if count == 600 { previous } else { at };
+            return format!("{}…", &text[..end]);
+        }
+        if ch == '\n' {
+            lines += 1;
+        }
+        previous = at;
+    }
+    text.to_owned()
+}
+
+impl RecallHit {
+    fn write_plain(&self, out: &mut impl Write) -> Result<()> {
+        use crate::transcript::strip_control_chars as clean;
+        writeln!(
+            out,
+            "{} | {} | {}",
+            clean(&self.date),
+            clean(self.agent),
+            clean(&self.project)
+        )?;
+        writeln!(out, "{}", clean(&self.passage))?;
+        writeln!(out, "Open it: csr-engine show {}", self.id)?;
+        Ok(())
+    }
+}
+
+/// Ask the local message index without starting a download or a build.
+pub fn recall(db_path: &Path, question: &str, all: bool, limit: usize, json: bool) -> Result<()> {
+    anyhow::ensure!(
+        super::enabled(),
+        "Message search is off. Unset CSR_MESSAGE_PARTS and run csr-engine vindex parts."
+    );
+    let data = data_dir(db_path);
+    let settings = PartSettings::for_questions(data)?;
+    let store = PartStore::open_read(&folder(data))?
+        .context("Message index is missing. Run csr-engine vindex parts.")?;
+    anyhow::ensure!(
+        store.serves(&settings)?,
+        "Message index is incomplete. Run csr-engine vindex parts."
+    );
+    let storage = std::sync::Arc::new(Storage::open_read_only(db_path)?);
+    let project = all.then_some("all");
+    let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
+    let ask = || {
+        super::offline::check_search_models(&settings)?;
+        let held = models::loaded(&settings)
+            .context("Message models could not load. Run csr-engine setup.")?;
+        crate::mcp::tools::cli_hits(
+            &storage,
+            &store,
+            &settings,
+            &held,
+            question,
+            (project, &cwd),
+            limit,
+        )
+    };
+    let gpu = models::gpu().is_ok();
+    let (hits, unknown_folder) = match ask() {
+        Err(_) if gpu && models::gpu().is_err() => ask()?,
+        result => result?,
+    };
+    if unknown_folder {
+        eprintln!("No chats from this folder are stored. Searched every project.");
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&hits)?);
+    } else if hits.is_empty() {
+        println!("No matching messages.");
+    } else {
+        let mut out = std::io::stdout().lock();
+        for hit in hits {
+            hit.write_plain(&mut out)?;
+        }
+    }
+    Ok(())
+}
+
 /// Build the index to the end and say what was done, on stderr.
 pub fn build_by_hand(db_path: &Path, threads: usize) -> Result<()> {
     if !super::enabled() {
@@ -125,4 +220,44 @@ pub fn trace(db_path: &Path, questions: &Path, out: &Path) -> Result<()> {
     }
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod recall_output_tests {
+    use super::*;
+
+    #[test]
+    fn recall_strips_terminal_controls_and_json_keeps_them_escaped() {
+        let hit = RecallHit {
+            id: 1,
+            date: "date\u{1b}[31m".into(),
+            agent: "Codex",
+            project: "doors\u{1b}[31m".into(),
+            session: "session\u{1b}[31m".into(),
+            passage: "line one\n\tline two\u{1b}[31m".into(),
+        };
+        let mut output = Vec::new();
+        hit.write_plain(&mut output).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains('\u{1b}'));
+        assert!(output.contains("line one\n\tline two"));
+        let json = serde_json::to_string(&hit).unwrap();
+        assert!(!json.contains('\u{1b}'));
+        assert!(json.contains("\\u001b"));
+    }
+
+    #[test]
+    fn recall_passage_caps_lines_and_unicode_characters() {
+        let long = "é".repeat(601);
+        let cut = passage_preview(&long);
+        assert_eq!(cut.chars().count(), 600);
+        assert!(cut.ends_with('…'));
+        let exact = "é".repeat(600);
+        assert_eq!(passage_preview(&exact), exact);
+        assert_eq!(passage_preview("a\nb\nc\nd\ne\nf\ng"), "a\nb\nc\nd\ne\nf…");
+        let both = format!("{}\n2\n3\n4\n5\n6\n7", "é".repeat(598));
+        let cut = passage_preview(&both);
+        assert!(cut.chars().count() <= 600 && cut.lines().count() <= 6);
+        assert!(cut.ends_with('…'));
+    }
 }

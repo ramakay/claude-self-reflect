@@ -16,6 +16,9 @@ fn lane(name: &str, provider: Provider, job: Job, live: usize, capacity: usize) 
         forecast_gate_ok: true,
         model: Some(
             match (provider, name) {
+                (Provider::Pi, _) => {
+                    unreachable!("Pi is independent and has no routed lane or provider hook")
+                }
                 (Provider::Claude, _) => "claude-sonnet-5-5-medium",
                 (Provider::Codex, _) => "gpt-6.2-sol",
                 (Provider::Agy, "neon") => "gemini-4-neon-high",
@@ -33,6 +36,9 @@ fn lane(name: &str, provider: Provider, job: Job, live: usize, capacity: usize) 
         weekly_floor: None,
         hour_floor: None,
         group: match provider {
+            Provider::Pi => {
+                unreachable!("Pi is independent and has no routed lane or provider hook")
+            }
             Provider::Claude => "Claude",
             Provider::Codex => "Codex",
             Provider::Agy => gates::AGY_GEMINI,

@@ -5,6 +5,9 @@ use rusqlite::{params, Connection};
 
 use crate::transcript::intent_events::{IntentDetector, IntentEvent, IntentEventKind};
 
+#[path = "intent_clean.rs"]
+mod clean;
+
 pub const MIGRATION_ID: &str = "intent_events_v3";
 
 fn parse_kind(value: &str) -> rusqlite::Result<IntentEventKind> {
@@ -47,6 +50,10 @@ pub(crate) fn insert_with_inputs(
     events: &[IntentEvent],
     inputs: &[super::artifact_provenance::InputEnvelope],
 ) -> Result<usize> {
+    // Versions before 10.1.7 stored this text as typed. A failure here must not lose new events.
+    if let Err(error) = clean::stored_text_once(conn) {
+        eprintln!("CSR: cleaning stored corrections failed, will retry: {error}");
+    }
     let mut inserted = 0usize;
     {
         let mut statement = conn.prepare_cached(

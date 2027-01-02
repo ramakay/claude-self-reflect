@@ -71,7 +71,7 @@ pub(super) fn dream_prompt_ready(
         "agent", "read", agent, "--source", "visible", "--lines", "24", "--ansi",
     ])
     .ok_or("Prompt cannot be read")?;
-    match prompt(&screen) {
+    match prompt(&screen, provider) {
         Prompt::Empty => Ok(()),
         Prompt::Draft => Err("You have text in the prompt"),
         Prompt::Unknown => Err("Prompt cannot be read"),
@@ -505,12 +505,53 @@ pub fn session_state_with(
     session_from_process(paths, &info, || pane_record(agent, call))
 }
 
+/// Walk an Antigravity conversation id up to its root interactive user session.
+/// Subagents begin with `source: "SYSTEM"` (carrying `sender=<parent-uuid>` in line 1),
+/// and side requests carry `<system-reminder>This is a side request`; neither should
+/// ever hijack a watching companion pane away from its parent session.
+pub(crate) fn resolve_agy_root_session(home: &Path, sid: &str) -> Option<String> {
+    let mut cur = sid.to_owned();
+    for _ in 0..8 {
+        let log = home
+            .join(".gemini/antigravity-cli/brain")
+            .join(&cur)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        let Ok(file) = std::fs::File::open(&log) else {
+            return Some(cur);
+        };
+        let mut first = String::new();
+        if BufReader::new(file).read_line(&mut first).is_err() || first.trim().is_empty() {
+            return Some(cur);
+        }
+        let Ok(row) = serde_json::from_str::<Value>(&first) else {
+            return Some(cur);
+        };
+        let content = row["content"].as_str().unwrap_or_default();
+        if content.contains("<system-reminder>This is a side request") {
+            return None;
+        }
+        if row["source"].as_str() == Some("SYSTEM") {
+            let parent = content.split("sender=").nth(1).and_then(|rest| {
+                let token = rest
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or_default();
+                super::paths::valid_id(token).then(|| token.to_owned())
+            });
+            cur = parent.filter(|p| p != &cur)?;
+            continue;
+        }
+        return Some(cur);
+    }
+    None
+}
+
 fn session_from_process(paths: &Paths, info: &Value, get: impl FnOnce() -> Value) -> Session {
     let record = std::cell::LazyCell::new(get);
     if let Some(job) = attached_job(paths, info, || reported_id(&record).map(str::to_owned)) {
         return Session::Id(job);
     }
-    let vendor = foreground_args(info)
+    let fg_vendor = foreground_args(info)
         .and_then(|a| a.first())
         .and_then(Value::as_str)
         .and_then(|exe| match Path::new(exe).file_name()?.to_str()? {
@@ -523,7 +564,21 @@ fn session_from_process(paths: &Paths, info: &Value, get: impl FnOnce() -> Value
         return Session::Unknown;
     }
     let shown = &pane["agent_session"];
+    let vendor =
+        fg_vendor.or_else(
+            || match shown["agent"].as_str().or_else(|| pane["agent"].as_str()) {
+                Some("agy") => Some("agy"),
+                Some("codex") => Some("codex"),
+                _ => None,
+            },
+        );
     if let Some(sid) = reported_id(&record).filter(|sid| super::paths::valid_id(sid)) {
+        if vendor == Some("agy") {
+            return match resolve_agy_root_session(&paths.home, sid) {
+                Some(root) => Session::Id(format!("agy:{root}")),
+                None => Session::Unknown,
+            };
+        }
         Session::Id(vendor.map_or_else(|| sid.to_owned(), |provider| format!("{provider}:{sid}")))
     } else if vendor.is_some() {
         Session::Unknown
@@ -686,6 +741,64 @@ mod tests {
     #[test]
     fn test_a_draft_fails_closed_without_the_named_agent() {
         assert!(!send_draft(Some("other"), "one\ntwo", Some("named")));
+    }
+    #[test]
+    fn test_agy_subagents_and_side_requests_resolve_to_root_or_unknown() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path();
+        let write_log = |id: &str, line: Value| {
+            let dir = home
+                .join(".gemini/antigravity-cli/brain")
+                .join(id)
+                .join(".system_generated/logs");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("transcript_full.jsonl"), line.to_string() + "\n").unwrap();
+        };
+        let root = "00000000-0000-4000-8000-000000000101";
+        let child = "00000000-0000-4000-8000-000000000102";
+        let orphan = "ba56bb1c-1111-4222-8333-444455556666";
+        let side = "cc56bb1c-1111-4222-8333-444455556666";
+        write_log(
+            root,
+            json!({"step_index":0,"source":"USER_EXPLICIT","content":"<USER_REQUEST>\nhi\n</USER_REQUEST>"}),
+        );
+        write_log(
+            child,
+            json!({"step_index":0,"source":"SYSTEM","content":format!("[Message] timestamp=2026-12-31T19:06:20Z sender={root} priority=HIGH content=go")}),
+        );
+        write_log(
+            orphan,
+            json!({"step_index":0,"source":"SYSTEM","content":"headless system start"}),
+        );
+        write_log(
+            side,
+            json!({"step_index":0,"source":"USER_EXPLICIT","content":"<USER_REQUEST>\n<system-reminder>This is a side request</system-reminder>"}),
+        );
+        assert_eq!(resolve_agy_root_session(home, root).as_deref(), Some(root));
+        assert_eq!(resolve_agy_root_session(home, child).as_deref(), Some(root));
+        assert_eq!(resolve_agy_root_session(home, orphan), None);
+        assert_eq!(resolve_agy_root_session(home, side), None);
+
+        let paths = Paths::new(home.into());
+        let proc_py = json!({"result": {"process_info": {
+            "foreground_process_group_id": 7,
+            "foreground_processes": [{"pid": 7, "argv": ["/usr/bin/python3", "bench.py"]}],
+        }}})
+        .to_string();
+        let pane_child = json!({"result": {"pane": {
+            "agent": "agy",
+            "agent_session": {"agent": "agy", "kind": "id", "value": child}
+        }}})
+        .to_string();
+        let call = |args: &[&str]| match args[..2] {
+            ["pane", "process-info"] => Some(proc_py.clone()),
+            ["pane", "get"] => Some(pane_child.clone()),
+            _ => None,
+        };
+        assert_eq!(
+            session_state_with(&paths, "w1E:p1", &call),
+            Session::Id(format!("agy:{root}"))
+        );
     }
     #[test]
     fn test_the_current_session_is_the_one_herdr_shows_for_a_plain_claude() {

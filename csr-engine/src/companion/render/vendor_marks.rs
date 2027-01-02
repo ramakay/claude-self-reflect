@@ -15,11 +15,13 @@ pub(super) enum Vendor {
     Claude,
     Codex,
     Antigravity,
+    Pi,
 }
 
 impl From<BridgeLane> for Vendor {
     fn from(lane: BridgeLane) -> Self {
         match lane {
+            BridgeLane::Pi => Self::Pi,
             BridgeLane::Claude => Self::Claude,
             BridgeLane::Codex => Self::Codex,
             BridgeLane::Neon | BridgeLane::Agy => Self::Antigravity,
@@ -125,6 +127,7 @@ pub(super) fn mark(vendor: Vendor, size_px: u32, dark: bool) -> Option<Pixmap> {
     static AGY: LazyLock<Option<Geometry>> =
         LazyLock::new(|| geometry(include_str!("../../../assets/logos/antigravity-mono.svg")));
     let g = match vendor {
+        Vendor::Pi => return None,
         Vendor::Claude => &CLAUDE,
         Vendor::Codex => &CODEX,
         Vendor::Antigravity => &AGY,
@@ -132,6 +135,7 @@ pub(super) fn mark(vendor: Vendor, size_px: u32, dark: bool) -> Option<Pixmap> {
     .as_ref()?;
     let mut paint = Paint::default();
     match vendor {
+        Vendor::Pi => return None,
         Vendor::Claude => paint.set_color(color(theme::SPRITE_CLAY)),
         Vendor::Codex => paint.set_color(color(if dark {
             theme::CODEX_WHITE

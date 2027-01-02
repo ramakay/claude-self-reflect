@@ -150,7 +150,11 @@ Read a session's turns as one of nine views, also after a compaction. It finds t
 | `include_system` | boolean | Include non-human prompt rows or show queued transport echoes in a slice. Default false. |
 | `sidechains` | boolean | Reserved. Passing true returns an error. |
 
-For example, call `csr_transcript` with `{"session":"a1b2c3d4","view":"grep","grep":"migration"}`. To continue a truncated slice, reuse the returned `resume_turns` and `resume_offset` as `turns` and `offset`, or follow the text reply's next call.
+For example, call `csr_transcript` with `{"session":"a1b2c3d4","view":"grep","grep":"migration"}`.
+
+In a text `slice`, complete tool output of at least 256 bytes that appears again on the same page is shown once. Later results name the turn that holds it. Set `result_chars`, ask for `json`, or set `CSR_NO_ECHO_FOLD=1` to get every copy.
+
+To continue a truncated slice, reuse the returned `resume_turns` and `resume_offset` as `turns` and `offset`, or follow the text reply's next call.
 
 ## Store or resolve a finding
 
@@ -159,6 +163,8 @@ For example, call `csr_transcript` with `{"session":"a1b2c3d4","view":"grep","gr
 `query: string` · optional `project: string`, `limit: integer`. 
 
 Ask why a piece of code or a decision exists. **Looks in your project by default.** You get trails of evidence, not a proven answer. The default limit is 10, between 1 and 50.
+
+An entry can carry the same mark as a search result. `[evolved]` means a later commit changed the function. `[stale anchor]` means the function is gone. Both name the commit. A mark does not change the order. `CSR_DREAM_CONSUMPTION=off` hides the marks.
 
 ### csr_resolve
 
@@ -201,7 +207,7 @@ Required strings are `kind` and `summary`. Kinds are `decision`, `file_changed`,
 | Optional field | Type | Use |
 |---|---|---|
 | `data` | object | Structured fields. Defaults to an empty object. |
-| `to`, `wake` | string, boolean | Address a session. Request `wake: true` only on the owner's instruction. Wake requires a recipient and checks its idle pane. |
+| `to`, `wake` | string, boolean | Address a session. Asks and tasks can wake live idle peers by default, up to six automatic wakes per recipient per hour. Set `wake: true` to request a wake or `wake: false` to skip it. The reply's `wake` reports submission or the reason it was skipped. |
 | `body`, `body_kind` | string | Attach up to 64 KiB of sanitized text. Body kind defaults to `transcript`. Other kinds are `diff`, `file` and `tool_output`. |
 | `caused_by`, `event_key` | string | Link a parent item or supply a stable key for retrying a publish. |
 | `ttl_secs` | number | Request an expiry in seconds, subject to the kind's retention policy. |
@@ -211,6 +217,8 @@ Required strings are `kind` and `summary`. Kinds are `decision`, `file_changed`,
 All arguments are optional. `goals_after: integer` reads the room's shared goals, eight at a time, starting at 0. With `id: string`, read one item and its body. Use `offset: integer` (default 0) and the returned `next_offset` for byte paging.
 
 For a list, use `kinds: string[]`, `limit: integer` (default 20, clamped to 1 through 50), `since_seq: integer`, `since: number` (inclusive Unix seconds), `before: number` (exclusive Unix seconds), or `thread: string`. Lists normally cover the last 24 hours. A task-only list or an explicit time or thread filter opens history. A task-only history request without time or thread filters starts at sequence 0 if `since_seq` is omitted. Resume with `next_since_seq`.
+
+A list with no `kinds`, `since_seq`, `since`, `before` or `thread` first shows the notes that have your session ID in `to` and that you have not acknowledged. They come from the notes this list covers, newest first, and take at most half of `limit`. The rest of the list follows without repeats. `next_since_seq` follows that rest, so a note you saw first can show again on a later page. It can be 0 when large notes fill the first page.
 
 ### csr_bridge_ack
 

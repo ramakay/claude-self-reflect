@@ -284,6 +284,7 @@ impl Targets {
         match provider {
             Provider::Claude => &self.claude,
             Provider::Codex => &self.codex,
+            Provider::Pi => &[],
             Provider::Agy => &self.agy,
         }
     }

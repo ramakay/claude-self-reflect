@@ -136,6 +136,7 @@ fn set_up(conn: &Connection) -> Result<()> {
     migrations::run(conn)?;
     if fresh {
         super::queries::set_meta(conn, crate::tail_heal::KEY, "done")?;
+        super::queries::set_meta(conn, crate::tail_heal::FRONTIERS, "done")?;
     }
     crate::index_gen::gemma::configure_storage(conn)
 }

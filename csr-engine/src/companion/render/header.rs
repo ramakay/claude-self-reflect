@@ -263,6 +263,7 @@ pub(crate) fn counts_with(b: &BridgeSnapshot, api: Option<usize>, now: f64) -> C
         }
         match child.provider {
             Provider::Codex => n.codex += 1,
+            Provider::Pi => {}
             Provider::Agy => n.agy += 1,
             Provider::Claude => n.claude += 1,
         }

@@ -1413,7 +1413,7 @@ fn background_entry(ep: &crate::hooks::stop::Episode) -> Option<String> {
 /// this one, so it never stands beside it. An episode written before the tie
 /// was recorded shows all its receipts when they were the anchor's own, and
 /// none when they were not.
-fn anchor_completions(
+pub(crate) fn anchor_completions(
     ep: &crate::hooks::stop::Episode,
 ) -> Vec<crate::hooks::stop::CompletionReceipt> {
     match &ep.anchor_receipts {

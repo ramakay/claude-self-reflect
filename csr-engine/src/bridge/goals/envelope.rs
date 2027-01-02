@@ -80,8 +80,9 @@ impl Declaration {
         };
         let id = propose(tx, &item.room, &declaration)?;
         let visible: bool = tx.query_row(
-            "SELECT shared AND feedback!='rejected' FROM goals WHERE id=?",
-            [id],
+            "SELECT shared AND feedback!='rejected' AND lifecycle='active'
+             AND (expires_at IS NULL OR expires_at>?) FROM goals WHERE id=?",
+            params![crate::bridge::store::now_secs(), id],
             |r| r.get(0),
         )?;
         ensure!(visible, "the existing goal is private or rejected");
@@ -103,13 +104,16 @@ impl BridgeStore {
         now: f64,
     ) -> Result<Vec<Value>> {
         self.with_conn(|c| {
-            let mut q = c.prepare(
-                "SELECT id,scope,title,revision FROM goals WHERE room=?1 AND id>?3
+            let tx = c.transaction()?;
+            let selected = super::lifecycle::selected(&tx, room)?;
+            let mut q = tx.prepare(&format!(
+                "SELECT id,scope,title,revision FROM goals WHERE room=:room AND id>:after AND {}
                  AND shared=1 AND feedback='accepted' AND EXISTS (
-                   SELECT 1 FROM bridge_sessions WHERE session=?2 AND room=?1 AND left_at IS NULL
-                   AND (muted_until IS NULL OR muted_until<=?4)) ORDER BY id LIMIT 8",
-            )?;
-            let rows = q.query_map(params![room, sid, after, now], |r| {
+                   SELECT 1 FROM bridge_sessions WHERE session=:sid AND room=:room AND left_at IS NULL
+                   AND (muted_until IS NULL OR muted_until<=:now)) ORDER BY id LIMIT 8", super::lifecycle::ACTIVE_SCOPE
+            ))?;
+            let rows = q.query_map(rusqlite::named_params!{":room":room, ":sid":sid, ":after":after,
+                ":selected":selected, ":project":true, ":now":now}, |r| {
                 Ok(json!({
                     "id": r.get::<_, i64>(0)?,
                     "scope": r.get::<_, String>(1)?,
@@ -117,7 +121,10 @@ impl BridgeStore {
                     "revision": r.get::<_, i64>(3)?,
                 }))
             })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+            let result = rows.collect::<rusqlite::Result<_>>()?;
+            drop(q);
+            tx.commit()?;
+            Ok(result)
         })
     }
 }

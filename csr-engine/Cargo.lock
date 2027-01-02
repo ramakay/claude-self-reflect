@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "csr-engine"
-version = "10.1.6"
+version = "10.1.7"
 dependencies = [
  "ab_glyph",
  "anyhow",

@@ -1,9 +1,52 @@
 use super::{
     clear_addressed_signal, clear_enrolled_marker, replay, scope, touch_addressed_signal,
-    touch_enrolled_marker, BridgeStore, SessionRecord,
+    touch_enrolled_marker, BridgeStore, Origin, SessionRecord,
 };
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+
+/// Explicit join helper (`csr-engine companion bridge join`).
+pub fn explicit_join(
+    store: &BridgeStore,
+    room: &str,
+    origin: &Origin,
+    agent: Option<(u32, i64)>,
+    now: f64,
+) -> Result<()> {
+    explicit_join_with_mode(store, room, origin, agent, now, None)
+}
+
+pub(in crate::bridge) fn explicit_join_with_mode(
+    store: &BridgeStore,
+    room: &str,
+    origin: &Origin,
+    agent: Option<(u32, i64)>,
+    now: f64,
+    independent: Option<bool>,
+) -> Result<()> {
+    if origin.session.trim().is_empty() {
+        return Err(anyhow!("session id cannot be empty"));
+    }
+    let enrolled = store.upsert_session_with_binding(
+        &SessionRecord {
+            session: origin.session.clone(),
+            provider: origin.provider,
+            room: room.to_string(),
+            worktree: origin.worktree.clone(),
+            agent_pid: agent.map(|(pid, _)| pid),
+            agent_started_at: agent.map(|(_, started)| started),
+            last_seen: now,
+            muted_until: None,
+            left_at: None,
+        },
+        true,
+        false,
+        None,
+        independent,
+    )?;
+    anyhow::ensure!(enrolled, "The bridge could not enroll this session.");
+    Ok(())
+}
 
 pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(

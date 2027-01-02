@@ -134,6 +134,7 @@ pub(crate) enum SendOutcome {
 /// Status note for `s` / `r` popup send attempts, naming the active session's vendor.
 pub(crate) fn send_popup_note(provider: Provider, outcome: SendOutcome) -> (&'static str, bool) {
     match (provider, outcome) {
+        (Provider::Pi, _) => ("Use Pi’s native receiver.", false),
         (Provider::Claude, SendOutcome::NoPane) => ("No Claude pane to type into.", false),
         (Provider::Codex, SendOutcome::NoPane) => ("No Codex pane to type into.", false),
         (Provider::Agy, SendOutcome::NoPane) => ("No agy pane to type into.", false),
@@ -165,6 +166,7 @@ pub(crate) fn enter_in_label(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "enter in Claude Code",
         Provider::Codex => "enter in Codex",
+        Provider::Pi => "copy for Pi",
         Provider::Agy => "enter in agy",
     }
 }
@@ -272,6 +274,7 @@ pub(super) fn calm_rows(
         .filter(|r| match viewer {
             Provider::Claude => false,
             Provider::Codex => r.code == "CX",
+            Provider::Pi => false,
             Provider::Agy => r.code.starts_with("AGY-"),
         })
         .cloned()

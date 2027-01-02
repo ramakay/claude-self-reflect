@@ -177,6 +177,7 @@ impl Guard {
 
     pub(super) fn event(&mut self, provider: Provider, e: &Value) -> Option<Trip> {
         match provider {
+            Provider::Pi => None,
             Provider::Agy => self.agy(e),
             Provider::Codex => self.codex(e),
             Provider::Claude => None,

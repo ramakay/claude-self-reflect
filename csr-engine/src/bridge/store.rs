@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -481,12 +481,15 @@ impl BridgeStore {
         conn.busy_timeout(busy)?;
         enable_wal(&conn, busy)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        super::herdr_wake::migrate(&mut conn)?;
+        super::wake_wait::migrate(&conn)?;
         conn.execute_batch(turns::SCHEMA_SQL)?;
         conn.execute_batch(turn_tools::SCHEMA_SQL)?;
         conn.execute_batch(agents::SCHEMA_SQL)?;
         conn.execute_batch(presence::SCHEMA_SQL)?;
         conn.execute_batch(replay::SCHEMA)?;
         conn.execute_batch(super::goals::store::SCHEMA)?;
+        super::goals::lifecycle::migrate(&mut conn, folder)?;
         super::store_lead::ensure_table(&conn)?;
         super::pane_binding::ensure_table(&conn)?;
         super::runs::initialize(&conn)?;
@@ -681,7 +684,7 @@ impl BridgeStore {
         keep_for_wake: Option<&Path>,
     ) -> Result<PublishOutcome> {
         let now = req.observed_at;
-        self.publish_with_turn(req, keep_for_wake, None, false, now)
+        self.publish_with_turn(req, keep_for_wake, None, false, now, false)
     }
 
     pub(super) fn publish_at(
@@ -691,7 +694,7 @@ impl BridgeStore {
         turn_key: Option<&str>,
         now: f64,
     ) -> Result<PublishOutcome> {
-        self.publish_with_turn(req, keep_for_wake, turn_key, false, now)
+        self.publish_with_turn(req, keep_for_wake, turn_key, false, now, false)
     }
 
     pub fn publish_in_turn(
@@ -704,13 +707,14 @@ impl BridgeStore {
         self.publish_at(req, keep_for_wake, Some(turn_key), now)
     }
 
-    fn publish_with_turn(
+    pub(super) fn publish_with_turn(
         &self,
         req: PublishRequest,
         keep_for_wake: Option<&Path>,
         turn_key: Option<&str>,
         peer_reply: bool,
         now: f64,
+        wait_candidate: bool,
     ) -> Result<PublishOutcome> {
         if !peer_reply && req.kind == ItemKind::Turn && req.data["channel"] == "peer_reply" {
             bail!("peer replies must use the hook-observed reply channel");
@@ -780,6 +784,7 @@ impl BridgeStore {
                 observed_at: req.observed_at,
                 expires_at,
             };
+            causation::address_answer(&tx, &mut item)?;
             item.validate()?;
 
             // Reap dead PID-bound sessions in this room before fan-out so exited
@@ -815,6 +820,7 @@ impl BridgeStore {
 
             retention::insert_item(&tx, &item, depth)?;
             item.seq = tx.last_insert_rowid();
+            super::wake_wait::record_candidate(&tx, &item, wait_candidate)?;
             replay::record(&tx, &item, &recipients, fresh, now)?;
             if let Some(goal) = goal {
                 goal.project(&tx, &item)?;
@@ -1078,7 +1084,7 @@ impl BridgeStore {
 
             let mut filtered: Vec<BridgeItem> = all
                 .into_iter()
-                .filter(|item| delivery::manual_visible(conn, item, &sess))
+                .filter(|item| delivery::manual_visible(conn, item, &sess, now, options.opens_history()))
                 .filter(|item| {
                     if item.kind.is_stream_only() && !item.is_peer_reply() {
                         let explicit_self = item.origin.session == recipient
@@ -1099,6 +1105,10 @@ impl BridgeStore {
             // order. A history query without a cursor uses decay ranking.
             if options.opens_history() && options.since_seq.is_none() {
                 history::rank(conn, room, Some(recipient), &mut filtered, now)?;
+            }
+            if let Some(moved) = options.addressed_first {
+                let half = options.limit.clamp(1, 50) / 2;
+                moved.set(history::addressed_first(conn, recipient, &mut filtered, half)?);
             }
             filtered.truncate(options.limit.clamp(1, 50));
             delivery::render_lead_blockers_for_recipient(conn, recipient, &mut filtered)?;
@@ -1163,7 +1173,7 @@ impl BridgeStore {
             let Some(mut item) = load_item_by_id(conn, item_id)? else {
                 return Ok(None);
             };
-            if item.room != room || item.expires_at.is_some_and(|at| at <= now) || !delivery::manual_visible(conn, &item, &sess) {
+            if item.room != room || item.expires_at.is_some_and(|at| at <= now) || !delivery::manual_visible(conn, &item, &sess, now, true) {
                 return Ok(None);
             }
             if item.kind.is_stream_only() && !item.is_peer_reply() && item.origin.session != recipient {
@@ -1440,7 +1450,7 @@ fn collect_dead_pid_sessions(conn: &Connection, room: Option<&str>) -> Result<Ve
     Ok(dead)
 }
 
-fn mark_sessions_left_tx(tx: &Connection, sessions: &[String], now: f64) -> Result<()> {
+pub(super) fn mark_sessions_left_tx(tx: &Connection, sessions: &[String], now: f64) -> Result<()> {
     for session in sessions {
         tx.execute(
             "UPDATE bridge_sessions SET left_at = ?2, reaped = 1 WHERE session = ?1 AND left_at IS NULL",
@@ -1685,7 +1695,7 @@ fn has_pending_addressed_conn(conn: &Connection, recipient: &str, now: f64) -> R
     Ok(exists.is_some())
 }
 
-fn load_item_by_id(conn: &Connection, id: &str) -> Result<Option<BridgeItem>> {
+pub(super) fn load_item_by_id(conn: &Connection, id: &str) -> Result<Option<BridgeItem>> {
     conn.query_row(
         "SELECT seq, id, room, origin_session, origin_provider, kind,
                 summary, data, to_session, trust, chain, caused_by,
@@ -1906,48 +1916,8 @@ pub(super) fn ensure_enrolled_with_mode(
     )
 }
 
-/// Explicit join helper (`csr-engine companion bridge join`).
-pub fn explicit_join(
-    store: &BridgeStore,
-    room: &str,
-    origin: &Origin,
-    agent: Option<(u32, i64)>,
-    now: f64,
-) -> Result<()> {
-    explicit_join_with_mode(store, room, origin, agent, now, None)
-}
-
-pub(super) fn explicit_join_with_mode(
-    store: &BridgeStore,
-    room: &str,
-    origin: &Origin,
-    agent: Option<(u32, i64)>,
-    now: f64,
-    independent: Option<bool>,
-) -> Result<()> {
-    if origin.session.trim().is_empty() {
-        return Err(anyhow!("session id cannot be empty"));
-    }
-    let enrolled = store.upsert_session_with_binding(
-        &SessionRecord {
-            session: origin.session.clone(),
-            provider: origin.provider,
-            room: room.to_string(),
-            worktree: origin.worktree.clone(),
-            agent_pid: agent.map(|(pid, _)| pid),
-            agent_started_at: agent.map(|(_, started)| started),
-            last_seen: now,
-            muted_until: None,
-            left_at: None,
-        },
-        true,
-        false,
-        None,
-        independent,
-    )?;
-    anyhow::ensure!(enrolled, "The bridge could not enroll this session.");
-    Ok(())
-}
+pub use enrollment::explicit_join;
+pub(super) use enrollment::explicit_join_with_mode;
 
 #[path = "store_agents.rs"]
 mod agents;

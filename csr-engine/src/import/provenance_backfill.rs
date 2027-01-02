@@ -54,8 +54,8 @@ pub(super) fn backfill_due(
     let due = provenance_due::find(storage, reader, projects_dir, batch_size, now)?;
     let writes = reconstruct(storage, projects_dir, &due.rows, &mut stats);
     // Each slice is a transaction: other writers wait for one of them at most.
-    for slice in writes.chunks(WRITE_SLICE) {
-        stats.chunks_written += storage.replace_backfill_evidence_of_few(slice)?;
+    for (slice, expected) in writes.chunks(WRITE_SLICE).zip(due.rows.chunks(WRITE_SLICE)) {
+        stats.chunks_written += storage.replace_backfill_evidence_checked(slice, expected, true)?;
     }
     if !writes.is_empty() {
         report(&stats);
@@ -113,7 +113,8 @@ fn backfill_all(
             .map(|row| (row.conversation_id.clone(), row.id.clone()));
         let writes = reconstruct(storage, projects_dir, &rows, &mut stats);
         if !dry_run {
-            stats.chunks_written += storage.replace_backfill_evidence_batch(&writes)?;
+            stats.chunks_written +=
+                storage.replace_backfill_evidence_checked(&writes, &rows, false)?;
         }
         report(&stats);
     }

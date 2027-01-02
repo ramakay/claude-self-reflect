@@ -1,7 +1,6 @@
 use super::*;
 
 const TURN: &str = "active-codex-turn";
-const UNKNOWN: &str = "weekly quota unknown while another candidate has a known reading";
 const LOW: &str = "weekly quota 9.0% at or below 10.0% floor";
 
 fn codex_incumbent(room: &Room) -> Origin {
@@ -79,17 +78,17 @@ fn assert_preview_hold(room: &Room, at: f64, codex: &Origin) {
     let row = preview_row(&outcome, codex);
     assert_eq!(outcome["winner"], row["index"]);
     assert_eq!(outcome["ranked"][0], *row);
-    assert!(outcome["reason"].as_str().unwrap().contains("active turn"));
     assert!(outcome["reason"]
         .as_str()
         .unwrap()
         .contains("weekly quota unknown"));
-    assert_eq!(outcome["held_by_active_turn"], true);
+    assert_eq!(outcome["held_by_live_lead"], true);
     assert_eq!(outcome["held_by_min_term"], false);
     assert_eq!(row["rejected"], json!([]));
     assert!(row["scores"].is_null());
     assert!(row["quota_left_pct"].is_null());
-    assert!(preview(room, at, false).contains("held during active turn (weekly quota unknown)"));
+    assert!(preview(room, at, false)
+        .contains("held: a live lead keeps its seat (weekly quota unknown)"));
     let after = room.state();
     assert_eq!(after.term, before.term);
     assert_eq!(after.checked_at, before.checked_at);
@@ -100,7 +99,7 @@ fn assert_preview_hold(room: &Room, at: f64, codex: &Origin) {
 }
 
 #[test]
-fn t4_challenge_uses_valid_cached_codex_weekly_for_an_active_incumbent() {
+fn quota_gate_uses_valid_cached_codex_weekly_for_a_live_lead() {
     for (case, elapsed, sample, local_left, expected_left, rejection) in [
         ("missing", 901., None, None, None, None),
         ("min term", 899., None, None, None, None),
@@ -174,24 +173,19 @@ fn t4_challenge_uses_valid_cached_codex_weekly_for_an_active_incumbent() {
                 preview_row(&outcome, winner)["index"],
                 "{case}"
             );
+            if let Some(reason) = rejection {
+                assert_eq!(incumbent["rejected"], json!([reason]), "{case}");
+            }
         }
         room.tick(elapsed);
         let state = room.state();
         assert_eq!(state.checked_at, at, "{case}");
-        if let Some(reason) = rejection {
+        if rejection.is_some() {
             assert_eq!(state.lead, challenger, "{case}");
             let transfer = crate::bridge::store_lead::latest(&room.db, &room.key)
                 .unwrap()
                 .unwrap();
-            assert_eq!(transfer.how, "election", "{case}");
-            let ranked: Vec<election::Scored> =
-                serde_json::from_str(transfer.scores.as_deref().unwrap()).unwrap();
-            let incumbent = ranked
-                .iter()
-                .find(|entry| entry.session.as_deref() == Some(codex.session.as_str()))
-                .unwrap();
-            assert!(incumbent.incumbent, "{case}");
-            assert_eq!(incumbent.rejected, [reason], "{case}");
+            assert_eq!(transfer.how, "quota", "{case}");
         } else {
             assert_eq!(state.lead, codex, "{case}");
             assert_eq!(state.term, 31, "{case}");
@@ -203,7 +197,7 @@ fn t4_challenge_uses_valid_cached_codex_weekly_for_an_active_incumbent() {
 }
 
 #[test]
-fn t4_unknown_weekly_hands_off_without_an_open_turn_or_after_it_ends() {
+fn unknown_weekly_keeps_the_seat_without_an_open_turn_and_after_it_ends() {
     for active in [false, true] {
         let room = Room::new_at(1_800_000_000.);
         let codex = codex_incumbent(&room);
@@ -214,14 +208,12 @@ fn t4_unknown_weekly_hands_off_without_an_open_turn_or_after_it_ends() {
                 .begin_turn(&room.key, &codex, TURN, None, room.now)
                 .unwrap();
         } else {
-            // Keep the lead recently active without an open turn, so unknown weekly
-            // quota is its sole rejection rather than the separate idle filter.
             room.db
                 .touch_session(&codex.session, None, None, at - 1.)
                 .unwrap();
         }
-        let challenger = typing_peer(&room, Provider::Claude, at);
-        let handoff_at = if active {
+        let _challenger = typing_peer(&room, Provider::Claude, at);
+        let later = if active {
             assert_preview_hold(&room, at, &codex);
             room.tick(901.);
             assert_eq!(room.state().lead, codex);
@@ -232,19 +224,15 @@ fn t4_unknown_weekly_hands_off_without_an_open_turn_or_after_it_ends() {
         } else {
             at
         };
-        let outcome = preview_json(&room, handoff_at);
-        assert_eq!(
-            outcome["winner"],
-            preview_row(&outcome, &challenger)["index"]
-        );
-        assert_eq!(preview_row(&outcome, &codex)["rejected"], json!([UNKNOWN]));
-        room.tick(handoff_at - room.now);
-        assert_eq!(room.state().lead, challenger);
+        assert_preview_hold(&room, later, &codex);
+        room.tick(later - room.now);
+        assert_eq!(room.state().lead, codex);
+        assert_eq!(room.state().term, 31);
     }
 }
 
 #[test]
-fn t4_unknown_weekly_hold_survives_fresh_healthy_reading_until_turn_ends() {
+fn unknown_weekly_hold_survives_a_fresh_healthy_reading_and_the_end_of_the_turn() {
     let room = Room::new_at(1_800_000_000.);
     let codex = codex_incumbent(&room);
     let at = room.now + 901.;
@@ -252,7 +240,7 @@ fn t4_unknown_weekly_hold_survives_fresh_healthy_reading_until_turn_ends() {
     room.db
         .begin_turn(&room.key, &codex, TURN, None, room.now)
         .unwrap();
-    let challenger = typing_peer(&room, Provider::Claude, at);
+    let _challenger = typing_peer(&room, Provider::Claude, at);
     room.tick(901.);
     assert_eq!(room.state().lead, codex);
 
@@ -262,7 +250,7 @@ fn t4_unknown_weekly_hold_survives_fresh_healthy_reading_until_turn_ends() {
     let incumbent = preview_row(&outcome, &codex);
     assert_eq!(incumbent["quota_left_pct"], 21.);
     assert!(incumbent["scores"].is_object());
-    assert_eq!(outcome["held_by_active_turn"], true);
+    assert_eq!(outcome["held_by_live_lead"], true);
     assert_eq!(outcome["winner"], incumbent["index"]);
     room.tick(next - room.now);
     assert_eq!(room.state().lead, codex);
@@ -272,13 +260,10 @@ fn t4_unknown_weekly_hold_survives_fresh_healthy_reading_until_turn_ends() {
         .unwrap();
     let after = next + 61.;
     let outcome = preview_json(&room, after);
-    assert!(outcome.get("held_by_active_turn").is_none());
-    assert_eq!(
-        outcome["winner"],
-        preview_row(&outcome, &challenger)["index"]
-    );
+    assert_eq!(outcome["held_by_live_lead"], true);
+    assert_eq!(outcome["winner"], preview_row(&outcome, &codex)["index"]);
     room.tick(after - room.now);
-    assert_eq!(room.state().lead, challenger);
+    assert_eq!(room.state().lead, codex);
 }
 
 fn fable_challenger(room: &Room, at: f64) -> Origin {
@@ -295,7 +280,7 @@ fn fable_challenger(room: &Room, at: f64) -> Origin {
 }
 
 #[test]
-fn t4_term_47_superior_fable_waits_for_healthy_astra_turn_even_in_another_worktree() {
+fn superior_fable_does_not_replace_a_healthy_astra_lead_even_in_another_worktree() {
     for moved in [false, true] {
         let room = Room::new_at(1_800_000_000.);
         let codex = codex_incumbent(&room);
@@ -336,9 +321,9 @@ fn t4_term_47_superior_fable_waits_for_healthy_astra_turn_even_in_another_worktr
             rival["scores"]["total"].as_f64().unwrap()
                 > incumbent["scores"]["total"].as_f64().unwrap()
         );
-        assert_eq!(outcome["held_by_active_turn"], true);
+        assert_eq!(outcome["held_by_live_lead"], true);
         assert_eq!(outcome["winner"], incumbent["index"]);
-        assert!(preview(&room, at, false).contains("held during active turn"));
+        assert!(preview(&room, at, false).contains("held: a live lead keeps its seat"));
         room.tick(901.);
         assert_eq!(room.state().lead.session, codex.session);
 
@@ -347,19 +332,17 @@ fn t4_term_47_superior_fable_waits_for_healthy_astra_turn_even_in_another_worktr
             .unwrap();
         let after = at + 61.;
         let outcome = preview_json(&room, after);
-        assert!(outcome.get("held_by_active_turn").is_none());
-        assert_eq!(
-            outcome["winner"],
-            preview_row(&outcome, &challenger)["index"]
-        );
+        assert_eq!(outcome["held_by_live_lead"], true);
+        assert_eq!(outcome["winner"], preview_row(&outcome, &codex)["index"]);
         room.tick(after - room.now);
-        assert_eq!(room.state().lead, challenger);
+        assert_eq!(room.state().lead.session, codex.session);
+        assert_eq!(room.state().term, 31);
     }
 }
 
 #[test]
-fn t4_low_allowance_inside_configured_margin_never_gets_active_hold() {
-    for (local, how) in [(true, "quota"), (false, "election")] {
+fn a_weekly_allowance_inside_the_configured_margin_never_holds_the_seat() {
+    for local in [true, false] {
         let room = Room::new_at(1_800_000_000.);
         room.config("auto_handoff = true\nauto_handoff_margin_pct = 20.0\n");
         let codex = codex_incumbent(&room);
@@ -371,7 +354,7 @@ fn t4_low_allowance_inside_configured_margin_never_gets_active_hold() {
             .unwrap();
         let challenger = fable_challenger(&room, at);
         let outcome = preview_json(&room, at);
-        assert!(outcome.get("held_by_active_turn").is_none());
+        assert!(outcome.get("held_by_live_lead").is_none());
         assert_eq!(
             outcome["winner"],
             preview_row(&outcome, &challenger)["index"]
@@ -383,32 +366,21 @@ fn t4_low_allowance_inside_configured_margin_never_gets_active_hold() {
                 .unwrap()
                 .unwrap()
                 .how,
-            how
+            "quota"
         );
     }
 }
 
 #[test]
-fn t4_unknown_weekly_does_not_hide_low_five_hour_or_local_weekly() {
-    for (local_left, local_5h, how, rejected) in [
-        (
-            None,
-            Some(9.),
-            "election",
-            json!(["5h quota 9.0% under 10.0% floor", UNKNOWN]),
-        ),
-        (
-            Some(60.),
-            Some(9.),
-            "election",
-            json!(["5h quota 9.0% under 10.0% floor"]),
-        ),
-        (Some(9.), None, "quota", json!([LOW])),
+fn a_low_five_hour_window_keeps_the_seat_and_a_low_week_does_not() {
+    for (local_left, local_5h, rejected) in [
+        (None, Some(9.), None),
+        (Some(60.), Some(9.), None),
+        (Some(9.), None, Some(LOW)),
         (
             Some(10.),
             None,
-            "quota",
-            json!(["weekly quota 10.0% at or below 10.0% floor"]),
+            Some("weekly quota 10.0% at or below 10.0% floor"),
         ),
     ] {
         let room = Room::new_at(1_800_000_000.);
@@ -420,12 +392,20 @@ fn t4_unknown_weekly_does_not_hide_low_five_hour_or_local_weekly() {
             .unwrap();
         let challenger = typing_peer(&room, Provider::Claude, at);
         let outcome = preview_json(&room, at);
+        let Some(rejected) = rejected else {
+            assert_eq!(outcome["held_by_live_lead"], true);
+            assert_eq!(outcome["winner"], preview_row(&outcome, &codex)["index"]);
+            room.tick(901.);
+            assert_eq!(room.state().lead, codex);
+            assert_eq!(room.state().term, 31);
+            continue;
+        };
         assert_eq!(
             outcome["winner"],
             preview_row(&outcome, &challenger)["index"]
         );
-        assert!(outcome.get("held_by_active_turn").is_none());
-        assert_eq!(preview_row(&outcome, &codex)["rejected"], rejected);
+        assert!(outcome.get("held_by_live_lead").is_none());
+        assert_eq!(preview_row(&outcome, &codex)["rejected"], json!([rejected]));
         room.tick(901.);
         assert_eq!(room.state().lead, challenger);
         assert_eq!(
@@ -433,14 +413,14 @@ fn t4_unknown_weekly_does_not_hide_low_five_hour_or_local_weekly() {
                 .unwrap()
                 .unwrap()
                 .how,
-            how
+            "quota"
         );
     }
 }
 
 #[test]
-fn t4_unknown_weekly_requires_verified_process_identity() {
-    for identity in ["missing", "wrong start", "wrong pid"] {
+fn a_lead_whose_recorded_process_is_gone_is_not_held() {
+    for identity in ["wrong start", "wrong pid"] {
         let room = Room::new_at(1_800_000_000.);
         let codex = codex_incumbent(&room);
         let at = room.now + 901.;
@@ -449,29 +429,17 @@ fn t4_unknown_weekly_requires_verified_process_identity() {
             .begin_turn(&room.key, &codex, TURN, None, at - 1.)
             .unwrap();
         let challenger = typing_peer(&room, Provider::Claude, at);
-        if identity == "missing" {
-            room.db
-                .with_conn(|conn| {
-                    conn.execute(
-                        "UPDATE bridge_sessions SET agent_pid = NULL, agent_started_at = NULL WHERE session = ?1",
-                        [&codex.session],
-                    )?;
-                    Ok(())
-                })
-                .unwrap();
+        let process = scope::proc_info(std::process::id()).unwrap();
+        let (pid, start) = if identity == "wrong pid" {
+            (2_000_000_000, process.started_at_us)
         } else {
-            let process = scope::proc_info(std::process::id()).unwrap();
-            let (pid, start) = if identity == "wrong pid" {
-                (2_000_000_000, process.started_at_us)
-            } else {
-                (process.pid, process.started_at_us + 1)
-            };
-            room.db
-                .touch_session(&codex.session, Some(pid), Some(start), at)
-                .unwrap();
-        }
+            (process.pid, process.started_at_us + 1)
+        };
+        room.db
+            .touch_session(&codex.session, Some(pid), Some(start), at)
+            .unwrap();
         let outcome = preview_json(&room, at);
-        assert!(outcome.get("held_by_active_turn").is_none());
+        assert!(outcome.get("held_by_live_lead").is_none());
         assert_eq!(
             outcome["winner"],
             preview_row(&outcome, &challenger)["index"]
@@ -483,7 +451,7 @@ fn t4_unknown_weekly_requires_verified_process_identity() {
 }
 
 #[test]
-fn t4_preview_unknown_quota_with_disabled_challenge_and_with_no_known_peer() {
+fn preview_holds_the_lead_alone_with_a_peer_and_under_either_challenge_setting() {
     let room = Room::new_at(1_800_000_000.);
     let codex = codex_incumbent(&room);
     let at = room.now + 899.;
@@ -493,7 +461,7 @@ fn t4_preview_unknown_quota_with_disabled_challenge_and_with_no_known_peer() {
         .unwrap();
     let alone = preview_json(&room, at);
     assert_eq!(alone["winner"], preview_row(&alone, &codex)["index"]);
-    assert!(alone.get("held_by_active_turn").is_none());
+    assert_eq!(alone["held_by_live_lead"], true);
     assert!(preview_row(&alone, &codex)["quota_left_pct"].is_null());
     assert!(preview_row(&alone, &codex)["scores"].is_object());
 
@@ -501,10 +469,9 @@ fn t4_preview_unknown_quota_with_disabled_challenge_and_with_no_known_peer() {
     assert_preview_hold(&room, at, &codex);
     assert_preview_hold(&room, at + 1., &codex);
     readings(&room, at, 89., None, Some(60.), None);
-    let min_term = preview_json(&room, at);
-    assert_eq!(min_term["winner"], preview_row(&min_term, &codex)["index"]);
-    assert_eq!(min_term["held_by_min_term"], true);
-    assert!(min_term.get("held_by_active_turn").is_none());
+    let known = preview_json(&room, at);
+    assert_eq!(known["winner"], preview_row(&known, &codex)["index"]);
+    assert_eq!(known["held_by_live_lead"], true);
     readings(&room, at + 1., 89., None, None, None);
     fs::write(policy::path(&room.keep), "[election]\nchallenge = false\n").unwrap();
     assert_preview_hold(&room, at + 1., &codex);

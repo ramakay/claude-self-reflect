@@ -108,7 +108,7 @@ fn saved_turn_key(keep: &Path, sid: &str) -> Option<String> {
     (!key.is_empty()).then(|| key.to_owned())
 }
 
-fn session_id(input: &HookInput) -> Option<&str> {
+pub(super) fn session_id(input: &HookInput) -> Option<&str> {
     if input.subagent().is_some() {
         return None;
     }
@@ -592,6 +592,7 @@ pub fn deliver_on_prompt(db_path: &Path, input: &HookInput) -> bool {
 pub(crate) fn prompt_names<'a>(keep: &'a Path, input: &HookInput) -> super::team::NameLookup<'a> {
     let mut names = super::team::NameLookup::new(keep);
     if let Some(sid) = session_id(input) {
+        super::wake_wait::end(keep, sid);
         names.capture_prompt(sid, input.transcript_path.as_deref());
     }
     names
@@ -715,9 +716,12 @@ fn deliver_prompt(
                 &room,
                 &origin,
                 super::herdr_wake::Observation::Hook(Some(&turn_key)),
-                input.prompt.as_deref(),
+                input.prompt.as_deref().map(super::wake_wait::unwrap_prompt),
                 now,
             );
+            if !result.herdr_wake && super::wake_wait::is_rewake(input.prompt.as_deref()) {
+                return result;
+            }
             let prompt = if result.herdr_wake {
                 None
             } else {

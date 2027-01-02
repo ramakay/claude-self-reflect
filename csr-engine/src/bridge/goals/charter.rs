@@ -1,6 +1,5 @@
 use super::super::store::{propose, Proposal};
 use crate::bridge::{item::room_id, store::BridgeStore};
-use crate::companion::private;
 use crate::extraction::repo_root::git_place;
 use anyhow::{ensure, Context, Result};
 use rusqlite::TransactionBehavior;
@@ -15,12 +14,7 @@ pub const RETRIEVAL_CHECK: &str =
     "Default paraphrase recall at five exceeds the 10.1.5 control on the same dev bank";
 pub const SIZE_CHECK: &str = "Release arm64 binary is under 150000000 bytes";
 
-fn selection(keep: &Path, room: &str) -> PathBuf {
-    keep.join("goal-releases")
-        .join(blake3::hash(room.as_bytes()).to_hex().as_str())
-}
-
-fn valid_release(version: &str) -> bool {
+pub(crate) fn valid_release(version: &str) -> bool {
     version.len() <= 40
         && version.split('.').count() == 3
         && version
@@ -29,10 +23,9 @@ fn valid_release(version: &str) -> bool {
 }
 
 pub fn selected_scope(keep: &Path, room: &str) -> String {
-    fs::read_to_string(selection(keep, room))
-        .ok()
-        .filter(|v| valid_release(v))
-        .map_or_else(|| "project".into(), |v| format!("release-{v}"))
+    BridgeStore::open_read_only_for_hook(&crate::bridge::store::default_path(keep))
+        .and_then(|db| db.selected_goal_scope(room))
+        .unwrap_or_else(|_| "project".into())
 }
 
 /// Only the explicitly selected charter in this checkout or the verified main checkout.
@@ -107,7 +100,7 @@ fn pillars(text: &str) -> Vec<(String, String, &'static str)> {
 
 pub fn select(
     store: &BridgeStore,
-    keep: &Path,
+    _keep: &Path,
     room: &str,
     root: &Path,
     version: &str,
@@ -118,29 +111,28 @@ pub fn select(
     );
     let scope = format!("release-{version}");
     let relative = PathBuf::from(".plans").join(&scope).join("CHARTER.md");
-    if let Some(text) = read(room, root, &relative)? {
-        let rows = pillars(&text);
-        store.with_conn(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for (key, title, criterion) in &rows {
-                let alias = format!("charter:{key}");
-                let origin = format!("From the release charter · {} · {key}", relative.display());
-                let proposal = Proposal {
-                    scope: &scope,
-                    title,
-                    actor: "Charter",
-                    origin: &origin,
-                    alias: &alias,
-                    shared: false,
-                    candidate: true,
-                    criterion,
-                };
-                propose(&tx, room, &proposal)?;
-            }
-            tx.commit()?;
-            Ok(())
-        })?;
-    }
-    private::write_atomic(&selection(keep, room), version, keep)?;
-    Ok(())
+    let rows = read(room, root, &relative)?
+        .map(|text| pillars(&text))
+        .unwrap_or_default();
+    store.with_conn(|conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (key, title, criterion) in &rows {
+            let alias = format!("charter:{key}");
+            let origin = format!("From the release charter · {} · {key}", relative.display());
+            let proposal = Proposal {
+                scope: &scope,
+                title,
+                actor: "Charter",
+                origin: &origin,
+                alias: &alias,
+                shared: false,
+                candidate: true,
+                criterion,
+            };
+            propose(&tx, room, &proposal)?;
+        }
+        super::super::lifecycle::select(&tx, room, &scope)?;
+        tx.commit()?;
+        Ok(())
+    })
 }

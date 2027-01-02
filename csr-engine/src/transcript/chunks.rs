@@ -406,7 +406,7 @@ pub(crate) fn full_conversation_text(s: &RebuiltSession, budget_bytes: usize) ->
             } else {
                 String::new()
             },
-            xml_escape(&c.content)
+            xml_escape(&crate::redact::redact_secrets(&c.content))
         );
         let n = line.len();
         if used + n > budget_bytes {

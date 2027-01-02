@@ -5,6 +5,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 
 use crate::bridge::{item::Provider, scope, setup_agy};
+use crate::companion::{neon::native, paths::Paths};
 use crate::hooks::{self, install_codex};
 
 use super::{
@@ -206,6 +207,65 @@ fn engine_for_hooks() -> Result<std::path::PathBuf> {
         std::env::var_os("PATH").as_deref(),
         &executable,
     ))
+}
+
+pub(super) fn set_dreams_reader_hook(paths: &Paths, provider: Provider, on: bool) -> Result<()> {
+    let target = match provider {
+        Provider::Codex => HostMemoryTarget::Codex,
+        Provider::Pi => anyhow::bail!("Pi uses its own interactive extension"),
+        Provider::Agy => HostMemoryTarget::Agy,
+        Provider::Claude => unreachable!("Claude Code has its own Dreams option"),
+    };
+    target.set_reader(&paths.home, &engine_for_hooks()?, on)?;
+    Ok(())
+}
+
+/// `carried`: the answer is an old one that an upgrade carries over. It does not turn off an
+/// agent that the person has turned on by name.
+pub(super) fn apply_dreams_consent(
+    paths: &Paths,
+    granted: bool,
+    carried: bool,
+    update_reader: &mut dyn FnMut(Provider, bool) -> Result<()>,
+) -> Result<()> {
+    let mut failures = Vec::new();
+    for target in [HostMemoryTarget::Codex, HostMemoryTarget::Agy] {
+        let provider = target.provider();
+        if carried && !granted && native::turned_on(paths, provider) {
+            continue;
+        }
+        let retry = |on| {
+            format!(
+                "Run `csr-engine setup --what-if {} {}`",
+                provider.as_str(),
+                if on { "on" } else { "off" }
+            )
+        };
+        let setting = native::setup_consent(paths, provider, granted);
+        if let Err(error) = &setting {
+            failures.push(format!(
+                "{} setting: {error:#}. {}",
+                target.label(),
+                retry(granted)
+            ));
+        }
+        if !granted || setting.is_ok() {
+            let on = granted && native::enabled(paths, provider);
+            if let Err(error) = update_reader(provider, on) {
+                failures.push(format!(
+                    "{} reader hook: {error:#}. {}",
+                    target.label(),
+                    retry(on)
+                ));
+            }
+        }
+    }
+    anyhow::ensure!(
+        failures.is_empty(),
+        "could not set what-if questions: {}",
+        failures.join("; ")
+    );
+    Ok(())
 }
 
 fn install_selected_memory_hooks(targets: &[HostMemoryTarget]) -> Result<()> {

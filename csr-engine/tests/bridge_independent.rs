@@ -290,8 +290,12 @@ impl Room {
     }
 
     fn independent_prompt(&self, set_env: bool) {
-        // Native hooks can skip one prompt when the bounded enrollment lock is busy.
-        let brief_delivered = (0..3).any(|_| self.prompt(set_env).contains("Next: independent."));
+        // A native hook skips a prompt when the enrollment lock is busy, or when a loaded machine
+        // does not answer inside its time limit: the next prompt does it. Three prompts as before,
+        // and up to ten while nothing was saved yet.
+        let brief_delivered = (0..10)
+            .take_while(|turn| *turn < 3 || !self.independent(&self.relay.session))
+            .any(|_| self.prompt(set_env).contains("Next: independent."));
         assert!(
             self.independent(&self.relay.session),
             "independent mode was not persisted"
@@ -932,7 +936,8 @@ fn relay_prompts_keep_active_and_unattended_codex_incumbents() {
         room.poll(now + 20.);
         room.assert_still_leads(term, now + 20.);
 
-        // The same attending session can challenge again after it explicitly participates.
+        // The same attending session is a candidate again after it explicitly participates.
+        // It still does not replace a lead that stands.
         assert!(room
             .join(&room.relay.session, &["--participate"])
             .status
@@ -948,13 +953,11 @@ fn relay_prompts_keep_active_and_unattended_codex_incumbents() {
             relay_eligible,
             "participating Claude session was not eligible"
         );
-        if active {
-            let incumbent = &preview["ranked"][0];
-            assert_eq!(incumbent["session"], room.lead.session);
-            assert_eq!(preview["winner"], incumbent["index"]);
-            assert_eq!(preview["held_by_active_turn"], true);
-            assert!(incumbent["scores"].is_null());
-        }
+        let incumbent = &preview["ranked"][0];
+        assert_eq!(incumbent["session"], room.lead.session);
+        assert_eq!(preview["winner"], incumbent["index"]);
+        assert_eq!(preview["held_by_live_lead"], true);
+        assert!(incumbent["scores"].is_null());
         if term == 33 {
             let mut history = fs::OpenOptions::new()
                 .append(true)
@@ -979,22 +982,20 @@ fn relay_prompts_keep_active_and_unattended_codex_incumbents() {
             room.meter(now, now + 3_600.);
         }
         room.poll(now + 100.);
+        room.assert_still_leads(term, now + 100.);
         if active {
-            room.assert_still_leads(term, now + 100.);
             room.db
                 .finish_turn(&room.room, &room.lead, "active", None, now + 101.)
                 .unwrap();
-            let preview = room.election_preview();
-            let relay = preview["ranked"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|entry| entry["session"] == room.relay.session)
-                .unwrap();
-            assert_eq!(preview["winner"], relay["index"]);
-            assert!(preview.get("held_by_active_turn").is_none());
-            room.poll(now + 161.);
         }
+        room.poll(now + 161.);
+        room.assert_still_leads(term, now + 161.);
+
+        // Once the lead leaves the room, the participating session takes the seat.
+        room.db
+            .mark_session_left(&room.lead.session, now + 162.)
+            .unwrap();
+        room.poll(now + 222.);
         let state = room.lead_record();
         assert!(
             state["lead"]["session"].as_str() == Some(room.relay.session.as_str()),

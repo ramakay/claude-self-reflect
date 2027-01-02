@@ -323,6 +323,66 @@ fn state_denies(done: &Value) -> bool {
     })
 }
 
+/// Setup cannot write a plugin option directly. Apply its pending answer here, once.
+/// Remember whether setup changed an on row, so a later setup yes can restore that choice.
+async fn apply_dreams_answer(cx: &Ctx) -> Result<()> {
+    let key = crate::setup::consent::CARD_ANSWER_KEY;
+    let Some(mut answer) = cx.store.get(MACHINE, key)? else {
+        return Ok(());
+    };
+    if answer["from"] != "setup" || answer["applied"] != false {
+        return Ok(());
+    }
+    let Some(granted) = answer["value"].as_bool() else {
+        return Ok(());
+    };
+    // A failed config.list is not a reliable indication that the row is on.
+    let Ok(Value::Array(rows)) = cx.host.call("config.list", vec![]).await else {
+        return Ok(());
+    };
+    let current = Options::of(&rows).dreams;
+    if granted != current {
+        // config.set can reload the plugin while the call is in flight. Keep ownership before
+        // the write so the next start can recognize the Off it applied.
+        let claiming_off = !granted && answer["restore"] != true;
+        if claiming_off {
+            answer["restore"] = json!(true);
+            cx.store.set(MACHINE, key, &answer)?;
+        }
+        let row = config_row(&rows, "dreams");
+        let done = cx
+            .host
+            .call("config.set", vec![json!({"key":row,"value":granted})])
+            .await;
+        if !done.is_ok_and(|done| !state_denies(&done)) {
+            if claiming_off && cx.store.get(MACHINE, key)?.as_ref() == Some(&answer) {
+                answer["restore"] = json!(false);
+                cx.store.set(MACHINE, key, &answer)?;
+            }
+            return Ok(());
+        }
+    }
+    if cx.store.get(MACHINE, key)?.as_ref() == Some(&answer) {
+        let restore = !granted && (current || answer["restore"] == true);
+        answer["applied"] = json!(true);
+        answer["restore"] = json!(restore);
+        cx.store.set(MACHINE, key, &answer)?;
+    }
+    Ok(())
+}
+
+/// A config change after setup applied its answer belongs to the person now.
+fn forget_setup_restore(cx: &Ctx) -> Result<()> {
+    let key = crate::setup::consent::CARD_ANSWER_KEY;
+    if let Some(mut answer) = cx.store.get(MACHINE, key)? {
+        if answer["from"] == "setup" && answer["applied"] == true && answer["restore"] == true {
+            answer["restore"] = json!(false);
+            cx.store.set(MACHINE, key, &answer)?;
+        }
+    }
+    Ok(())
+}
+
 /// `/csr setup`: every step comes back. The answer the command gives.
 pub async fn command_setup(cx: &Ctx) -> Result<String> {
     change_view(cx, |_| {
@@ -350,6 +410,7 @@ fn choice_of(key: &str) -> Option<(&'static str, Choice)> {
 
 fn on_start() -> Handler {
     handler(|cx, e| async move {
+        let _ = apply_dreams_answer(&cx).await;
         if e["isInteractive"].as_bool() != Some(true) {
             return Ok(Reply::none());
         }
@@ -405,6 +466,25 @@ pub fn register(t: &mut Table) {
     t.on("edit", "setup_walk", on_edit());
     t.on("digit", "setup_walk", on_digit());
     t.on(PRESS, "setup_walk", on_press());
+    t.gate(
+        "config",
+        "setup_walk",
+        handler(|_, e| async move {
+            let dreams = e["key"]
+                .as_str()
+                .is_some_and(|key| state::is_row(key, "dreams"));
+            Ok(Reply {
+                left: dreams.then_some(json!(true)),
+                ..Reply::none()
+            })
+        }),
+        handler(|cx, done| async move {
+            if cx.left.is_some() && !state_denies(&done) {
+                let _ = forget_setup_restore(&cx);
+            }
+            Ok(Reply::none())
+        }),
+    );
 }
 
 #[cfg(test)]
@@ -417,6 +497,7 @@ mod tests {
             host::fake::World,
         },
     };
+    use crate::setup::consent::{record_dreams_answer, Basis};
 
     /// What a person who never chose has in force: dreams on (no row says otherwise), compaction at
     /// suggest.
@@ -688,7 +769,7 @@ mod tests {
     #[tokio::test]
     async fn a_dreams_answer_written_by_setup_is_not_asked_again() {
         let w = first_run("after-setup", false);
-        assert!(crate::setup::consent::record_dreams_answer(&w.fx.cx.store, true, 1).unwrap());
+        assert!(record_dreams_answer(&w.fx.cx.store, true, Basis::Asked, 1).unwrap());
         w.start(start()).await;
         assert_eq!(view_of(&w.fx.cx).unwrap().steps, ["autoCompact"]);
         assert_eq!(w.heading().await.as_deref(), Some("CSR setup 2/2"));
@@ -697,6 +778,92 @@ mod tests {
             None,
             "never shown, never counted"
         );
+    }
+
+    #[tokio::test]
+    async fn setup_decline_is_applied_once_and_a_refusal_still_stops_looks() {
+        for refused in [false, true] {
+            let w = first_run("s", refused);
+            record_dreams_answer(&w.fx.cx.store, false, Basis::Asked, 1).unwrap();
+            w.start(start()).await;
+            assert_eq!(
+                w.configured(),
+                [json!({"key":"csr-companion.dreams","value":false})]
+            );
+            assert_eq!(state::dreams_config_on(&w.fx.cx).await, !refused);
+            assert_eq!(
+                w.machine("setup:answer:dreams").unwrap()["applied"],
+                json!(!refused)
+            );
+            assert_eq!(
+                w.machine("setup:answer:dreams").unwrap()["restore"],
+                json!(!refused)
+            );
+            if !refused {
+                w.start(start()).await;
+                assert_eq!(w.configured().len(), 1);
+                assert!(state::dreams_config_on(&w.fx.cx).await, "a later on holds");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_yes_does_not_override_an_existing_config_off() {
+        let w = Walking {
+            fx: fixture_in(
+                world(json!([{"key":"csr-companion.dreams","value":false}]), false),
+                "s",
+            ),
+            table: table(),
+        };
+        let store = &w.fx.cx.store;
+        record_dreams_answer(store, false, Basis::Asked, 1).unwrap();
+        w.start(start()).await;
+        record_dreams_answer(store, true, Basis::Asked, 2).unwrap();
+        w.start(start()).await;
+        assert!(w.configured().is_empty());
+        assert!(!state::dreams_config_on(&w.fx.cx).await);
+    }
+
+    #[tokio::test]
+    async fn setup_yes_restores_the_switch_setup_turned_off() {
+        let w = first_run("s", false);
+        let store = &w.fx.cx.store;
+        record_dreams_answer(store, false, Basis::Asked, 1).unwrap();
+        w.start(start()).await;
+        assert_eq!(w.machine("setup:answer:dreams").unwrap()["restore"], true);
+        record_dreams_answer(store, true, Basis::Asked, 2).unwrap();
+        assert_eq!(w.machine("setup:answer:dreams").unwrap()["applied"], false);
+        assert_eq!(w.machine("setup:answer:dreams").unwrap()["value"], true);
+        // The next start sees the Off the first start wrote.
+        let row = w.machine("setup:answer:dreams").unwrap();
+        let next = Walking {
+            fx: fixture_in(
+                world(json!([{"key":"csr-companion.dreams","value":false}]), false),
+                "next",
+            ),
+            table: table(),
+        };
+        next.fx
+            .cx
+            .store
+            .set(MACHINE, "setup:answer:dreams", &row)
+            .unwrap();
+        next.start(start()).await;
+        assert_eq!(
+            next.configured(),
+            [json!({"key":"csr-companion.dreams","value":true})]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_manual_config_change_releases_setup_ownership() {
+        let w = first_run("s", false);
+        record_dreams_answer(&w.fx.cx.store, false, Basis::Asked, 1).unwrap();
+        w.start(start()).await;
+        forget_setup_restore(&w.fx.cx).unwrap();
+        record_dreams_answer(&w.fx.cx.store, true, Basis::Asked, 2).unwrap();
+        assert_ne!(w.machine("setup:answer:dreams").unwrap()["applied"], false);
     }
 
     // Not in the TypeScript's tests by name: the rest of what the module does.

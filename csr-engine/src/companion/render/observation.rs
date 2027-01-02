@@ -293,7 +293,7 @@ fn next_step(card: ObsCard, item: &Value, viewer: Provider) -> String {
                     "Press c to copy a skill draft, then save it as .claude/skills/<name>/SKILL.md."
                         .into()
                 }
-                Provider::Codex | Provider::Agy => {
+                Provider::Codex | Provider::Agy | Provider::Pi => {
                     "Press c to copy a skill draft, then save it as .agents/skills/<name>/SKILL.md."
                         .into()
                 }
@@ -302,7 +302,8 @@ fn next_step(card: ObsCard, item: &Value, viewer: Provider) -> String {
             "hook" => "Press c to copy a hook sketch, then add the hook to your settings.".into(),
             "CLAUDE.md rule" => match viewer {
                 Provider::Claude => "Press c to copy the rule, then paste it into CLAUDE.md.".into(),
-                Provider::Codex => "Press c to copy the rule, then paste it into AGENTS.md.".into(),
+                Provider::Pi => "Copy the rule into AGENTS.md.".into(),
+            Provider::Codex => "Press c to copy the rule, then paste it into AGENTS.md.".into(),
                 Provider::Agy => "Press c to copy the rule, then paste it into GEMINI.md.".into(),
             },
             _ => format!(
@@ -328,7 +329,8 @@ fn draft(item: &Value, explain: &str, viewer: Provider) -> String {
             let events = match viewer {
                 Provider::Claude => "PreToolUse, PostToolUse, UserPromptSubmit or Stop",
                 Provider::Codex => "SessionStart, UserPromptSubmit, PostToolUse, Stop or SessionEnd",
-                Provider::Agy => "PreInvocation, UserPromptSubmit, PostToolUse or Stop",
+                Provider::Pi => "Pi extension",
+            Provider::Agy => "PreInvocation, UserPromptSubmit, PostToolUse or Stop",
             };
             format!(
                 "# Hook idea: {line}\n# Seen: {evidence}\n# Why: {explain}\n# Event: {events} (pick one)\n# Command: <the script that does it>\n"
@@ -396,6 +398,7 @@ fn bridge_action_keys(provider: Provider) -> [(&'static str, &'static str); 2] {
     let send = match provider {
         Provider::Claude => "send to Claude",
         Provider::Codex => "send to Codex",
+        Provider::Pi => "copy for Pi",
         Provider::Agy => "send to agy",
     };
     [("s", send), ("x", "dismiss")]

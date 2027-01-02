@@ -188,6 +188,7 @@ impl Budget {
             return Ok(());
         }
         let group = match provider {
+            Provider::Pi => None,
             Provider::Agy => agy_group(model),
             Provider::Claude => Some("Claude"),
             Provider::Codex => Some("Codex"),

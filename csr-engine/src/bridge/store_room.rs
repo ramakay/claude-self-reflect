@@ -92,6 +92,26 @@ impl BridgeStore {
             .map(|(room, _)| room)
     }
 
+    /// Count active direct deliveries without changing delivery or session state.
+    pub(crate) fn pending_for_recipient(
+        &self,
+        room: &str,
+        recipient: &str,
+        now: f64,
+    ) -> Result<u64> {
+        self.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM bridge_inbox b
+                 JOIN bridge_items i ON i.id = b.item_id
+                 WHERE b.recipient = ?1 AND i.room = ?2 AND b.state = 'pending'
+                   AND i.expires_at > ?3",
+                params![recipient, room, now],
+                |row| row.get(0),
+            )?;
+            Ok(count.max(0) as u64)
+        })
+    }
+
     pub(crate) fn pane_room_snapshot(
         &self,
         room: &str,

@@ -936,6 +936,23 @@ fn bridge_sentinel_rejects_machine_generated_block() {
 }
 
 #[test]
+fn nested_host_memory_cuts_only_attributable_ranges() {
+    let text = format!("Current request: preserve the check.\n{HOST_MEMORY_SENTINEL}\nOld score +2.5\n{HOST_MEMORY_SENTINEL}\nPut the wine back.\n{HOST_MEMORY_END}\n{HOST_MEMORY_END}\nCurrent directive: pause the release.");
+    let cleaned = strip_host_memory(&text);
+    assert_eq!(
+        cleaned,
+        "Current request: preserve the check.\nCurrent directive: pause the release."
+    );
+    assert_eq!(extractable(&text).as_deref(), Some(cleaned.as_str()));
+    assert!(is_csr_emission(&text));
+    let literal = format!("Preserve the {HOST_MEMORY_SENTINEL} marker in the parser.");
+    assert_eq!(strip_host_memory(&literal), literal);
+    assert_eq!(extractable(&literal).as_deref(), Some(literal.as_str()));
+    let code = format!("```text\n{HOST_MEMORY_SENTINEL}\nexample\n{HOST_MEMORY_END}\n```");
+    assert_eq!(strip_host_memory(&code), code);
+}
+
+#[test]
 fn sentinel_survives_zero_width_noise() {
     let noisy: String = format!("preamble {RECAP_SENTINEL} tail")
         .chars()

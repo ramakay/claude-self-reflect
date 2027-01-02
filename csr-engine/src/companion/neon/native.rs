@@ -6,6 +6,7 @@ use crate::companion::{agy, paths, private};
 pub(super) fn lane(sid: &str) -> Option<Lane> {
     match paths::vendor_session(sid)?.0 {
         Provider::Codex => Some(Lane::CodexSol),
+        Provider::Pi => None,
         Provider::Agy => Some(Lane::Neon),
         Provider::Claude => None,
     }
@@ -15,10 +16,19 @@ pub(super) fn chosen(paths: &Paths, sid: &str) -> bool {
     lane(sid).is_some() && !super::selected(paths)
 }
 
-pub(crate) fn enabled(paths: &Paths, provider: Provider) -> bool {
-    let file = paths
+fn switch(paths: &Paths, provider: Provider) -> std::path::PathBuf {
+    paths
         .keep
-        .join(format!("what-if-{}.json", provider.as_str()));
+        .join(format!("what-if-{}.json", provider.as_str()))
+}
+
+/// On because someone turned it on, not by default: only then does the switch file say so.
+pub(crate) fn turned_on(paths: &Paths, provider: Provider) -> bool {
+    switch(paths, provider).is_file() && enabled(paths, provider)
+}
+
+pub(crate) fn enabled(paths: &Paths, provider: Provider) -> bool {
+    let file = switch(paths, provider);
     match std::fs::symlink_metadata(&file) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
         Ok(metadata) if metadata.is_file() => {
@@ -32,13 +42,50 @@ pub(crate) fn enabled(paths: &Paths, provider: Provider) -> bool {
 }
 
 pub(crate) fn set(paths: &Paths, provider: Provider, on: bool) -> std::io::Result<()> {
+    clear_setup_owner(paths, provider)?;
+    write_switch(paths, provider, on)
+}
+
+fn setup_owner(paths: &Paths, provider: Provider) -> std::path::PathBuf {
+    paths
+        .keep
+        .join(format!("what-if-{}-setup-off", provider.as_str()))
+}
+
+fn clear_setup_owner(paths: &Paths, provider: Provider) -> std::io::Result<()> {
+    private::ensure_dir(&paths.keep, &paths.keep)?;
+    match std::fs::remove_file(setup_owner(paths, provider)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn write_switch(paths: &Paths, provider: Provider, on: bool) -> std::io::Result<()> {
     private::write_atomic(
-        &paths
-            .keep
-            .join(format!("what-if-{}.json", provider.as_str())),
+        &switch(paths, provider),
         if on { "true" } else { "false" },
         &paths.keep,
     )
+}
+
+/// Restore a vendor switch on yes if setup was the reason it was turned off.
+pub(crate) fn setup_consent(
+    paths: &Paths,
+    provider: Provider,
+    granted: bool,
+) -> std::io::Result<()> {
+    if granted {
+        if setup_owner(paths, provider).try_exists()? {
+            write_switch(paths, provider, true)?;
+            clear_setup_owner(paths, provider)?;
+        }
+    } else {
+        if enabled(paths, provider) {
+            private::write_atomic(&setup_owner(paths, provider), "true", &paths.keep)?;
+        }
+        write_switch(paths, provider, false)?;
+    }
+    Ok(())
 }
 
 pub(super) fn authorized(paths: &Paths, sid: &str, reader: Lane) -> bool {
@@ -96,6 +143,14 @@ pub(crate) fn spawn_turn_end(provider: Provider, id: &str, cwd: &str) -> anyhow:
         return Ok(());
     }
     let mut command = Command::new(std::env::current_exe()?);
+    for key in [
+        "HERDR_PANE_ID",
+        "HERDR_SOCKET_PATH",
+        "HERDR_TAB_ID",
+        "HERDR_WORKSPACE_ID",
+    ] {
+        command.env_remove(key);
+    }
     command
         .args([
             "companion",
@@ -128,6 +183,24 @@ pub(crate) fn spawn_turn_end(provider: Provider, id: &str, cwd: &str) -> anyhow:
 #[cfg(test)]
 mod setting_tests {
     use super::*;
+
+    #[test]
+    fn setup_no_disables_both_and_yes_restores_only_setup_owned_switches() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::new(home.path().to_path_buf());
+        set(&paths, Provider::Agy, false).unwrap();
+        for provider in [Provider::Codex, Provider::Agy] {
+            setup_consent(&paths, provider, false).unwrap();
+            assert!(!enabled(&paths, provider));
+            setup_consent(&paths, provider, true).unwrap();
+        }
+        assert!(enabled(&paths, Provider::Codex));
+        assert!(!enabled(&paths, Provider::Agy));
+        setup_consent(&paths, Provider::Codex, false).unwrap();
+        set(&paths, Provider::Codex, false).unwrap();
+        setup_consent(&paths, Provider::Codex, true).unwrap();
+        assert!(!enabled(&paths, Provider::Codex));
+    }
 
     #[test]
     fn present_invalid_setting_is_off_but_missing_defaults_on() {

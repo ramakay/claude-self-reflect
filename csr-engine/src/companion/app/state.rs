@@ -145,6 +145,16 @@ pub async fn config_rows(cx: &Ctx) -> Vec<Value> {
     }
 }
 
+/// The setup decline still wins if the host could not apply it to /config.
+pub async fn dreams_config_on(cx: &Ctx) -> bool {
+    !crate::companion::dreams::setup_declined(&cx.store)
+        && Options::of(&config_rows(cx).await).dreams
+}
+
+pub async fn dreams_on(cx: &Ctx) -> bool {
+    !dreaming_switched_off(cx).await && dreams_config_on(cx).await
+}
+
 /// Whether `CSR_NO_DREAMING` is set (the daemon's rule: `1` or `true`, any case). It stops the
 /// looks as the `/config` Dreams row off does, and wins over a row that is on. Read through the
 /// host on every call, from this process's own environment: `env.get` is answered in place, with
@@ -160,7 +170,7 @@ pub async fn dreaming_switched_off(cx: &Ctx) -> bool {
 
 /// Whether `key` is this plugin's row `name`: `csr-companion.name`, or `csr-companion@<where>.name`
 /// for a plugin loaded from a folder.
-fn is_row(key: &str, name: &str) -> bool {
+pub(super) fn is_row(key: &str, name: &str) -> bool {
     let Some(rest) = key.strip_prefix("csr-companion") else {
         return false;
     };

@@ -519,6 +519,7 @@ pub fn provider_of(vendor: &str) -> &'static str {
     match Provider::parse(&vendor.to_ascii_lowercase()) {
         Some(Provider::Claude) => "claude",
         Some(Provider::Codex) => "codex",
+        Some(Provider::Pi) => "pi",
         Some(Provider::Agy) => "agy",
         None if vendor.eq_ignore_ascii_case("gemini") => "gemini",
         None => "",

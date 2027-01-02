@@ -56,8 +56,9 @@ static WHY_ITEM_LINE: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("why item regex")
 });
-static WHY_NOTE_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s+\[CSR text[^\n]*$").expect("why note regex"));
+static WHY_NOTE_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s+\[(?:CSR text|evolved\] |stale anchor\] )[^\n]*$").expect("why note regex")
+});
 static WHY_RECEIPT_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^receipt: scope=.*$").expect("why receipt regex"));
 /// What a `csr_why` line a chunk boundary cut short can still be recognised by.
@@ -68,8 +69,8 @@ const WHY_EMPTY: &str = "No evidence chain found.";
 
 /// Whether `text` is, whole, a `csr_why` result: its `WHY:` header, a blank
 /// line, then only the lines the emitter writes (`conv_` group headers,
-/// evidence items, `[CSR text]` notes, blank lines, the receipt) or the empty
-/// answer. A chunk boundary may have cut the last line short; a last line that
+/// evidence items, `[CSR text]` notes and code marks, blank lines, the receipt)
+/// or the empty answer. A chunk boundary may have cut the last line short; a last line that
 /// still opens like an emitter line is accepted.
 fn is_why_result(text: &str) -> bool {
     let mut lines = text.lines();
@@ -127,7 +128,12 @@ pub fn is_csr_tool_payload(text: &str) -> bool {
             return true;
         }
     }
-    is_why_result(text) || is_bare_csr_call(text)
+    is_why_result(text)
+        || is_bare_csr_call(text)
+        || (text.starts_with(crate::extraction::provenance::HOST_MEMORY_SENTINEL)
+            && crate::extraction::provenance::strip_host_memory(text)
+                .trim()
+                .is_empty())
 }
 
 // The only two notes the emitter may add under the results list.
@@ -494,6 +500,21 @@ mod tests {
         let cut = why_result("why did we drop Qdrant");
         let cut = &cut[..cut.find("  via=reflection").unwrap() + 12];
         assert!(is_csr_tool_payload(cut), "{cut}");
+    }
+
+    #[test]
+    fn a_csr_why_result_with_code_marks_is_still_a_payload() {
+        for mark in [
+            "[evolved] retry_call changed since this conversation (as of abc1234)",
+            "[stale anchor] old_fn no longer in current code (receipt deadbee)",
+        ] {
+            let result = why_result("why did we drop Qdrant").replace(
+                "Qdrant was dropped.\n",
+                &format!("Qdrant was dropped.\n    {mark}\n"),
+            );
+            assert!(result.contains(mark));
+            assert!(is_csr_tool_payload(&result), "{result}");
+        }
     }
 
     /// Codex finding 5, the two inputs: real analysis after the result.

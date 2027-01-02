@@ -519,8 +519,7 @@ pub fn check_to(keep: &Path, cwd: &Path, out: &mut impl std::io::Write) -> Resul
     )?;
     writeln!(
         out,
-        "lead_policy.election.challenge = {}    # {src}",
-        policy.election.challenge
+        "lead_policy.election.challenge = false    # not configurable: a live lead keeps its seat"
     )?;
     writeln!(
         out,

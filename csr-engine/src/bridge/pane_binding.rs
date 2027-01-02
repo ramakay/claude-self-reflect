@@ -9,7 +9,7 @@
 //! binder (on a new session's first turn, herdr usually reports `agent_session`
 //! only after turn start, so `stop` captures it).
 //!
-//! At wake time, `wake_addressed` matches ONLY: same socket, `pane_id`,
+//! On the herdr wake path, `wake_addressed` matches ONLY: same socket, `pane_id`,
 //! `terminal_id`, `agent_session` (including `source == "herdr:codex"` and
 //! `value == S`), idle and unfocused state, no second pane reporting S
 //! (`ambiguous_target`), a second read (`agent get`), and a fresh re-read of
@@ -20,7 +20,7 @@
 //! Known limits:
 //! - (a) Herdr's Codex hook reports the session id only when it runs with the
 //!   pane's environment; a Codex whose hooks run in a daemon without it is never
-//!   bound, so its wake is refused (fail closed).
+//!   bound, so its bound-pane wake is refused (fail closed).
 //! - (b) A new Codex session has no binding until herdr has reported its id,
 //!   usually by the end of its first turn.
 //! - (c) A Codex session running outside herdr (e.g. Warp, iTerm, Terminal) is
@@ -31,7 +31,7 @@
 //!
 //! If herdr itself ever reported a wrong session id on a pane, that pane would
 //! receive only the fixed pointer prompt (`CSR bridge item <id> is pending. Pull
-//! it by ID.`), with no item body and no tool grant.
+//! it by ID.` or `Pull it by ID and answer the sender.`), with no item body and no tool grant.
 
 use super::store::BridgeStore;
 use anyhow::Result;

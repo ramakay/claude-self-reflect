@@ -444,6 +444,29 @@ fn the_mirror_beats_chunks_and_the_jsonl_beats_both() {
 }
 
 #[test]
+fn a_kept_frame_is_scrubbed_again_on_read() {
+    let rig = Rig::new();
+    let key = format!("phx_{}", "K9m2N4p6".repeat(5));
+    let dir = crate::mirror::transcripts_dir(&rig.data_dir).join("-tmp-anukriti");
+    std::fs::create_dir_all(&dir).unwrap();
+    let body = serde_json::json!({"type":"user", "timestamp":"2026-08-10T10:00:00Z", "message":{"role":"user","content":format!("warehouse {key} dispatch")}});
+    let path = dir.join(format!("{CONV}.jsonl.zst"));
+    let frame = zstd::stream::encode_all(format!("{body}\n").as_bytes(), 3).unwrap();
+    std::fs::write(&path, &frame).unwrap();
+    for json in [false, true] {
+        for view in [ViewKind::Slice, ViewKind::Prompts] {
+            let output = rig.ask(CONV, view, None, json);
+            assert!(!output.contains(&key));
+            assert!(output.contains("[secret redacted: posthog_key]"));
+            if json {
+                serde_json::from_str::<serde_json::Value>(&output).unwrap();
+            }
+        }
+    }
+    assert_eq!(std::fs::read(path).unwrap(), frame);
+}
+
+#[test]
 fn get_full_conversation_returns_the_rebuilt_text_with_the_same_header() {
     let rig = Rig::new();
     rig.seed_chunks(CONV);

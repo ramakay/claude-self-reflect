@@ -167,6 +167,7 @@ impl BridgeStore {
             Some(key),
             true,
             now,
+            false,
         )
         .map(|out| out.created)
     }

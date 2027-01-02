@@ -61,7 +61,7 @@ Run `csr-engine companion bridge team` for the recipient's session id. Then ask 
 {
   "kind": "decision",
   "to": "RECIPIENT_SESSION_ID",
-  "summary": "Keep RefundJob at five retries. The provider returned HTTP 429 on every extra request. Does the worker enforce the limit after a restart? See session SOURCE_ID, turn 12."
+  "summary": "Keep the random wait in RefundJob. With a fixed wait, every refund retried in the same second. Does the worker still add it after a restart? See session SOURCE_ID, turn 12."
 }
 ```
 
@@ -71,16 +71,22 @@ Run `csr-engine companion bridge team` for the recipient's session id. Then ask 
 
 Your prompt hook shows a short summary with an id. Call `csr_bridge_pull` with that id for the whole note. Then call `csr_bridge_ack` with the id in `ids`.
 
+A pull with no id, cursor or filter shows your notes first. These are notes with your session ID in `to` that you have not acknowledged. They come newest first and take at most half of the page. The rest of the list follows. `csr-engine companion bridge pull` does the same.
+
 A note arrives like this:
 
 - **At your next prompt:** at most 2 notes, in at most 512 bytes.
 - **During a running turn:** a note addressed to you can arrive up to 3 times a turn. Claude Code gets it after an edit, write or shell command, Codex after a tool call, agy at its next model call.
-- **At the end of a turn:** an urgent note can hold a Claude Code turn open once.
+- **At the end of a turn:** Claude Code and Codex pick up a waiting addressed ask or task when automatic wakes are on. An urgent note can hold the turn open once.
 - **In a new session:** one brief about the room. Solo sessions, workers and subagents can be left out. `csr-engine companion bridge brief` prints it.
 
-Only notes from the last 24 hours are pushed.
+Ordinary hook pushes carry notes from the last 24 hours. A waiting ask or task can be picked up at Stop until it expires.
 
-**Wake an idle agent** only when you ask: add `"wake":true` to an addressed publish. It types a pointer into that agent's idle, unfocused herdr pane. Codex desktop has no terminal to wake. For agy, herdr's agy integration must report the session id.
+**Wake an idle agent.** An ask or task addressed to a live session can start a turn by itself, once per note and up to six automatic wakes per recipient per hour. A busy session receives the note through its usual hooks. Codex uses the session ID with `codex queue` when the thread is loaded in its app-server or its own process holds the thread's writer lock. An explicitly requested wake can queue behind a running turn in an own-process Codex session. Claude Code uses a Stop hook waiter in an interactive terminal, and its draft stays in place. Without a live waiter, Claude Code uses herdr. Older Codex versions and agy need herdr. An explicitly requested Codex wake can also use herdr when the app-server is unreachable and no live writer is found. For herdr, the pane must be idle, unfocused and have a verified empty prompt. For agy, herdr's agy integration must report the session ID.
+
+The wake sends only a pointer to the note. For a peer ask or task it asks the agent to answer the sender. It spends the recipient's quota. A Claude Code waiter must take the pointer within two seconds for the sender to see `submitted`. A Codex stopped with Esc stays idle when the server reports the interruption, and the note arrives with the next prompt. Use `"wake":true` to request a wake explicitly or `"wake":false` to skip it. Turn automatic wakes off with `csr-engine companion bridge wake off` or `CSR_BRIDGE_AUTO_WAKE=0`.
+
+An answer with `caused_by` pointing to a peer ask or task and no address goes to the asker.
 
 ## What can the recipient see?
 
@@ -126,7 +132,7 @@ A room has at most one lead. The lead sees new asks, answers and open work. To t
 
 Prompt input cannot establish that a person typed it. The latest apparent interactive prompt routes goals and replies but supplies no owner-window points. Typing does not move the lead.
 
-**When it hands over.** The seat is checked every 60 seconds. Automatic hand-off is on by default and needs the daemon. The lead moves when it is gone with work waiting, is no longer eligible, or its week falls within 5 points of the floor. It also moves when an offer is not picked up in 10 minutes. A better candidate can challenge after a 15-minute term, but does not interrupt a turn the lead is working on. A running agent keeps its seat if its attached pane closes or moves. A stopped herdr server needs confirmation on the next poll. To decide yourself, answer `n` at the handoff prompt, or set `auto_handoff = false` under `[defaults]` in `bridge.toml`.
+**When it hands over.** The seat is checked every 60 seconds. Automatic hand-off is on by default and needs the daemon. The lead moves when it is gone with work waiting, is no longer eligible, or its week falls within 5 points of the floor. Nothing else moves it: a live lead keeps its seat however quiet its window is, and no candidate replaces it on score. A running agent keeps its seat if its attached pane closes or moves. A stopped herdr server needs confirmation on the next poll. To decide yourself, answer `n` at the handoff prompt, or set `auto_handoff = false` under `[defaults]` in `bridge.toml`.
 
 ```bash
 csr-engine companion bridge lead elect            # preview, changes nothing

@@ -8,7 +8,6 @@
 //! `derived:<session>`, and a push in flight, under `claim:<session>`.
 
 use super::{
-    derive::charter::selected_scope,
     receipt::Status,
     store::{clean, Goal},
 };
@@ -97,14 +96,14 @@ struct Set {
     text: String,
     /// False for the line that withdraws an earlier list.
     listed: bool,
+    version: super::lifecycle::ScopeVersion,
+    expires_at: Option<f64>,
 }
 
 /// `None`: nothing the shared-goal line does not already say. `told` sessions hold an earlier
 /// list, so they hear about every change to it.
-fn current(keep: &Path, db: &BridgeStore, room: &str, told: bool) -> Result<Option<Set>> {
-    let selected = selected_scope(keep, room);
-    // The panel's order, without rejected goals.
-    let mut goals = db.goals(room, &selected, false)?;
+fn current(db: &BridgeStore, room: &str, told: bool, now: f64) -> Result<Option<Set>> {
+    let (selected, mut goals, version) = db.selected_goals(room, now)?;
     let shared = |g: &Goal| g.shared && g.feedback == "accepted";
     if !told && goals.iter().all(shared) {
         return Ok(None);
@@ -118,6 +117,8 @@ fn current(keep: &Path, db: &BridgeStore, room: &str, told: bool) -> Result<Opti
         return Ok(Some(Set {
             text: format!("Derived goals ({release}): none now. Disregard the earlier list."),
             listed: false,
+            version,
+            expires_at: None,
         }));
     }
     let mut text = if goals.iter().any(|g| g.feedback == "candidate") {
@@ -141,7 +142,16 @@ fn current(keep: &Path, db: &BridgeStore, room: &str, told: bool) -> Result<Opti
             truncate_utf8(&title, TITLE_BYTES)
         ));
     }
-    Ok(Some(Set { text, listed: true }))
+    let expires_at = goals
+        .iter()
+        .filter_map(|g| g.lifecycle.expires_at)
+        .min_by(f64::total_cmp);
+    Ok(Some(Set {
+        text,
+        listed: true,
+        version,
+        expires_at,
+    }))
 }
 
 fn lead_session(keep: &Path, room: &str) -> Option<String> {
@@ -214,10 +224,14 @@ fn claim_key(session: &str) -> String {
 }
 
 /// The set `session` has not been told, and its digest. The digest leaves the clock out.
-fn news(keep: &Path, db: &BridgeStore, room: &str, session: &str) -> Option<(Set, String)> {
+fn news(db: &BridgeStore, room: &str, session: &str, now: f64) -> Option<(Set, String)> {
     let told = read(db, room, &told_key(session)).ok()?;
-    let set = current(keep, db, room, !told.is_empty()).ok()??;
-    let digest = blake3::hash(set.text.as_bytes()).to_hex().to_string();
+    let set = current(db, room, !told.is_empty(), now).ok()??;
+    let digest = if set.listed {
+        blake3::hash(set.text.as_bytes()).to_hex().to_string()
+    } else {
+        "withdrawn".into()
+    };
     (digest != told).then_some((set, digest))
 }
 
@@ -227,9 +241,17 @@ pub(crate) struct Pending {
     room: String,
     key: String,
     digest: String,
+    version: super::lifecycle::ScopeVersion,
+    expires_at: Option<f64>,
 }
 
 impl Pending {
+    pub(crate) fn current(&self, db: &BridgeStore, now: f64) -> bool {
+        self.expires_at.is_none_or(|at| at > now)
+            && db
+                .goal_scope_version(&self.room)
+                .is_ok_and(|version| version == self.version)
+    }
     /// Call after the block was flushed.
     pub(crate) fn delivered(&self, db: &BridgeStore) {
         let _ = write(db, &self.room, &self.key, &self.digest);
@@ -260,7 +282,7 @@ pub(crate) fn pending(
     if brief::managed_run() && lead_session(keep, room).as_deref() != Some(&me.session) {
         return None;
     }
-    let (set, digest) = news(keep, db, room, &me.session)?;
+    let (set, digest) = news(db, room, &me.session, now)?;
     // Read the run records only when there is something to say.
     target(keep, db, room, &me.session, now)?;
     let claim = read(db, room, &claim_key(&me.session)).ok()?;
@@ -272,6 +294,8 @@ pub(crate) fn pending(
         room: room.to_owned(),
         key: told_key(&me.session),
         digest,
+        version: set.version,
+        expires_at: set.expires_at,
     })
 }
 
@@ -311,7 +335,7 @@ fn push_to(
         return Ok(());
     };
     // A withdrawal is not worth a paid turn; the hook tells it.
-    let Some((set, digest)) = news(keep, db, room, session).filter(|(set, _)| set.listed) else {
+    let Some((set, digest)) = news(db, room, session, now).filter(|(set, _)| set.listed) else {
         return Ok(());
     };
     // Taken before the item exists, so the woken pane's own hook does not say it twice.
@@ -333,6 +357,9 @@ fn send(
     herdr: &dyn Herdr,
     now: f64,
 ) -> Result<()> {
+    if db.goal_scope_version(room)? != set.version || set.expires_at.is_some_and(|at| at <= now) {
+        return Ok(());
+    }
     let headline = set.text.lines().next().unwrap_or_default();
     let sent = db.publish(
         PublishRequest {
@@ -344,7 +371,7 @@ fn send(
             },
             kind: ItemKind::ContextState,
             summary: truncate_utf8(headline, MAX_SUMMARY_BYTES).to_owned(),
-            data: serde_json::json!({ "derived_goals": true }),
+            data: serde_json::json!({ "derived_goals": true, "goal_scope_version":set.version, "goal_expires_at":set.expires_at }),
             to: Some(peer.session.clone()),
             // Plain text: the body sanitizer drops a `goal_block` whole. The pull that reads
             // it is a CSR tool payload, which the index already leaves out.
@@ -365,6 +392,7 @@ fn send(
     let told = told_key(&peer.session);
     // A hook may have told it between the first read and the claim.
     if read(db, room, &told)? != digest
+        && db.current_goal_item(&sent.item.id, store::now_secs())
         && pane_seat::wake_addressed(keep, db, &sent, herdr, now) == "submitted"
     {
         return write(db, room, &told, digest);

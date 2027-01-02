@@ -94,6 +94,15 @@ fn open(path: &Path, busy: Duration) -> Result<Connection> {
 
 /// One indexed read. Reserve the capture's lock-wait budget for the write.
 pub(crate) fn read_session_handle(keep: &Path, sid: &str) -> Result<Option<(i64, i64, String)>> {
+    read_existing(keep, sid, HANDLE_KEY)
+}
+
+/// Read an existing row without opening a writer or creating the database.
+pub(crate) fn read_existing<T: serde::de::DeserializeOwned>(
+    keep: &Path,
+    sid: &str,
+    key: &str,
+) -> Result<Option<T>> {
     if !keep.join("companion.db").try_exists()? {
         return Ok(None);
     }
@@ -106,7 +115,7 @@ pub(crate) fn read_session_handle(keep: &Path, sid: &str) -> Result<Option<(i64,
     let value: Option<String> = conn
         .query_row(
             "SELECT value FROM kv WHERE sid = ?1 AND key = ?2",
-            params![sid, HANDLE_KEY],
+            params![sid, key],
             |row| row.get(0),
         )
         .optional()?;
@@ -206,6 +215,19 @@ impl Store {
                 params![sid, key, text, now_ms()],
             )
             .map(drop)
+        })
+    }
+
+    /// Claim a previously unanswered setting without replacing a concurrent answer.
+    pub(crate) fn insert_if_missing(&self, sid: &str, key: &str, value: &Value) -> Result<bool> {
+        let text = serde_json::to_string(value)?;
+        self.with(|conn| {
+            conn.execute(
+                "INSERT INTO kv (sid, key, value, at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (sid, key) DO NOTHING",
+                params![sid, key, text, now_ms()],
+            )
+            .map(|changed| changed == 1)
         })
     }
 

@@ -434,7 +434,9 @@ fn components(
     } else {
         super::strip_private_tags(&super::extract_message_text_raw(message))
     };
-    let text_channel = if codex {
+    let text_channel = if assistant && super::recall_origin::is_recalled(message) {
+        super::recall_origin::CHANNEL
+    } else if codex {
         message
             .get("_csr_channel")
             .and_then(|v| v.as_str())

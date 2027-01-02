@@ -27,7 +27,7 @@ mod tests;
 
 use super::{
     setup_walk,
-    state::{config_row, config_rows, dreaming_switched_off, update, Options},
+    state::{config_row, config_rows, dreaming_switched_off, dreams_config_on, update},
 };
 use crate::companion::{
     relay::{
@@ -429,7 +429,7 @@ fn on_start_late(outside: Arc<dyn Outside>) -> Handler {
 }
 
 async fn dreams_on(cx: &Ctx) -> bool {
-    Options::of(&config_rows(cx).await).dreams
+    dreams_config_on(cx).await
 }
 
 async fn dreams_say(cx: &Ctx) -> String {

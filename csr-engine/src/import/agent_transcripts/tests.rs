@@ -841,6 +841,7 @@ fn a_long_agy_session_writes_only_the_rows_that_changed() {
 fn codex_snapshot_preserves_stringified_image_and_second_capture_is_a_noop() {
     use std::os::unix::fs::MetadataExt;
 
+    let _keep = crate::mirror_images::KeepImagesForTest::set(true);
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let projects = dir.join("projects");

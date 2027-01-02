@@ -877,8 +877,39 @@ fn blank_range_preserving_lines(bytes: &mut [u8], start: usize, end: usize) {
     }
 }
 
+/// `text` as this module may keep it: private spans and known kinds of secrets are out. Every quote,
+/// prior claim and carried message passes through here before it reaches the database.
+/// `CSR_NO_SECRET_SCRUB=1` keeps the secrets; private spans stay out either way.
+pub(crate) fn storable(text: &str) -> String {
+    let text = crate::import::strip_private_tags(text);
+    if crate::redact::scrub_disabled() {
+        return text;
+    }
+    crate::redact::redact_private(&crate::redact::scrub_inline(&text)).into_owned()
+}
+
+/// Blank every `<private>` span, to the end of the text when it never closes. A sentence cut from
+/// inside one carries no tag, so it must never become a quote.
+fn mask_private_spans(text: &str, masked: &mut [u8]) {
+    const OPEN: &str = "<private>";
+    const CLOSE: &str = "</private>";
+    // ASCII lowercase keeps every byte offset.
+    let lower = text.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(relative) = lower[cursor..].find(OPEN) {
+        let open = cursor + relative;
+        let body = open + OPEN.len();
+        let end = lower[body..]
+            .find(CLOSE)
+            .map_or(text.len(), |close| body + close + CLOSE.len());
+        blank_range_preserving_lines(masked, open, end);
+        cursor = end;
+    }
+}
+
 fn marker_scan_text(text: &str) -> String {
     let mut masked = text.as_bytes().to_vec();
+    mask_private_spans(text, &mut masked);
 
     let mut cursor = 0usize;
     while let Some(relative_open) = text[cursor..].find("```") {
@@ -1014,17 +1045,25 @@ fn mask_bulleted_lines(text: &str, masked: &mut [u8]) {
     }
 }
 
-/// `text` with the CSR-authored span of every pasted handoff draft blanked, byte for byte (the
-/// receipts index the raw text). A draft's summary is CSR's stored prose: a sentence in it that
-/// opens "No," or "Don't ..." is not the person's correction. What the person typed around the
-/// draft is untouched.
+/// Mask attributable generated spans byte for byte, so correction receipts
+/// still address the person's original transcript bytes.
 fn without_csr_drafts(text: &str) -> String {
+    use crate::import::contamination::ContaminationReason as R;
     let mut masked = text.as_bytes().to_vec();
-    if text.contains(crate::storage::handoff_marker::HANDOFF_MARKER_PREFIX) {
-        for hit in crate::import::contamination::detect(text) {
-            if hit.reason == crate::import::contamination::ContaminationReason::HandoffDraft {
-                blank_range_preserving_lines(&mut masked, hit.start_byte, hit.end_byte);
-            }
+    if crate::extraction::provenance::legacy_host_memory(text) {
+        blank_range_preserving_lines(&mut masked, 0, text.len());
+    }
+    for hit in crate::import::contamination::detect(text) {
+        if matches!(
+            hit.reason,
+            R::HandoffDraft
+                | R::HostMemory
+                | R::BridgeItem
+                | R::BridgeBrief
+                | R::Recap
+                | R::CompactReceipt
+        ) {
+            blank_range_preserving_lines(&mut masked, hit.start_byte, hit.end_byte);
         }
     }
     String::from_utf8(masked).expect("masking preserves UTF-8")
@@ -1087,6 +1126,12 @@ fn abandonment_lexicon_hash() -> String {
     blake3::hash(material.as_bytes()).to_hex().to_string()
 }
 
+/// `text` as the inside of a JSON string, the form [`IntentEvent::quote`] has.
+pub(crate) fn encoded_text(text: &str) -> Option<String> {
+    let json = serde_json::to_string(text).ok()?;
+    Some(json.get(1..json.len() - 1)?.to_string())
+}
+
 fn make_event(
     source: &SourceText,
     decoded_range: std::ops::Range<usize>,
@@ -1104,14 +1149,21 @@ fn make_event(
     let relative_end = decoded_boundary_to_raw(encoded, decoded_range.end - span.decoded_start)?;
     let relative_byte_start = span.raw_start.checked_add(relative_start)?;
     let relative_byte_end = span.raw_start.checked_add(relative_end)?;
-    let quote = context
+    let raw_quote = context
         .raw_transcript
-        .get(relative_byte_start..relative_byte_end)?
-        .to_string();
+        .get(relative_byte_start..relative_byte_end)?;
     let byte_start = context.byte_base.checked_add(relative_byte_start)?;
     let byte_end = context.byte_base.checked_add(relative_byte_end)?;
     let decoded_quote = source.decoded.get(decoded_range)?;
-    let (symbol, file) = target_fields(decoded_quote);
+    let kept = storable(decoded_quote);
+    // A quote is the raw, JSON-encoded slice. One that lost a secret no longer equals the bytes it
+    // points at, so every reader that checks it against the transcript treats it as unproven.
+    let quote = if kept == decoded_quote {
+        raw_quote.to_string()
+    } else {
+        encoded_text(&kept)?
+    };
+    let (symbol, file) = target_fields(&kept);
     Some(IntentEvent {
         session_id: context.session_id.to_string(),
         project: context.project.to_string(),
@@ -1121,7 +1173,8 @@ fn make_event(
         transcript_path: context.transcript_path.to_path_buf(),
         byte_start,
         byte_end,
-        prior_claim: truncate_chars(prior_claim, PRIOR_CLAIM_CHARS),
+        // Clean first: a cut can shorten a key until no pattern knows it.
+        prior_claim: truncate_chars(&storable(prior_claim), PRIOR_CLAIM_CHARS),
         symbol,
         file,
         classifier_hash: if kind == IntentEventKind::Abandoned {
@@ -1159,11 +1212,12 @@ fn classification_plan(
         if source.role != Role::User || source.is_injected {
             continue;
         }
-        if source.turn > min_turn_exclusive && is_classifiable_user(&source.decoded, &prior_user) {
-            texts.push(without_csr_drafts(&source.decoded));
+        let text = without_csr_drafts(&source.decoded);
+        if source.turn > min_turn_exclusive && is_classifiable_user(&text, &prior_user) {
+            texts.push(text.clone());
             turns.insert(source.turn);
         }
-        prior_user = source.decoded.clone();
+        prior_user = text;
     }
     (texts, turns)
 }
@@ -1372,7 +1426,8 @@ fn extract_from_sources(
                 if source.is_injected {
                     continue;
                 }
-                let text = &source.decoded;
+                let masked = without_csr_drafts(&source.decoded);
+                let text = &masked;
                 if classifiable_turns.contains(&source.turn) {
                     let evidence = classify(text, &prior_user);
                     let lexical = lexical_reaction_sentence(text);
@@ -1431,7 +1486,8 @@ fn extract_from_sources(
                 if source.is_injected {
                     continue;
                 }
-                let text = &source.decoded;
+                let masked = without_csr_drafts(&source.decoded);
+                let text = &masked;
                 if source.turn > context.min_turn_exclusive
                     && !crate::extraction::provenance::is_csr_emission(text)
                     && crate::extraction::provenance::extractable(text).is_some()
@@ -1462,7 +1518,8 @@ fn extract_from_sources(
             Role::System => {}
         }
     }
-    (events, prior_user, prior_assistant)
+    // The Stop hook saves both as the next run's context, so they leave here clean.
+    (events, storable(&prior_user), storable(&prior_assistant))
 }
 
 #[cfg(test)]

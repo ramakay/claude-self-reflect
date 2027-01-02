@@ -70,6 +70,7 @@ pub(super) fn quiet_summary(c: &Composition) -> String {
     let agent = match c.bridge.card.viewer() {
         crate::bridge::item::Provider::Claude => "Claude",
         crate::bridge::item::Provider::Codex => "Codex",
+        crate::bridge::item::Provider::Pi => "Pi",
         crate::bridge::item::Provider::Agy => "AGY",
     };
     let handed = if c.dream.handed == 0 {

@@ -574,6 +574,16 @@ impl Seat {
             NotStarted::Browser(_) => "neon-error:agy start",
         })?;
         let mut cmd = Command::new(&self.binary);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        for key in [
+            "HERDR_PANE_ID",
+            "HERDR_SOCKET_PATH",
+            "HERDR_TAB_ID",
+            "HERDR_WORKSPACE_ID",
+        ] {
+            cmd.env_remove(key);
+        }
         OTHER_LOGINS.iter().for_each(|key| {
             cmd.env_remove(key);
         });

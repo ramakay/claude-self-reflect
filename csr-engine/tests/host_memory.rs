@@ -644,6 +644,15 @@ fn host_recall_uses_typed_local_history_once_without_a_bridge_peer() {
             json!({})
         );
         assert_eq!(
+            run(
+                9,
+                0,
+                "CSR bridge item b1_0123456789abcdef is pending. Pull it by ID and answer the sender.",
+                &off
+            ),
+            json!({})
+        );
+        assert_eq!(
             run(7, 0, PROMPT, &[("CSR_DISABLE_RECURSIVE_HOOKS", "1")]),
             json!({})
         );
@@ -653,8 +662,8 @@ fn host_recall_uses_typed_local_history_once_without_a_bridge_peer() {
         );
         if provider == Provider::Agy {
             assert_eq!(run(5, 1, PROMPT, &off), json!({}));
-            assert_eq!(run(8, 0, PROMPT, &off), json!({}));
         }
+        assert_eq!(run(8, 0, PROMPT, &off), json!({}));
         assert!(!store::default_path(&fixture.data.join("csr-companion")).exists());
         let connection = rusqlite::Connection::open(&fixture.db).unwrap();
         let count: i64 = connection
@@ -884,7 +893,10 @@ fn host_startup_never_denies_history_it_could_not_place() {
         // An empty store is the one case where there is nothing for certain.
         let output = start("first-session");
         let recap = context(provider, "SessionStart", &output).expect("the note");
-        assert_eq!(recap, "[[CSR:HOST-MEMORY]]\nNo history yet.");
+        assert_eq!(
+            recap,
+            "[[CSR:HOST-MEMORY]]\nNo history yet.\n[[/CSR:HOST-MEMORY]]"
+        );
         fixture.episode("unknown-source", "memory-fixture", "amber", 15);
         let output = start("new-session");
         let recap = context(provider, "SessionStart", &output).expect("the manifest");

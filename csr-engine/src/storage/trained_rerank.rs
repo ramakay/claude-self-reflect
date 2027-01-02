@@ -306,7 +306,7 @@ fn write_reaction_label(conn: &rusqlite::Connection, label: &ReactionLabel) -> R
             label.runner_up_score,
             label.margin,
             label.pickup_similarity,
-            label.next_user_text,
+            crate::redact::redact_secrets(&label.next_user_text).as_ref(),
             i64::from(label.near_miss),
             label.classifier_hash,
             label.transcript_mtime,

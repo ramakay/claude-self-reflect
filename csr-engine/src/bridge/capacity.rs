@@ -239,6 +239,28 @@ pub fn read(cfg: Option<&Config>, keep: &Path, now: f64) -> Capacity {
     )
 }
 
+/// Read-only ages for the meter snapshot used by status surfaces. This intentionally reads only
+/// local cache files; it never invokes a provider, refreshes a quota, or opens a network client.
+pub(crate) fn cached_source_ages(keep: &Path, now: f64) -> serde_json::Value {
+    let age = |group: &str, window: &str| {
+        gates::local_reading(keep, group, window, MAX_AGE_SECS, now).map(|r| r.age)
+    };
+    let codex_age = crate::companion::forecast::last_of(
+        &keep.join(crate::companion::forecast::FILE),
+        crate::companion::vendor_meter::CODEX_KIND,
+    )
+    .map(|sample| (now - sample.at).max(0.0))
+    .filter(|age| *age <= MAX_AGE_SECS as f64);
+    serde_json::json!({
+        "claude_weekly_seconds": age("Claude", "weekly"),
+        "codex_weekly_seconds": codex_age,
+        "agy_claude_gpt_weekly_seconds": age(gates::AGY_CLAUDE_GPT, "weekly"),
+        "agy_gemini_weekly_seconds": age(gates::AGY_GEMINI, "weekly"),
+        "agy_gemini_five_hour_seconds": age(gates::AGY_GEMINI, "five_hour"),
+        "api_credit_seconds": null,
+    })
+}
+
 impl Capacity {
     fn gemini_windows(&self, compact: bool) -> String {
         let mut windows = Vec::new();

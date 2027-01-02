@@ -25,11 +25,18 @@ fn family(model: &str) -> Option<&'static str> {
     [
         "Orchestrator",
         "Neon",
+        "Carbon",
+        "Helium",
+        "Hydrogen",
+        "Argon",
         "Astra",
+        "Sol",
+        "Luna",
         "Opus",
         "Sonnet",
         "Haiku",
         "Fable",
+        "Flash",
     ]
     .into_iter()
     .find(|word| {
@@ -57,6 +64,7 @@ pub(crate) fn format_node_label(
 
 pub(crate) fn harness(provider: Provider) -> &'static str {
     match provider {
+        Provider::Pi => "Pi",
         Provider::Agy => "AGY",
         Provider::Codex => "Codex",
         Provider::Claude => "Claude Code",

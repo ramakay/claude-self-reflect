@@ -79,17 +79,9 @@ pub(super) async fn render_to(
     let event = input.source.as_deref().unwrap_or("startup");
 
     // Check for session continuity: was there a session in this project that ended recently?
-    let continued_session =
-        detect_continued_session(engine.storage(), project_name, &now).filter(|session| {
-            !input.host_memory
-                || (Some(session.conversation_id.as_str()) != input.session_id.as_deref()
-                    && !host_scope::verified(
-                        engine.storage(),
-                        cwd,
-                        std::slice::from_ref(&session.conversation_id),
-                    )
-                    .is_empty())
-        });
+    let continued_session = (!input.host_memory)
+        .then(|| detect_continued_session(engine.storage(), project_name, &now))
+        .flatten();
 
     // v9.5 episode-first continuity: stored episodes are the primary record.
     // The latest anchors the inline CONTINUUM (zero-retrieval resume for the
@@ -123,8 +115,15 @@ pub(super) async fn render_to(
             .iter()
             .map(|(ep, _)| ep.session_id.clone())
             .collect();
-        let local = host_scope::first_verified(engine.storage(), cwd, &ids, EPISODE_INDEX_MAX);
+        let local = host_scope::verified(engine.storage(), cwd, &ids);
         episodes.retain(|(ep, _)| local.contains(&ep.session_id));
+        super::super::episode_selection::collapse_receipted_copies(&mut episodes);
+        episodes.truncate(EPISODE_INDEX_MAX);
+        for (ep, _) in &mut episodes {
+            if event != "compact" || Some(ep.session_id.as_str()) != input.session_id.as_deref() {
+                super::super::episode_selection::historical_projection(engine.storage(), ep);
+            }
+        }
     }
     let tier0_session_id = episodes.first().map(|(ep, _)| ep.session_id.clone());
 
@@ -303,7 +302,9 @@ pub(super) async fn render_to(
         }
         // The block stays under its size cap (`start_budget`): the earlier threads give way
         // first, oldest first, then the `Open` block if it alone busts the cap.
-        if let Some(open) = open_block(input, engine.storage(), ep)
+        if let Some(open) = (!input.host_memory)
+            .then(|| open_block(input, engine.storage(), ep))
+            .flatten()
             .filter(|open| start_budget::fits_without_index(output.len() + open.len(), pointer))
         {
             output.push_str(&open);
@@ -395,9 +396,19 @@ pub(super) async fn render_to(
             // Past session stories contain user prompts with imperative language
             // ("fix this", "implement that") which agents misinterpret as new tasks.
             output.push_str(RECENT_SESSIONS_HEADER);
-            for (id, content, _tags, timestamp) in &project_stories {
+            for (id, content, tags, timestamp) in &project_stories {
                 let age = relative_time_label(timestamp, &now);
-                output.push_str(&format_past_session_story(&age, content));
+                if input.host_memory {
+                    if let Some(sid) = tags.iter().find_map(|tag| tag.strip_prefix("conv_")) {
+                        output.push_str(&format_past_session_line(
+                            &age,
+                            &format!("History: csr_reflect_on_past(\"conv_{sid}\")"),
+                            "",
+                        ));
+                    }
+                } else {
+                    output.push_str(&format_past_session_story(&age, content));
+                }
                 exposure_items.push(session_exposure_item(id, None, "story"));
             }
             output.push_str(DEEPER_CONTEXT_FOOTER);
@@ -453,6 +464,17 @@ pub(super) async fn render_to(
                 }
                 for session in &displayable {
                     let age = relative_time_label(&session.timestamp, &now);
+                    if input.host_memory {
+                        output.push_str(&format_past_session_line(
+                            &age,
+                            &format!(
+                                "History: csr_reflect_on_past(\"conv_{}\")",
+                                session.conversation_id
+                            ),
+                            "",
+                        ));
+                        continue;
+                    }
                     let title = session_title(session);
                     // session_title already uses enrichment, so only show enrichment_line
                     // if it adds different detail (e.g., file list when title is v3 summary)

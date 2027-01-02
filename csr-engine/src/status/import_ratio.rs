@@ -20,11 +20,14 @@ pub(super) fn transcripts_on_disk(projects_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// How many of `transcripts` have an `import_state` row (one primary-key lookup each).
+/// How many of `transcripts` have an `import_state` row (one primary-key lookup each). A row
+/// with an empty `file_mtime` is an import that began and has not ended.
 pub(super) fn imported_of(storage: &Storage, transcripts: &[PathBuf]) -> usize {
     storage
         .with_connection(|conn| {
-            let mut row = conn.prepare("SELECT 1 FROM import_state WHERE file_path = ?1")?;
+            let mut row = conn.prepare(
+                "SELECT 1 FROM import_state WHERE file_path = ?1 AND file_mtime IS NOT ''",
+            )?;
             let mut imported = 0usize;
             for path in transcripts {
                 if row.exists([path.to_string_lossy().as_ref()])? {

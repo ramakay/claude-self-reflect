@@ -5,7 +5,7 @@
 
 use super::instrument::Composition;
 use crate::companion::dream_score::{learn_line, reasons_line, Score};
-use crate::companion::string;
+use crate::companion::{dreams, string};
 use serde_json::Value;
 
 /// The learn score as page rows: a heading, then each reader's 7 and 30 days, each 30 days
@@ -38,7 +38,11 @@ pub(super) fn score_rows(score: &Value) -> Vec<String> {
 pub(super) fn page_lines(c: &Composition) -> Vec<String> {
     let mut rows = score_rows(&c.dream.score);
     rows.push(string(&c.dream.top["text"]).to_string());
-    rows.extend(c.dream.queue.iter().map(|d| string(&d["line"]).to_string()));
+    rows.extend(dreams::look_token_line(&c.dream.top));
+    for d in &c.dream.queue {
+        rows.push(string(&d["line"]).to_string());
+        rows.extend(dreams::look_token_line(d));
+    }
     rows
 }
 

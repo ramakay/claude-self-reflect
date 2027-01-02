@@ -91,7 +91,7 @@ pub(crate) fn parent_provenance_context(
         |row| row.get::<_, Option<i64>>(0),
     )?;
     Ok(crate::import::ParentContext {
-        floor: TrustTier::from_db(floor),
+        floor: TrustTier::from_db(floor).min(TrustTier::External), // no spawn receipt, no user authority
         event_id: None,
     })
 }
@@ -135,45 +135,18 @@ pub fn replace_chunk_evidence_batch(conn: &Connection, evidence: &[ChunkEvidence
     Ok(())
 }
 
-/// Backfill cannot race a forward importer into replacing real JSONL receipts.
-/// Equality is checked inside the transaction; unchanged retries issue no writes.
 pub fn replace_backfill_evidence_batch(
     conn: &Connection,
     evidence: &[ChunkEvidence],
     relink: impl FnOnce(&Connection) -> Result<usize>,
 ) -> Result<usize> {
-    if evidence.is_empty() {
-        return Ok(0);
-    }
-    let tx = super::sidechain_provenance::begin_immediate(conn)?;
-    let mut written = 0;
-    for row in evidence {
-        let (count, real): (usize, bool) = tx.query_row(
-            "SELECT COUNT(*), COALESCE(MAX(e.receipt_kind='jsonl'),0) FROM chunk_spans s JOIN provenance_events e USING(event_id) WHERE s.chunk_id=?1",
-            [&row.chunk_id], |r| Ok((r.get::<_, i64>(0)? as usize,r.get(1)?)))?;
-        if real {
-            continue;
-        }
-        let mut same = count == row.spans.len();
-        if same {
-            for (span, event) in row.spans.iter().zip(&row.events) {
-                same &= tx.query_row("SELECT EXISTS(SELECT 1 FROM chunk_spans s JOIN provenance_events e USING(event_id) WHERE s.chunk_id=?1 AND s.event_id=?2 AND s.start_char=?3 AND s.end_char=?4 AND s.content_hash=?5 AND e.receipt_kind=?6 AND e.receipt_ref IS ?7 AND e.observed_at=?8)",
-                    params![row.chunk_id,span.event_id,span.start_char as i64,span.end_char as i64,span.content_hash,event.receipt_kind,event.receipt_ref,event.observed_at], |r|r.get::<_,bool>(0))?;
-            }
-        }
-        if !same {
-            replace_chunk_evidence_inner(&tx, row)?;
-            written += 1;
-        }
-    }
-    if written > 0 {
-        relink(&tx)?;
-    }
-    tx.commit()?;
-    Ok(written)
+    super::artifact_provenance::replace_backfill_evidence_batch(conn, evidence, None, relink)
 }
 
-fn replace_chunk_evidence_inner(conn: &Connection, evidence: &ChunkEvidence) -> Result<()> {
+pub(super) fn replace_chunk_evidence_inner(
+    conn: &Connection,
+    evidence: &ChunkEvidence,
+) -> Result<()> {
     for event in &evidence.events {
         insert_provenance_event(conn, event)?;
     }
@@ -627,7 +600,7 @@ pub fn insert_chunk_with_source(
 /// Identifier postings for a chunk just written, in the caller's transaction.
 /// A connection without the table (a hand-built test schema) writes none; the
 /// table is derived data and `identifiers backfill` fills it in.
-fn write_chunk_postings(conn: &Connection, id: &str, content: &str) -> Result<()> {
+pub(crate) fn write_chunk_postings(conn: &Connection, id: &str, content: &str) -> Result<()> {
     let rowid: i64 =
         conn.query_row("SELECT rowid FROM chunks WHERE id = ?1", [id], |r| r.get(0))?;
     match crate::storage::identifier_postings::write_postings(conn, rowid, content) {
@@ -3917,7 +3890,10 @@ pub fn get_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
 pub fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-        [key, value],
+        [
+            key,
+            crate::secret_sweep::clean_meta_for_write(key, value).as_ref(),
+        ],
     )?;
     Ok(())
 }

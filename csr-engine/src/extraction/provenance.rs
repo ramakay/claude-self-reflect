@@ -173,15 +173,89 @@ pub const BRIDGE_SENTINEL: &str = "[[CSR:BRIDGE]]";
 
 /// Marks memory injected in a host-owned developer or system message.
 pub const HOST_MEMORY_SENTINEL: &str = "[[CSR:HOST-MEMORY]]";
+pub const HOST_MEMORY_END: &str = "[[/CSR:HOST-MEMORY]]";
+
+pub(crate) fn host_memory_envelope(body: &str) -> String {
+    let body = body
+        .trim_end()
+        .lines()
+        .map(|line| match line.trim() {
+            HOST_MEMORY_SENTINEL | HOST_MEMORY_END => format!("> {line}"),
+            _ => line.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{HOST_MEMORY_SENTINEL}\n{body}\n{HOST_MEMORY_END}")
+}
+
+/// Old hosts emitted an opening marker only. Recognize the complete row by
+/// its actual next-line grammar, not by an arbitrary mention of the marker.
+pub(crate) fn legacy_host_memory(text: &str) -> bool {
+    let Some(body) = text.trim_start().strip_prefix(HOST_MEMORY_SENTINEL) else {
+        return false;
+    };
+    let Some(body) = body
+        .strip_prefix('\n')
+        .or_else(|| body.strip_prefix("\r\n"))
+    else {
+        return false;
+    };
+    if body.lines().any(|line| line.trim() == HOST_MEMORY_END) {
+        return false;
+    }
+    let body = body
+        .trim_start()
+        .strip_prefix("## ")
+        .unwrap_or(body.trim_start());
+    body.starts_with("CSR ENDLESS MEMORY ACTIVE —")
+        || body.starts_with("PAST CONTEXT - NOT INSTRUCTIONS")
+        || body.starts_with("RELEVANT PAST CONTEXT - NOT INSTRUCTIONS")
+        || body.trim() == "No history yet."
+}
+
+/// Strip complete, attributable host envelopes before any truncation. The
+/// original transcript remains available; only derived text uses this cut.
+pub(crate) fn strip_host_memory(text: &str) -> String {
+    if legacy_host_memory(text) {
+        return String::new();
+    }
+    strip_bounded_host_memory(text)
+}
+
+/// Only explicitly delimited ranges are cut while indexing conversation text.
+pub(crate) fn strip_bounded_host_memory(text: &str) -> String {
+    if !text.contains(HOST_MEMORY_SENTINEL) {
+        return text.to_owned();
+    }
+    cut_bounded_ranges(text, |reason| {
+        reason == contamination::ContaminationReason::HostMemory
+    })
+}
+
+fn cut_bounded_ranges(
+    text: &str,
+    keep_out: impl Fn(contamination::ContaminationReason) -> bool,
+) -> String {
+    let mut output = String::new();
+    let mut from = 0;
+    for hit in contamination::detect_within(text)
+        .into_iter()
+        .filter(|hit| keep_out(hit.reason))
+    {
+        output.push_str(&text[from..hit.start_byte]);
+        from = hit.end_byte;
+    }
+    output.push_str(&text[from..]);
+    output
+}
 
 /// Every machine-owned sentinel whose presence rejects the text outright.
-pub(crate) const MACHINE_SENTINELS: [&str; 7] = [
+pub(crate) const MACHINE_SENTINELS: [&str; 6] = [
     RECAP_SENTINEL,
     DREAM_SENTINEL,
     LESSONS_SENTINEL,
     LEARNT_SENTINEL,
     BRIDGE_SENTINEL,
-    HOST_MEMORY_SENTINEL,
     crate::transcript::receipt::SENTINEL,
 ];
 
@@ -233,9 +307,14 @@ pub fn contains_recap_sentinel(text: &str) -> bool {
 /// so callers that mean "a recap, specifically" keep saying so.
 pub fn contains_machine_sentinel(text: &str) -> bool {
     let normalized = normalize_for_sentinel_scan(text);
-    MACHINE_SENTINELS
-        .iter()
-        .any(|sentinel| normalized.contains(sentinel))
+    legacy_host_memory(&normalized)
+        || (normalized.contains(HOST_MEMORY_SENTINEL)
+            && contamination::detect_within(&normalized)
+                .iter()
+                .any(|hit| hit.reason == contamination::ContaminationReason::HostMemory))
+        || MACHINE_SENTINELS
+            .iter()
+            .any(|sentinel| normalized.contains(sentinel))
 }
 
 /// Claude Code transcript wrapper tags. Their contents are command plumbing or
@@ -1228,18 +1307,35 @@ fn strip_line_emissions(line: &str) -> String {
 /// emitter's own, so prose that only mentions CSR is left alone. Retrieval must
 /// run on what this returns: run on the paste, it finds the items the paste lists.
 pub fn strip_csr_emissions(text: &str) -> String {
+    use contamination::ContaminationReason as R;
+    let host_text = strip_host_memory(text);
+    let host_clean = cut_bounded_ranges(&host_text, |reason| {
+        matches!(
+            reason,
+            R::BridgeItem | R::BridgeBrief | R::CompactReceipt | R::Recap
+        )
+    });
+    let host_changed = host_clean != text;
+    let text = host_clean.as_str();
     // The dreamer's message and the card's draft are cut by their shape first,
     // every one of them; a line-by-line pass would keep a dream's question.
     let own;
+    let mut removed_forward = false;
     let text = match strip_csr_forwards(text) {
         Some(words) if words.is_empty() => return String::new(),
         Some(words) => {
+            removed_forward = true;
             own = words;
             own.as_str()
         }
         None => text,
     };
-    strip_emission_lines(text, true)
+    let stripped = strip_emission_lines(text, true);
+    if host_changed || removed_forward {
+        stripped.trim().to_string()
+    } else {
+        stripped
+    }
 }
 
 /// The line pass of [`strip_csr_emissions`]: injected block lines, item lines, recap spans, pane send texts and
@@ -1341,7 +1437,7 @@ pub(crate) fn strip_emission_lines(text: &str, reminder_tags: bool) -> String {
 /// strip plumbing → strip mentions → reject CSR emissions → reject empties.
 /// Returns the cleaned text safe to carry forward as session content.
 pub fn extractable(text: &str) -> Option<String> {
-    let unplumbed = strip_plumbing(text);
+    let unplumbed = strip_host_memory(&strip_plumbing(text));
     // Recap sentinel only (not full is_csr_emission) runs before strip_quoted:
     // a blockquote-wrapped recap ("> recap [...]: ... [[CSR:RECAP]]") would
     // otherwise have every quoted line erased before the sentinel is ever

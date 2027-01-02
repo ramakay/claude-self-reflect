@@ -162,6 +162,7 @@ impl R12Room {
                         Provider::Claude => "Claude Code",
                         Provider::Codex => "Codex",
                         Provider::Agy => "AGY",
+                        Provider::Pi => "Pi",
                     },
                     "model": model,
                     "role": "lead",

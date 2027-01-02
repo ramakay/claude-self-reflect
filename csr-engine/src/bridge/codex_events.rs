@@ -367,6 +367,10 @@ impl<'a> Room<'a> {
                     .finish_turn(self.room, self.origin, turn, None, at)?;
                 return Ok(usize::from(created));
             }
+            Some("turn_aborted") => {
+                self.store
+                    .finish_turn(self.room, self.origin, turn, None, at)?;
+            }
             Some("item_completed") => {
                 let at = payload["completed_at_ms"]
                     .as_f64()

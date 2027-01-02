@@ -3,6 +3,7 @@ use crate::mcp::multiquery::{interleave, Hints};
 
 #[path = "tools_parts.rs"]
 mod parts;
+pub(crate) use parts::cli_hits;
 pub(in crate::mcp) use parts::more_from_parts;
 
 struct Prepared {

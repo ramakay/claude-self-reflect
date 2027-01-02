@@ -37,6 +37,7 @@ impl Herdr for Herd {
             "pane_id":"w1:p1","terminal_id":"term1",
             "agent_session":{"agent":"claude","source":"herdr:claude","kind":"id","value":SESSION}});
         let result = match args {
+            ["agent", "read", ..] => return Some(crate::bridge::pane_seat::EMPTY_PROMPT.into()),
             ["agent", "list"] => json!({"agents":[agent],"type":"agent_list"}),
             ["agent", "get", _] => json!({"agent":agent,"type":"agent_info"}),
             ["agent", "prompt", _, text] => {
@@ -148,9 +149,12 @@ impl Desk {
     fn told(&self) -> String {
         let prompts = self.herd.prompts.lock().unwrap();
         // Herdr is handed a pointer, never the goals themselves.
-        let pointer = prompts.last().unwrap().strip_prefix("CSR bridge item ");
-        let id = pointer.and_then(|p| p.strip_suffix(" is pending. Pull it by ID."));
-        let id = id.expect("a pointer and nothing else");
+        let pointer = prompts.last().unwrap();
+        let id = crate::bridge::herdr_wake::wake_id(pointer).expect("a pointer and nothing else");
+        assert_eq!(
+            pointer,
+            &format!("CSR bridge item {id} is pending. Pull it by ID.")
+        );
         let item = self
             .db
             .pull_item(SESSION, &self.room, id, 0, store::now_secs());

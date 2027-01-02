@@ -68,6 +68,10 @@ pub(crate) fn length(policy: &Policy, provider: Provider, class: CacheClass) -> 
                 "default: no published TTL"
             },
         },
+        Provider::Pi => Lease {
+            secs: 0.0,
+            source: "Pi receiver only",
+        },
         Provider::Agy => Lease {
             secs: policy.lease.agy as f64,
             source: if policy.lease.agy != LeasePolicy::DEFAULT_AGY {

@@ -1937,13 +1937,18 @@ where
             turn_in_flight = true;
         }
 
-        // Extract tool_use information
+        // A reply reporting recalled evidence does not become a new finding.
         if msg_type == "assistant" {
+            let recalled = crate::import::recall_origin::is_recalled(val);
+            if recalled {
+                completed.clear();
+                closing_text.clear();
+            }
             if let Some(content) = val.get("message").and_then(|m| m.get("content")) {
                 if let Some(arr) = content.as_array() {
                     for block in arr {
                         let block_type = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        let reply = block.get("text").and_then(|v| v.as_str());
+                        let reply = block["text"].as_str().filter(|_| !recalled);
                         if let (false, "text", Some(task), Some(reply)) =
                             (sidechain, block_type, segments.last_mut(), reply)
                         {
@@ -2045,11 +2050,7 @@ where
                             }
                         }
 
-                        // Track last assistant text for `completed`. Provenance
-                        // filtering strips quoted/mentioned text first, so an
-                        // assistant message quoting CSR's own injected blocks
-                        // contributes only its genuine prose (or nothing).
-                        if block_type == "text" {
+                        if block_type == "text" && !recalled {
                             if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
                                 let cleaned = crate::extraction::provenance::extractable(text);
                                 if let Some(cleaned) = cleaned {
@@ -2063,8 +2064,7 @@ where
                         }
                     }
                 }
-                // Also handle plain string content
-                if let Some(text) = content.as_str() {
+                if let Some(text) = content.as_str().filter(|_| !recalled) {
                     let cleaned = crate::extraction::provenance::extractable(text);
                     if let Some(cleaned) = cleaned {
                         completed = cut_whole(&cleaned, 300).to_string();

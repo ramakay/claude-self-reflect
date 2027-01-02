@@ -776,7 +776,14 @@ pub(super) fn view_with_lookup(
             .collect(),
         tasks_older_hidden: open_tasks.older_hidden,
         asks: owner_asks(db, room, &workers, MAX_ASKS)?,
-        shared_goal,
+        shared_goal: super::goal_consumers::brief_line(
+            keep,
+            db,
+            room,
+            &me.session,
+            me.provider,
+            now,
+        ),
         team,
         claude_models: super::capacity::read(None, keep, now).words(),
     }))
@@ -960,7 +967,8 @@ fn deliver_without_helper_hint(
     }
     let briefed = db.briefed(&me.session);
     if managed_run() || matches!(briefed, Ok(true)) {
-        let goals = super::goals::delivery::pending(keep, db, room, me, now);
+        let goals = super::goals::delivery::pending(keep, db, room, me, now)
+            .filter(|goals| goals.current(db, now.max(store::now_secs())));
         let mut appended = false;
         let changed = super::goal_consumers::deliver_change(keep, db, room, me, now, |s| {
             write.take().is_some_and(|w| match &goals {
@@ -994,8 +1002,10 @@ fn deliver_without_helper_hint(
     };
     // A solo owner window gets no brief and still gets its goals. Goals that do not fit beside
     // the brief stay pending and go with the next prompt.
-    let goals = super::goals::delivery::pending(keep, db, room, me, now)
-        .filter(|goals| goals.fits_beside(brief.as_deref(), me.provider));
+    let goals = super::goals::delivery::pending(keep, db, room, me, now).filter(|goals| {
+        goals.fits_beside(brief.as_deref(), me.provider)
+            && goals.current(db, now.max(store::now_secs()))
+    });
     let block = match (&brief, &goals) {
         (Some(brief), Some(goals)) => format!("{brief}\n{}", goals.block),
         (Some(brief), None) => brief.clone(),

@@ -220,9 +220,18 @@ fn last_chars(s: &str, n: usize) -> String {
 /// whitespace-squashed assistant message, turn = first 1200 chars; home paths scrubbed.
 pub fn build_state(prev: &str, tail: &str, turn: &str) -> PairState {
     PairState {
-        previous_human_request: scrub(&first_chars(&squash_ws(prev), PREV_CHARS)),
-        assistant_last_message_tail: scrub(&last_chars(&squash_ws(tail), TAIL_CHARS)),
-        human_next_turn: scrub(&first_chars(turn, TURN_CHARS)),
+        previous_human_request: scrub(&first_chars(
+            &squash_ws(&crate::redact::redact_secrets(prev)),
+            PREV_CHARS,
+        )),
+        assistant_last_message_tail: scrub(&last_chars(
+            &squash_ws(&crate::redact::redact_secrets(tail)),
+            TAIL_CHARS,
+        )),
+        human_next_turn: scrub(&first_chars(
+            &crate::redact::redact_secrets(turn),
+            TURN_CHARS,
+        )),
     }
 }
 

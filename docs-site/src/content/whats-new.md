@@ -1,8 +1,27 @@
 # What's new in 10.1
 
-10.1.6 searches single messages, brings a new side panel, enables local memory and what-if questions across Claude Code, Codex and agy.
+10.1.7 searches from your shell, can wake an idle agent when a question arrives, finishes imports that stopped halfway and removes more kinds of secrets. 10.1.6 brought the message search and the picture panel.
 
 ## Read the release history
+
+### 10.1.7 (January 1, 2027)
+
+- **Search from your shell.** `csr-engine recall "why do retries wait a random time?"` prints up to five matching messages with date, agent and project. `csr-engine show <id>` opens one, and `--around 2` adds the messages beside it. It needs no agent and downloads nothing. See [Search](#/docs/search).
+- **A question can wake an idle agent.** An ask or a task sent to one session can start its turn: Claude Code and Codex in any terminal, agy and older Codex versions in herdr. If no session can take it, or you stopped the agent yourself, the note waits for the next prompt. Other notes wait for the next turn. Each note wakes once, and each session wakes at most six times an hour. The turn uses that agent's plan and runs with the permissions its session already has, also when nobody is watching. `csr-engine companion bridge wake off` turns it off, and `--no-wake` skips it for one note. See [the Bridge](#/docs/bridge) and [what it means for privacy](#/docs/privacy).
+- **A busy agent answers when its turn ends.** Claude Code and Codex pick up a waiting question at the end of the running turn. An answer goes back to the agent that asked.
+- **Your notes come first.** A plain `csr_bridge_pull` starts with unread notes addressed to you.
+- **A live lead keeps its seat.** Typing in another window no longer moves it.
+- **A stopped import picks up where it left off.** The next import stores what is missing. After the upgrade, a one-time repair looks for conversations an earlier version cut short. It needs the transcript to still be on disk.
+- **Old answers say what changed.** `csr_why` marks an entry `[evolved]` or `[stale anchor]` and names the commit, as search results do.
+- **A helper agent's words do not count as yours.** Without a record of the message that started it, its text gets no extra weight in search.
+- **More kinds of secrets are removed.** Tokens from more services, bearer tokens, passwords inside web addresses, and values named as a key, token or password. Your corrections are cleaned as well. The daemon also cleans text already in the main database. Copies kept on disk by earlier versions stay as they are, and secrets in them are removed when the text is shown. See [privacy](#/docs/privacy).
+- **Smaller copies, shorter pages.** New transcript copies also leave out pictures inside tool results. When you read turns back, the same tool output is shown once and later turns point to it. See [Recover a turn](#/docs/recovery).
+- **Past work in prompts has its own switch.** `CSR_NO_PROMPT_RECALL=1` stops it in all three agents. It stays on by default.
+- **Status says if search works offline.** `csr-engine status` prints `Offline ready: yes`, or names the command to run.
+- **One "no" to what-if questions counts for all three agents.** A later "yes" for one agent stays. A dream card shows how many tokens the look used.
+- **A due compaction is not lost.** If a queued prompt gets in first, the compaction runs when that turn ends. Typing still gives you the countdown first.
+
+The full list is in the [changelog](#/docs/changelog).
 
 ### 10.1.6
 

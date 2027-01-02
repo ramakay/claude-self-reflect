@@ -664,8 +664,7 @@ pub(crate) fn recent_project_episodes_resuming(
         .filter_map(|(_, content, _, ts)| {
             serde_json::from_str::<Episode>(&content)
                 .ok()
-                .filter(episode_carries_state)
-                .filter(|ep| !episode_is_csr_text(ep))
+                .filter(|ep| ep.project == project)
                 .map(|ep| (ep, ts))
         })
         .collect();
@@ -680,7 +679,8 @@ pub(crate) fn recent_project_episodes_resuming(
             Default::default()
         });
     episodes.retain(|(ep, _)| !headless.contains(&ep.session_id));
-    episodes.sort_by(|a, b| b.1.cmp(&a.1));
+    super::episode_selection::newest_revisions(&mut episodes);
+    episodes.retain(|(ep, _)| episode_carries_state(ep) && !episode_is_csr_text(ep));
     promote_predecessor(&mut episodes, predecessor);
     episodes.truncate(limit);
     episodes
@@ -953,7 +953,15 @@ pub(crate) fn format_session_start_tier0_with_native(
             });
         let (retired_while_away, open_proposals, corrections, top_dream) = if host_only {
             still_open.clear();
-            (Vec::new(), 0, Vec::new(), None)
+            let since = (Utc::now() - chrono::Duration::days(7)).to_rfc3339();
+            (
+                Vec::new(),
+                0,
+                storage
+                    .scoped_host_corrections(project, &ep.session_id, &since)
+                    .unwrap_or_default(),
+                None,
+            )
         } else {
             render::project_feeds(storage, project, &ep.timestamp)
         };
@@ -1070,11 +1078,15 @@ fn open_block(
     {
         return None;
     }
-    let stored = storage.newest_native_summary_unanswered(&ep.session_id);
-    let summary = stored.ok().flatten().or_else(|| {
-        let dir = Path::new(input.transcript_path.as_deref()?).parent()?;
-        super::open_items::summary_from_transcript(&dir.join(format!("{}.jsonl", ep.session_id)))
-    })?;
+    let summary = match storage.native_summary_state(&ep.session_id).ok()? {
+        Some(stored) => stored?,
+        None => {
+            let dir = Path::new(input.transcript_path.as_deref()?).parent()?;
+            super::open_items::summary_from_transcript(
+                &dir.join(format!("{}.jsonl", ep.session_id)),
+            )?
+        }
+    };
     super::open_items::block(&summary)
 }
 

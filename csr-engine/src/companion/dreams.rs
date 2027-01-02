@@ -19,6 +19,51 @@ pub const SETTLED: &[&str] = &[
     "rejected",
 ];
 pub const ADOPTED: &[&str] = &["helpful", "ask_claude", "sent"];
+
+/// All readers that supply usage use the Claude-shaped split in the dream log.
+/// New includes fresh input, cache writes and output. The dream's own row is the source.
+pub fn look_token_line(dream: &Value) -> Option<String> {
+    let tokens = super::csr_use::recorded_tokens(&dream["usage"])?;
+    let short = super::pyfmt::short;
+    Some(format!(
+        "This look: {} new, {} from cache",
+        short(tokens.fresh.saturating_add(tokens.out) as f64),
+        short(tokens.cached as f64)
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn look_token_line_uses_the_dream_rows_own_usage() {
+    let row = json!({"kind":"dream","usage":{"input_tokens":2000,"cache_creation_input_tokens":1800,"output_tokens":300,"cache_read_input_tokens":38000}});
+    assert_eq!(
+        look_token_line(&row).as_deref(),
+        Some("This look: 4.1k new, 38k from cache")
+    );
+    assert_eq!(
+        look_token_line(&json!({"kind":"dream","tokens":0,"usage":{}})),
+        None
+    );
+    assert_eq!(look_token_line(&json!({"kind":"dream"})), None);
+}
+
+#[cfg(test)]
+#[test]
+fn pending_setup_decline_stops_the_panel_even_if_settings_are_on() {
+    use super::store::{Store, MACHINE};
+    use crate::setup::consent::{record_dreams_answer, Basis, CARD_ANSWER_KEY};
+
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::new(home.path().to_path_buf());
+    assert!(dreams_on(&paths));
+    let store = Store::at(paths.keep.join("companion.db"));
+    record_dreams_answer(&store, false, Basis::Asked, 1).unwrap();
+    assert!(!dreams_on(&paths));
+    let mut row = store.get(MACHINE, CARD_ANSWER_KEY).unwrap().unwrap();
+    row["applied"] = json!(true);
+    store.set(MACHINE, CARD_ANSWER_KEY, &row).unwrap();
+    assert!(dreams_on(&paths));
+}
 pub fn is_settled(answer: &str) -> bool {
     SETTLED.contains(&answer) || super::dream_verdict::is_verdict_answer(answer)
 }
@@ -251,6 +296,7 @@ impl DreamIndex {
                     "confusing_claude",
                     "should_be",
                     "same_page",
+                    "usage",
                 ] {
                     if item[key].is_null() {
                         item[key] = r[key].clone();
@@ -543,12 +589,42 @@ fn last_matching_look(
         .unwrap_or(Value::Null)
 }
 pub fn dreams_on(paths: &Paths) -> bool {
-    dreams_on_in(&read_json(&paths.home.join(".claude/settings.json")))
+    dreams_on_for(
+        paths,
+        "",
+        &read_json(&paths.home.join(".claude/settings.json")),
+    )
+}
+
+pub(crate) fn setup_declined(store: &super::store::Store) -> bool {
+    store
+        .get(
+            super::store::MACHINE,
+            crate::setup::consent::CARD_ANSWER_KEY,
+        )
+        .ok()
+        .flatten()
+        .is_some_and(|row| pending_decline(&row))
+}
+
+fn pending_decline(row: &Value) -> bool {
+    row["from"] == "setup" && row["value"] == false && row["applied"] != true
 }
 
 pub(crate) fn dreams_on_for(paths: &Paths, sid: &str, claude_settings: &Value) -> bool {
     super::paths::vendor_session(sid).map_or_else(
-        || dreams_on_in(claude_settings),
+        || {
+            let answer = super::store::read_existing::<Value>(
+                &paths.keep,
+                super::store::MACHINE,
+                crate::setup::consent::CARD_ANSWER_KEY,
+            );
+            dreams_on_in(claude_settings)
+                && !answer
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| pending_decline(&row))
+        },
         |(provider, _)| super::neon::native::enabled(paths, provider),
     )
 }

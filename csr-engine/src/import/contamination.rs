@@ -30,8 +30,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::bridge::brief::{BRIEF_HEADER, BRIEF_MAX_BYTES};
 use crate::extraction::provenance::{
-    BRIDGE_SENTINEL, DREAM_SENTINEL, LEARNT_SENTINEL, LESSONS_SENTINEL, OPEN_BLOCK_HEADER,
-    RECAP_SENTINEL,
+    BRIDGE_SENTINEL, DREAM_SENTINEL, HOST_MEMORY_END, HOST_MEMORY_SENTINEL, LEARNT_SENTINEL,
+    LESSONS_SENTINEL, OPEN_BLOCK_HEADER, RECAP_SENTINEL,
 };
 use crate::storage::dream_attribution::{
     DREAM_CARD_PROPOSAL_HEADER, DREAM_CARD_SPAN_BOUNDARIES, DREAM_CARD_TAKE_HEADER, MARKER_PREFIX,
@@ -52,6 +52,7 @@ pub enum ContaminationReason {
     Learnt,
     BridgeItem,
     BridgeBrief,
+    HostMemory,
     OpenBlock,
     MemoryManifest,
     Briefing,
@@ -103,6 +104,7 @@ impl ContaminationReason {
             Self::Learnt => "learnt",
             Self::BridgeItem => "bridge_item",
             Self::BridgeBrief => "bridge_brief",
+            Self::HostMemory => "host_memory",
             Self::OpenBlock => "open_block",
             Self::MemoryManifest => "memory_manifest",
             Self::Briefing => "briefing",
@@ -309,6 +311,9 @@ macro_rules! formatter {
 /// formatter registers here in the same commit that adds it, with a canary
 /// case; `registry_formatters_all_have_a_matrix_case` fails otherwise.
 pub static REGISTRY: &[Formatter] = &[
+    formatter!("host_memory", Engine, HostMemory,
+        "[[CSR:HOST-MEMORY]] + bounded nested payload + [[/CSR:HOST-MEMORY]]",
+        Matcher::Block(m_host_memory)),
     formatter!("recap", Engine, Recap,
         "recap [<age>]: <body> [[CSR:RECAP]] + Last:/Settled:/Now:/Corrected:/Learnt-then-retired while away:/Dreamt:/Next: lines (+ Uncommitted:, ANCHORS (last session's files):, Full state:)",
         Matcher::Block(m_recap)),
@@ -905,6 +910,30 @@ fn m_bridge_brief(doc: &Doc<'_>, at: usize) -> Option<usize> {
             return Some(end + 1);
         }
         end += 1;
+    }
+    None
+}
+
+fn m_host_memory(doc: &Doc<'_>, at: usize) -> Option<usize> {
+    if doc.line(at).trim() != HOST_MEMORY_SENTINEL {
+        return None;
+    }
+    let mut depth = 1usize;
+    let start = doc.byte_of(at);
+    for end in at + 1..doc.len() {
+        if doc.byte_of(end) - start > 64 * 1024 {
+            break;
+        }
+        match doc.line(end).trim() {
+            HOST_MEMORY_SENTINEL => depth += 1,
+            HOST_MEMORY_END => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(end + 1);
+                }
+            }
+            _ => {}
+        }
     }
     None
 }
@@ -1837,6 +1866,7 @@ fn scan_lines(text: &str) -> Vec<Hit> {
                     ContaminationReason::PluginSideNote
                         | ContaminationReason::DreamCardJudgment
                         | ContaminationReason::HandoffDraft
+                        | ContaminationReason::HostMemory
                 ) && body_is_protected(&doc, index, end_line)
                 {
                     continue;

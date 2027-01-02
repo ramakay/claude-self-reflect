@@ -24,6 +24,7 @@ pub enum BridgeLane {
     Codex,
     Neon,
     Agy,
+    Pi,
 }
 
 impl BridgeLane {
@@ -31,6 +32,7 @@ impl BridgeLane {
         match provider {
             Provider::Claude => Self::Claude,
             Provider::Codex => Self::Codex,
+            Provider::Pi => Self::Pi,
             Provider::Agy => Self::Agy,
         }
     }
@@ -40,6 +42,7 @@ impl BridgeLane {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
             Self::Neon => "agy",
+            Self::Pi => "Pi",
             Self::Agy => "agy",
         }
     }
@@ -48,6 +51,7 @@ impl BridgeLane {
         match self {
             Self::Claude => Some(Provider::Claude),
             Self::Codex => Some(Provider::Codex),
+            Self::Pi => Some(Provider::Pi),
             Self::Agy => Some(Provider::Agy),
             Self::Neon => None,
         }
@@ -612,6 +616,7 @@ impl BridgeCardSnapshot {
         match self.viewer() {
             Provider::Claude => "For Claude".to_owned(),
             Provider::Codex => "For Codex".to_owned(),
+            Provider::Pi => "For Pi".to_owned(),
             Provider::Agy => "For agy".to_owned(),
         }
     }
@@ -841,6 +846,7 @@ impl BridgeCardSnapshot {
                 BridgeLane::Codex => 1,
                 BridgeLane::Agy => 2,
                 BridgeLane::Neon => 3,
+                BridgeLane::Pi => 4,
             };
             (role_rank, n.state != "looping, stopped", lane_rank)
         });
@@ -1282,6 +1288,7 @@ impl BridgeSnapshot {
             node.gauge = match node.lane {
                 BridgeLane::Claude => claude,
                 BridgeLane::Codex => codex,
+                BridgeLane::Pi => None,
                 BridgeLane::Agy
                     if node.sessions.is_empty() && node.role.as_deref() == Some("dreamer") =>
                 {

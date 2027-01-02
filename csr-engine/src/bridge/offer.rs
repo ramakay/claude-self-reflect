@@ -137,6 +137,7 @@ pub(crate) fn evaluate_with_weights(
     let src_pct = source.used.round().clamp(0.0, 100.0) as i64;
     let left_pct = (100.0 - target_limit.used).round().clamp(0.0, 100.0) as i64;
     let lane_short = match target_provider {
+        Provider::Pi => "Pi",
         Provider::Agy => "agy",
         Provider::Codex => "Codex",
         Provider::Claude => "Claude",
@@ -217,6 +218,7 @@ impl ContextEdgeTracker {
         let who = match provider {
             Provider::Claude => "Claude",
             Provider::Codex => "Codex",
+            Provider::Pi => "Pi",
             Provider::Agy => "agy",
         };
         let rounded = pct.round().clamp(0.0, 100.0) as i64;

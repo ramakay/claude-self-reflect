@@ -481,7 +481,6 @@ impl Pane {
         );
         ensure!(scope::is_enabled(&self.paths.keep), "bridge is off");
         let room = self.goal_room.clone().context("no room")?;
-        let selected = charter::selected_scope(&self.paths.keep, &room);
         let db = default_path(&self.paths.keep);
         let store = if write {
             ensure!(self.persist && !self.exporting, "view is read-only");
@@ -489,6 +488,7 @@ impl Pane {
         } else {
             BridgeStore::open_read_only(&db)?
         };
+        let selected = store.selected_goal_scope(&room)?;
         Ok((store, room, selected))
     }
 

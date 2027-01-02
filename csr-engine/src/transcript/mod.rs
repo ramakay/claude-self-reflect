@@ -318,13 +318,15 @@ pub fn parse_mirrored_transcript(path: &Path) -> Result<ParsedTranscript> {
 pub fn parse_mirrored_transcript_with(path: &Path, opts: ParseOpts) -> Result<ParsedTranscript> {
     let (reader, failure) = crate::mirror::open_transcript_checked(path)
         .with_context(|| format!("opening mirrored transcript {}", path.display()))?;
-    let mut parsed = parse_transcript_reader(reader, opts);
+    let mut parsed = parse_transcript_reader(secret_read::Reader::new(reader), opts);
     parsed.from_mirror = true;
     parsed.vendor_source_note =
         crate::import::agent_transcripts::source_note(path, dirs::home_dir().as_deref());
     parsed.read_error = failure.lock().ok().and_then(|mut slot| slot.take());
     Ok(parsed)
 }
+
+mod secret_read;
 
 /// [`parse_transcript`] over the first `limit` bytes only, for a caller that
 /// took the file's length earlier and must not see rows appended since.
@@ -454,7 +456,9 @@ fn parse_transcript_reader(reader: impl BufRead, opts: ParseOpts) -> ParsedTrans
 
 pub(crate) fn worktree_history(path: &Path, worktree: &Path) -> Result<ParsedTranscript> {
     let input: Box<dyn BufRead> = if is_mirror_file(path) {
-        Box::new(crate::mirror::open_transcript(path)?)
+        Box::new(secret_read::Reader::new(crate::mirror::open_transcript(
+            path,
+        )?))
     } else {
         Box::new(BufReader::new(File::open(path)?))
     };

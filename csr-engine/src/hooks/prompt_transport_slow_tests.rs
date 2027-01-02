@@ -5,6 +5,23 @@
 use super::tests::{fixture, fixture_over, input, ready, warm};
 use super::*;
 
+#[test]
+fn only_an_exact_rewake_notice_reaches_bridge_before_the_machine_prompt_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("csr-engine.db");
+    let keep = dir.path().join("keep");
+    let wrapped = "<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command \"Stop\": CSR bridge item b1_0000000000000001 is pending. Pull it by ID.\n\n</system-reminder>";
+    let mut input = HookInput {
+        prompt: Some(wrapped.into()),
+        ..Default::default()
+    };
+    assert!(machine_prompt_line(&input, false).is_some());
+    assert!(dispatched_names(&db, &keep, &input).is_some());
+    input.prompt = Some(format!("{wrapped} "));
+    assert!(machine_prompt_line(&input, false).is_some());
+    assert!(dispatched_names(&db, &keep, &input).is_none());
+}
+
 #[tokio::test]
 #[allow(clippy::await_holding_lock)] // Serializes process-wide policy environment during this test.
 async fn absent_and_stale_daemons_fail_open_and_stale_socket_recovers() {

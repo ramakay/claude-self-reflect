@@ -223,6 +223,63 @@ fn prompt_in_second_window_delivers_goals_without_a_verified_seat_stamp() {
 }
 
 #[test]
+fn scope_cleanup_withdraws_once_and_invalidates_only_its_pending_set() {
+    use crate::bridge::goals::lifecycle::{Action, Change};
+    let rig = Rig::new();
+    rig.join("boss");
+    rig.lead("boss");
+    rig.derive(&["Retrieval meets the bench"]);
+    let me = rig.origin("boss");
+    let pending = pending(&rig.keep, &rig.db, &rig.room, &me, rig.now).unwrap();
+    let unrelated = rig
+        .db
+        .propose_goal(
+            &rig.room,
+            &Proposal {
+                scope: "project",
+                title: "Unrelated durable goal",
+                actor: "Owner",
+                origin: "owner",
+                alias: "project",
+                shared: false,
+                candidate: false,
+                criterion: "",
+            },
+        )
+        .unwrap();
+    assert!(pending.current(&rig.db, rig.now));
+    assert!(rig.hook("boss").contains(CANDIDATE));
+    let goal = rig.goal("Retrieval meets the bench");
+    let archive = Change {
+        action: Action::Archive,
+        reason: "Prior release complete",
+        evidence: "owner receipt",
+        successor: None,
+        expires_at: None,
+    };
+    let preview = rig
+        .db
+        .preview_goal_lifecycle(&rig.room, goal.id, &archive)
+        .unwrap();
+    rig.db
+        .change_goal_lifecycle(
+            &rig.room,
+            goal.id,
+            preview.revision,
+            preview.epoch,
+            &archive,
+        )
+        .unwrap();
+    assert!(!pending.current(&rig.db, rig.now));
+    charter::select(&rig.db, &rig.keep, &rig.room, &rig.repo, "10.1.7").unwrap();
+    let withdrawal = rig.hook("boss");
+    assert!(withdrawal.contains("Derived goals (release 10.1.7): none now"));
+    assert!(!withdrawal.contains("Retrieval meets the bench"));
+    assert!(!rig.hook("boss").contains("Disregard the earlier list"));
+    assert_eq!(rig.db.goal(&rig.room, unrelated.id).unwrap(), unrelated);
+}
+
+#[test]
 #[ignore = "Studio prompt-hook benchmark, 200 samples per run"]
 fn benchmark_prompt_hook_with_finished_runs_and_children() {
     use crate::bridge::{
@@ -398,6 +455,7 @@ impl Herdr for Fake<'_> {
     fn run(&self, _socket: &Path, args: &[&str]) -> Option<String> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         match args {
+            ["agent", "read", ..] => Some(crate::bridge::pane_seat::EMPTY_PROMPT.into()),
             ["agent", "list"] => {
                 Some(json!({"result":{"agents":[self.agent()],"type":"agent_list"}}).to_string())
             }

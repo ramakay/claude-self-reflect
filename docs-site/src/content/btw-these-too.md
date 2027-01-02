@@ -1,6 +1,6 @@
 # btw, these too
 
-Small useful things in Self-Reflect 10.1.6, each with how to use it or turn it off.
+Small useful things in Self-Reflect 10.1.7, each with how to use it or turn it off.
 
 ## What each agent gets
 
@@ -64,7 +64,7 @@ Open `http://127.0.0.1:7373/`. It is served on your machine only.
 
 ## Switches
 
-`CSR_NO_RECAP`, `CSR_NO_LEARNT`, `CSR_NO_COMPACT_POINTER`, `CSR_NO_DREAMING`, `CSR_NO_DREAM_INJECT`, `CSR_NO_DREAM_ON_COMPACT`, `CSR_NO_AI_NARRATIVES`, `CSR_NO_MIRROR`, `CSR_NO_SECRET_SCRUB`, `CSR_NO_CODEMAP`, `CSR_NO_BRIDGE`, `CSR_NO_NEON`, `CSR_NO_PANE`, `CSR_NO_HOST_MEMORY`, `CSR_NO_AGY`, `CSR_NO_CODEX_COMPACT`, `CSR_DUCK_AUTO_REVIEW=0`, `CSR_COMPANION_RENDERER=classic`, `CSR_NO_CODEX_IMPORT`, `CSR_NO_JOURNAL_SERVER`, `CSR_MESSAGE_PARTS=0`.
+`CSR_NO_RECAP`, `CSR_NO_LEARNT`, `CSR_NO_COMPACT_POINTER`, `CSR_NO_DREAMING`, `CSR_NO_DREAM_INJECT`, `CSR_NO_DREAM_ON_COMPACT`, `CSR_NO_AI_NARRATIVES`, `CSR_NO_MIRROR`, `CSR_NO_SECRET_SCRUB`, `CSR_NO_CODEMAP`, `CSR_NO_BRIDGE`, `CSR_NO_NEON`, `CSR_NO_PANE`, `CSR_NO_HOST_MEMORY`, `CSR_NO_PROMPT_RECALL`, `CSR_NO_AGY`, `CSR_NO_CODEX_COMPACT`, `CSR_DUCK_AUTO_REVIEW=0`, `CSR_COMPANION_RENDERER=classic`, `CSR_NO_CODEX_IMPORT`, `CSR_NO_JOURNAL_SERVER`, `CSR_MESSAGE_PARTS=0`.
 
 [Configuration](#/docs/configuration) says what each does and which process reads it.
 

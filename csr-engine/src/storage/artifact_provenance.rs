@@ -7,6 +7,87 @@ use serde_json::json;
 use super::{queries, Storage};
 use crate::provenance::{content_hash, ProvenanceEvent, TrustTier};
 
+/// A backfill may not replace real receipts, or restore spans for text changed
+/// since it read the chunk. Check the body in the write transaction.
+pub(super) fn replace_backfill_evidence_batch(
+    conn: &Connection,
+    evidence: &[crate::provenance::ChunkEvidence],
+    expected: Option<&[queries::ProvenanceBackfillRow]>,
+    relink: impl FnOnce(&Connection) -> Result<usize>,
+) -> Result<usize> {
+    if evidence.is_empty() {
+        return Ok(0);
+    }
+    let tx = super::sidechain_provenance::begin_immediate(conn)?;
+    let mut written = 0;
+    for (idx, row) in evidence.iter().enumerate() {
+        if let Some(expected) = expected {
+            let before = &expected[idx];
+            let same_body: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chunks WHERE id=?1 AND content=?2)",
+                params![row.chunk_id, before.content],
+                |r| r.get(0),
+            )?;
+            if !same_body || before.id != row.chunk_id {
+                continue;
+            }
+        }
+        let (count, real): (usize, bool) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(e.receipt_kind='jsonl'),0) FROM chunk_spans s JOIN provenance_events e USING(event_id) WHERE s.chunk_id=?1",
+            [&row.chunk_id], |r| Ok((r.get::<_, i64>(0)? as usize,r.get(1)?)))?;
+        if real {
+            continue;
+        }
+        let mut same = count == row.spans.len();
+        if same {
+            for (span, event) in row.spans.iter().zip(&row.events) {
+                same &= tx.query_row("SELECT EXISTS(SELECT 1 FROM chunk_spans s JOIN provenance_events e USING(event_id) WHERE s.chunk_id=?1 AND s.event_id=?2 AND s.start_char=?3 AND s.end_char=?4 AND s.content_hash=?5 AND e.receipt_kind=?6 AND e.receipt_ref IS ?7 AND e.observed_at=?8)",
+                    params![row.chunk_id,span.event_id,span.start_char as i64,span.end_char as i64,span.content_hash,event.receipt_kind,event.receipt_ref,event.observed_at], |r|r.get::<_,bool>(0))?;
+            }
+        }
+        if !same {
+            queries::replace_chunk_evidence_inner(&tx, row)?;
+            written += 1;
+        }
+    }
+    if written > 0 {
+        relink(&tx)?;
+    }
+    tx.commit()?;
+    Ok(written)
+}
+
+impl Storage {
+    pub(crate) fn replace_backfill_evidence_checked(
+        &self,
+        evidence: &[crate::provenance::ChunkEvidence],
+        expected: &[queries::ProvenanceBackfillRow],
+        few: bool,
+    ) -> Result<usize> {
+        anyhow::ensure!(
+            evidence.len() == expected.len(),
+            "backfill row count changed"
+        );
+        self.with_connection(|conn| {
+            replace_backfill_evidence_batch(conn, evidence, Some(expected), |tx| {
+                if few {
+                    let of: std::collections::BTreeSet<String> = evidence
+                        .iter()
+                        .flat_map(|chunk| &chunk.events)
+                        .map(|event| event.conversation_id.clone())
+                        .collect();
+                    super::sidechain_provenance::relink_conversations(
+                        tx,
+                        &of.into_iter().collect::<Vec<_>>(),
+                    )
+                } else {
+                    super::sidechain_provenance::relink(tx)
+                }
+            })
+        })
+    }
+}
+
 /// Closed table/key mapping. These are internal producer identities, never tags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactKind {

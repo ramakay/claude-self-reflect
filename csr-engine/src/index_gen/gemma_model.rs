@@ -44,9 +44,23 @@ pub(super) fn verify_model() -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn ensure_model() -> Result<()> {
+pub(crate) fn offline_missing() -> Vec<String> {
     let root = dir();
-    let client = reqwest::Client::new();
+    FILES
+        .iter()
+        .filter(|(name, expected)| {
+            !crate::parts::offline::checked_file(&root.join(name), None, expected)
+        })
+        .map(|(name, _)| format!("Gemma {name}"))
+        .collect()
+}
+
+pub(crate) async fn ensure_model() -> Result<()> {
+    let root = dir();
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .build()?;
     for &(name, expected) in FILES {
         let target = root.join(name);
         let existing = target.clone();

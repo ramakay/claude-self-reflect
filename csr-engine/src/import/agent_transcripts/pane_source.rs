@@ -218,6 +218,7 @@ impl View {
                                 .is_some_and(|stem| stem.ends_with(&suffix))
                         })
                 }
+                Provider::Pi => None,
                 Provider::Agy => Some(
                     paths
                         .home
@@ -309,6 +310,7 @@ fn snapshot(paths: &Paths, source: &Path, provider: Provider, id: &str) -> Resul
             codex_rows(source, &mut write)?.as_deref() == Some(id),
             "wrong Codex session"
         ),
+        Provider::Pi => anyhow::bail!("Pi transcript import is unavailable"),
         Provider::Agy => {
             for row in agy::pane_rows(source, &paths.keep)? {
                 write(row)?;

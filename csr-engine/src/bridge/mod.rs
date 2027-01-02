@@ -36,7 +36,7 @@ pub mod goals;
 mod guard;
 pub(crate) mod handoff_config;
 pub(crate) mod helper_assignment;
-mod herdr_wake;
+pub(crate) mod herdr_wake;
 mod host_memory;
 mod independent;
 pub mod instructions;
@@ -48,10 +48,12 @@ pub(crate) mod lead;
 mod loop_guard;
 pub(crate) mod loop_watch;
 mod message_cli;
+pub(crate) mod native_wake;
 pub mod offer;
 pub(crate) mod pane_binding;
 pub(crate) mod pane_seat;
 mod pane_start;
+pub(crate) mod pi_wake;
 mod read_watch;
 pub(crate) mod reader;
 mod recipe;
@@ -71,6 +73,8 @@ pub mod store;
 pub(crate) mod store_lead; // S12 WP2: bridge_lead_terms (declared here, not in store.rs, which is near 2,000 lines)
 pub mod team;
 mod verify;
+pub(crate) mod wake_setting;
+pub mod wake_wait;
 
 #[cfg(test)]
 mod late_edit_tests;

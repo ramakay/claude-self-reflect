@@ -6,9 +6,9 @@ Now and then the Companion asks a model one "what if...?" about your work. This 
 
 | Work | Model | Account that pays | Default |
 |---|---|---|---|
-| A live look in Claude Code | A fork of your Claude session | Your Claude account | On (the **Dreams** setting) |
-| A live look in Codex | Codex | Your ChatGPT plan | On |
-| A live look in agy | agy | Your Google plan | On |
+| A live look in Claude Code | A fork of your Claude session | Your Claude account | On unless you declined Dreams at setup or turned off **Dreams** |
+| A live look in Codex | Codex | Your ChatGPT plan | On unless you declined Dreams at setup or turned it off for Codex |
+| A live look in agy | agy | Your Google plan | On unless you declined Dreams at setup or turned it off for agy |
 | The Neon reader | Google Gemini through agy | Your agy account | Off |
 | The daemon's check of past decisions against git | None | Nobody | On |
 | Nightly episode threads | `claude -p` | Your Claude account | Off (`CSR_DREAM_THREADS=1`) |
@@ -100,12 +100,15 @@ A look uses your tokens. For Claude Code, and Codex when token counts are availa
 
 agy does not provide those session token counts.
 
+When a look's token counts are available, its dream card shows a line such as "This look: 4.1k new, 38k from cache". New tokens include input, cache writes and output. The line covers the look that found the question.
+
 A dream that goes to your agent costs about three extra requests in that session. Each one reads the conversation again from the cache, and the agent may read files to check the dream. That is not part of the budget above.
 
 **What Self-Reflect used**, in the Companion, shows the spend by role and by vendor.
 
 ## Turn it off
 
+- **Decline Dreams at setup** to stop night passes and live looks in Claude Code, Codex and agy. On upgrade, night passes stay off and later per-agent choices are respected. Answer yes to Dreams in a later interactive setup to restore the switches setup turned off.
 - **Dreams** in `/config` (`csr-companion` / Dreams): stops new looks in Claude Code at once. A look already running can still finish.
 - **Codex and agy:** turn off on Dreams, or run `csr-engine setup --what-if codex off` or `csr-engine setup --what-if agy off`.
 - **`CSR_NO_DREAMING=1`**: set it before you start Claude Code. It stops the looks and wins over the setting. To stop the daemon's cycle on macOS too, run `csr-engine setup` with the variable set.

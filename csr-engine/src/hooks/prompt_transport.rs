@@ -14,7 +14,7 @@ use tokio::sync::Semaphore;
 
 use super::prompt_log::DecisionReason;
 use super::HookInput;
-use crate::engine::Engine;
+use crate::{bridge::wake_wait::is_rewake, engine::Engine};
 
 #[path = "prompt_transport_completion.rs"]
 mod completion;
@@ -201,6 +201,8 @@ pub(crate) enum Transport {
     Fallback,
     /// Nothing was injected.
     Unavailable,
+    /// Recall is switched off: nothing was asked for.
+    Off,
 }
 
 impl Transport {
@@ -209,6 +211,7 @@ impl Transport {
             Self::Socket => "socket",
             Self::Fallback => "fallback",
             Self::Unavailable => "unavailable",
+            Self::Off => "skipped",
         }
     }
 }
@@ -235,13 +238,13 @@ fn dispatched_names<'a>(
     input: &HookInput,
 ) -> Option<crate::bridge::team::NameLookup<'a>> {
     let names = crate::bridge::claude::prompt_names(keep, input);
-    pre_dispatch(
+    let dispatch = pre_dispatch(
         db_path,
         input.source.as_deref(),
         input.prompt.as_deref().unwrap_or_default(),
         input.session_id.as_deref(),
-    )
-    .then_some(names)
+    );
+    (dispatch || is_rewake(input.prompt.as_deref())).then_some(names)
 }
 
 /// The timing row for a prompt the client answered silently because a person
@@ -314,7 +317,7 @@ pub fn run_client(db_path: &Path, projects_dir: &Path, started: Instant) {
     // flush-before-mark; no-op when bridge is off or subagent).
     let bridge = crate::bridge::claude::deliver_on_prompt_with_source(&names, &input);
     let mut dream = bridge.dream;
-    if bridge.herdr_wake {
+    if bridge.herdr_wake || is_rewake(input.prompt.as_deref()) {
         if let Some(line) = machine_prompt_line(&input, true) {
             if !LINE_WRITTEN.swap(true, Ordering::SeqCst) {
                 crate::telemetry::append_timing_line(&line);
@@ -423,6 +426,9 @@ pub(crate) async fn resolve_decision(
     started: Instant,
     deliver: impl FnOnce(&str) -> bool,
 ) -> (Option<String>, Transport, Option<DecisionReason>) {
+    if super::prompt_recall_disabled() {
+        return (None, Transport::Off, None);
+    }
     let mut deliver = Some(deliver);
     let cutoff = started + PROCESS_BUDGET.saturating_sub(FALLBACK_MARGIN);
     let socket = exchange(

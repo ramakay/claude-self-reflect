@@ -278,6 +278,7 @@ pub(super) fn color(lane: BridgeLane, t: &Tokens) -> Rgba {
         BridgeLane::Codex => t.asked,
         BridgeLane::Neon => t.sky,
         BridgeLane::Agy => t.mint,
+        BridgeLane::Pi => t.sky,
     }
 }
 

@@ -437,6 +437,7 @@ fn why_evidence_from_a_csr_text_chunk_is_labeled_and_kept() {
         &HashSet::new(),
         &ReinstateTrace::default(),
         &labels,
+        &HashMap::new(),
     );
     assert!(rendered.contains("conv_conv-csr"), "kept: {rendered}");
     assert!(rendered.contains("[CSR text]"), "{rendered}");

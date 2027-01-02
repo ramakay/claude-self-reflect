@@ -965,7 +965,10 @@ fn bridge(s: &State, w: f32, h: f32, p: Palette, reduced: bool) -> El {
     }
     let pitch = ((w - 24.) / shown as f32).min(101.);
     let start = (w - pitch * (shown as f32 - 1.)) * 0.5;
-    let cy = if inset { h * 0.48 } else { h * 0.465 };
+    let show_y = h - if inset { 41. } else { 39. };
+    let cy = (if inset { h * 0.48 } else { h * 0.465 }).min(show_y - 55.);
+    let member_y = cy - 35.;
+    let member_h = (show_y - member_y).min(98.);
     if shown > 1 {
         let span = (shown - 1) as f32 * pitch;
         surface = surface.child(area(start, cy - 0.75, span, 1.5).fill(c(p.dim, 0.45)));
@@ -984,7 +987,7 @@ fn bridge(s: &State, w: f32, h: f32, p: Palette, reduced: bool) -> El {
         if !session.is_empty() && s.pane.arrival_from().iter().any(|from| from == session) {
             glyph = glyph.child(arrival_ring(46.));
         }
-        let node = area(x - pitch / 2., cy - 35., pitch, 98.)
+        let node = area(x - pitch / 2., member_y, pitch, member_h)
             .key(format!("member-{i}"))
             .role("button")
             .label(format!(

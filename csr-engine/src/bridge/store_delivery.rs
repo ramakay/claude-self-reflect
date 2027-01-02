@@ -1,5 +1,5 @@
 //! Subscription streams (`bridge_subscriptions`) and Tier 1 / Tier 2
-//! mid-turn & urgent Stop delivery guards on [`BridgeStore`].
+//! mid-turn and Stop delivery guards on [`BridgeStore`].
 
 use std::path::Path;
 
@@ -26,11 +26,14 @@ pub(super) fn manual_visible(
     conn: &rusqlite::Connection,
     item: &BridgeItem,
     session: &super::SessionRecord,
+    now: f64,
+    history: bool,
 ) -> bool {
-    item.data["manual_queue"] != true || (manual_target(item, session) && conn.query_row(
+    super::super::goals::lifecycle::current_item(conn, item, now, history) &&
+    (item.data["manual_queue"] != true || (manual_target(item, session) && conn.query_row(
         "SELECT pushed_at IS NOT NULL FROM bridge_inbox WHERE recipient=?1 AND item_id=?2",
         params![session.session, item.id], |r| r.get::<_, bool>(0),
-    ).unwrap_or(false))
+    ).unwrap_or(false)))
 }
 
 pub(super) const TARGETED_TO_SESSION_SQL: &str = "(i.to_session = ?1 OR (i.to_session IS NULL AND i.kind = 'decision' AND json_type(i.data, '$.notify_sessions') = 'array' AND EXISTS (SELECT 1 FROM json_each(i.data, '$.notify_sessions') WHERE value = ?1)))";
@@ -133,6 +136,7 @@ pub(super) fn filter_live_context_state(
     }
     Ok(candidates
         .into_iter()
+        .filter(|item| super::super::goals::lifecycle::current_item(conn, item, now, false))
         .filter(|item| {
             if item.kind != ItemKind::ContextState
                 || (item.trust == Trust::Observed && item.data["local_weekly_gate"] == true)
@@ -147,6 +151,14 @@ pub(super) fn filter_live_context_state(
 }
 
 impl BridgeStore {
+    pub(crate) fn current_goal_item(&self, item_id: &str, now: f64) -> bool {
+        self.with_conn(|c| {
+            Ok(super::load_item_by_id(c, item_id)?.is_some_and(|item| {
+                super::super::goals::lifecycle::current_item(c, &item, now, false)
+            }))
+        })
+        .unwrap_or(false)
+    }
     pub(crate) fn addressed_receipt(&self, recipient: &str, item: &str) -> Result<(String, bool)> {
         self.with_conn(|conn| Ok(conn.query_row(
             "SELECT state, pushed_at IS NOT NULL FROM bridge_inbox WHERE recipient=?1 AND item_id=?2",
@@ -496,7 +508,8 @@ impl BridgeStore {
             Ok(candidates
                 .into_iter()
                 // A dream whose line the person must see goes with a prompt only.
-                .find(|item| item.data["with_prompt"] != true && !is_chain_echo_for(item, recipient)))
+                .find(|item| item.data["with_prompt"] != true && !is_chain_echo_for(item, recipient)
+                    && super::super::goals::lifecycle::current_item(conn, item, now, false)))
         })?;
         let Some(item) = item else {
             return Ok(None);
@@ -559,6 +572,20 @@ impl BridgeStore {
         stop_hook_active: bool,
         now: f64,
     ) -> Result<Option<(String, String)>> {
+        Ok(self
+            .prepare_stop_with_wait_candidates(recipient, turn_key, stop_hook_active, now, false)?
+            .map(|(block, id, _)| (block, id)))
+    }
+
+    /// Codex can continue its turn for one wake candidate when no urgent item waits.
+    pub(crate) fn prepare_stop_with_wait_candidates(
+        &self,
+        recipient: &str,
+        turn_key: &str,
+        stop_hook_active: bool,
+        now: f64,
+        allow_wait: bool,
+    ) -> Result<Option<(String, String, bool)>> {
         if stop_hook_active {
             return Ok(None);
         }
@@ -611,21 +638,45 @@ impl BridgeStore {
             let candidates = stmt
                 .query_map(params![recipient, sess.room, now, now - super::PUSH_WINDOW_SECS], row_to_item)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(candidates.into_iter().find(|item| {
+            let allow_wait = allow_wait && sess.provider == crate::bridge::item::Provider::Codex;
+            if let Some(item) = candidates.into_iter().find(|item| {
                 !is_chain_echo_for(item, recipient)
                     && item.data.get("urgent").and_then(Value::as_bool) == Some(true)
-            }))
+            }) {
+                let answer = allow_wait && conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bridge_wait_candidates WHERE item_id = ?1)",
+                    [&item.id], |r| r.get::<_, bool>(0),
+                )?;
+                return Ok(Some((item, answer, false)));
+            }
+            if !allow_wait {
+                return Ok(None);
+            }
+            let Some(sent) = super::super::wake_wait::gap_candidate(conn, recipient, now, true)? else {
+                return Ok(None);
+            };
+            let automatic = sent.item.data["urgent"] != true;
+            if automatic && !super::super::herdr_wake::hourly_available(conn, recipient, now)? {
+                return Ok(None);
+            }
+            Ok(Some((sent.item, true, automatic)))
         })?;
-        let Some(item) = item else {
+        let Some((item, answer, automatic)) = item else {
             return Ok(None);
         };
-        let Some(text) = format_injection(std::slice::from_ref(&item)) else {
+        let Some(mut text) = format_injection(std::slice::from_ref(&item)) else {
             return Ok(None);
         };
-        Ok(Some((text, item.id)))
+        if answer {
+            text.insert_str(
+                text.len() - crate::extraction::provenance::BRIDGE_SENTINEL.len(),
+                "Pull it by ID and answer the sender.\n",
+            );
+        }
+        Ok(Some((text, item.id, automatic)))
     }
 
-    /// Commit a Tier 2 Stop-hook urgent block AFTER stdout flush succeeds.
+    /// Commit a Tier 2 Stop-hook block AFTER stdout flush succeeds.
     pub fn mark_stop_blocked(
         &self,
         recipient: &str,
@@ -634,8 +685,45 @@ impl BridgeStore {
         keep: Option<&Path>,
         now: f64,
     ) -> Result<usize> {
+        self.mark_stop_blocked_with_wake(
+            recipient,
+            turn_key,
+            item_id,
+            keep,
+            now,
+            None::<fn() -> bool>,
+        )
+    }
+
+    /// An automatic Stop delivery must reserve its quota before emitting the block.
+    /// Holding the writer transaction through the flush prevents a concurrent wake
+    /// from consuming the last slot. A failed flush leaves the claim and slot unused.
+    pub(crate) fn mark_stop_blocked_with_wake(
+        &self,
+        recipient: &str,
+        turn_key: &str,
+        item_id: &str,
+        keep: Option<&Path>,
+        now: f64,
+        automatic_emit: Option<impl FnOnce() -> bool>,
+    ) -> Result<usize> {
         let (updated, more) = self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let automatic = automatic_emit.is_some();
+            if let Some(emit) = automatic_emit {
+                let blocked: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bridge_turn_guards
+                     WHERE session = ?1 AND turn_key = ?2 AND stop_blocks >= 1)",
+                    params![recipient, turn_key], |r| r.get(0),
+                )?;
+                if blocked || !super::super::herdr_wake::hourly_available(&tx, recipient, now)?
+                    || super::super::wake_wait::gap_candidate(&tx, recipient, now, true)?
+                        .is_none_or(|sent| sent.item.id != item_id)
+                    || !emit()
+                {
+                    return Ok((0, true));
+                }
+            }
             let updated = tx.execute(
                 "UPDATE bridge_inbox SET state = 'pushed', pushed_at = ?3
                  WHERE recipient = ?1 AND item_id = ?2 AND state = 'pending'",
@@ -650,6 +738,25 @@ impl BridgeStore {
                         updated_at = excluded.updated_at",
                     params![recipient, turn_key, now],
                 )?;
+                // A Codex Stop delivery consumes the wake claim without starting a new turn.
+                let claimed = tx.execute(
+                    "INSERT OR IGNORE INTO bridge_herdr_wakes
+                         (item_id, room, recipient, provider, sent_at, turn_key, saw_hook)
+                     SELECT i.id, i.room, s.session, s.provider, ?4, ?3, 1
+                     FROM bridge_wait_candidates c
+                     JOIN bridge_items i ON i.id = c.item_id
+                     JOIN bridge_sessions s ON s.session = ?1 AND s.room = i.room
+                     WHERE i.id = ?2 AND s.provider = 'codex' AND i.to_session = ?1",
+                    params![recipient, item_id, turn_key, now],
+                )?;
+                if automatic {
+                    anyhow::ensure!(claimed == 1, "automatic Stop claim was not recorded");
+                    tx.execute("DELETE FROM bridge_auto_wake_times WHERE sent_at <= ?1", [now - 3600.])?;
+                    tx.execute(
+                        "INSERT INTO bridge_auto_wake_times (item_id, recipient, sent_at) VALUES (?1, ?2, ?3)",
+                        params![item_id, recipient, now],
+                    )?;
+                }
             }
             let more = has_pending_addressed_conn(&tx, recipient, now)?;
             tx.commit()?;
