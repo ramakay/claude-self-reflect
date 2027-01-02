@@ -92,6 +92,14 @@ fn mirror_recovery_preserves_the_only_copy_and_reconciles_returning_sources() {
         }
         fs::write(&zst, &damaged).unwrap();
         fs::remove_file(&source).unwrap();
+        // A pass checks the length before sealing. Direct callers of seal_file
+        // must also refuse to repack a damaged mirror when its source is gone.
+        assert!(!mirror.seal_file(rel).unwrap());
+        assert!(
+            fs::read(&zst).unwrap() == damaged,
+            "direct seal changed bytes"
+        );
+        assert_eq!(rig.storage.mirror_row(rel).unwrap().as_ref(), Some(&row));
         for _ in 0..2 {
             let pass = mirror.sync_pass(None);
             assert_eq!((pass.errors, pass.sealed, pass.synced), (1, 0, 0));
