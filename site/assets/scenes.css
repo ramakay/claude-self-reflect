@@ -248,3 +248,5 @@
 @keyframes sc-lb-plain { from { box-shadow: var(--raise), 0 0 0 0 var(--accent); } }
 @keyframes sc-lb-x { 0% { left: 0; opacity: 0; } 15%, 85% { opacity: 1; } 100% { left: 100%; opacity: 0; } }
 @keyframes sc-lb-y { 0% { top: 0; opacity: 0; } 15%, 85% { opacity: 1; } 100% { top: 100%; opacity: 0; } }
+/* Another window is in front (film.js marks the page): every scene holds its place. */
+[data-away] [data-run], [data-away] [data-run] *, [data-away] [data-run] ::before, [data-away] [data-run] ::after { animation-play-state: paused !important; }

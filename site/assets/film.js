@@ -1,13 +1,13 @@
 // The film on the homepage.
 //
-// still: the headline stands on the waiting frame. play: the film runs. end: it holds its last frame.
+// still: the headline takes turns on the waiting frame (say.js). play: the headline fades and the film runs. end: the end card
+// opens over the last frame, where a tile can play a small film of its own, and stays until the film is out of sight; then the headline comes back. The film starts by itself once, after one round of the headline; after that, with its button.
 //
 // The film has one or two parts on one timeline (data-parts in index.html). The first is the hook. The second,
 // the chapters, is fetched only once the hook has run for a while, or when someone picks a chapter.
 // Words and chapter names come from two WebVTT files with times of the whole film. No time stands in this file.
 (() => {
   const VOICE = ''; // the narration is inside the film files; '-name' picks hero-1080-name.mp4 and so on
-  const WAIT = 2500; // how long the headline stands before the film starts
   const FETCH_REST = 0.4; // the share of the hook that has to run before the rest is fetched
 
   const $ = (s, el = document) => el.querySelector(s);
@@ -15,7 +15,6 @@
   const film = $('.film');
   const calm = matchMedia('(prefers-reduced-motion: reduce)');
   const upright = matchMedia('(max-aspect-ratio: 1/1)');
-  const wide = matchMedia('(min-width: 1281px)');
   const videos = [...film.querySelectorAll('.film-video')];
   const names = film.dataset.parts.split(' ');
   const parts = names.map((name, i) => ({ name, video: videos[i] }));
@@ -29,16 +28,18 @@
   const line = $('.film-line', film);
   const chapterName = $('.film-now', film);
   const introLink = $('.film-intro a', film);
-  const endLink = $('.film-end a', film);
+  const endCard = $('.film-end', film);
   const ambient = $('.film-ambient', film).getContext('2d', { willReadFrequently: true });
 
   let at = 0; // the part on screen
   let words = [];
   let chapters = [];
   let invited = false;
-  let waiting = 0;
   let still = 0;
+  let waiting = 0;
   let watching = false;
+  let extra = null; // the end-card film on screen, or null for the big one
+  const big = {};
   const asked = new URLSearchParams(location.search).get('t'); // ?t=12 holds one frame, for checks
   let hold = asked !== null && Number.isFinite(+asked) ? Math.max(0, +asked) : null;
 
@@ -46,9 +47,8 @@
   // Someone who asks to save data, or is on a 2g or 3g link, gets the still picture until they press Play.
   const thrifty = () => Boolean(navigator.connection?.saveData) || /(2g|3g)$/.test(navigator.connection?.effectiveType ?? '');
   // AV1 first, H.264 where it cannot play. One file is picked before anything is fetched, so only one is.
-  // AV1 comes in 1080 and phone sizes only; the 1080 file is lighter than the H.264 720, so every wide screen takes it.
   let av1 = document.createElement('video').canPlayType('video/mp4; codecs="av01.0.08M.10, mp4a.40.2"') !== '';
-  const file = (part) => `assets/film/${part.name}-${upright.matches ? 'phone' : av1 || wide.matches ? '1080' : '720'}${VOICE}${av1 ? '.av1' : ''}.mp4`;
+  const file = (part) => `assets/film/${part.name}-${upright.matches ? 'phone' : '1080'}${VOICE}${av1 ? '.av1' : ''}.mp4`;
   const idleFile = () => {
     const h264 = upright.matches ? idle.dataset.idlePhone : idle.dataset.idle;
     return av1 && h264 ? h264.replace(/\.mp4$/, '.av1.mp4') : h264;
@@ -57,6 +57,28 @@
   const time = () => (at === 0 ? 0 : starts(at)) + video().currentTime;
   const length = () => chapters.at(-1)?.end ?? parts[0].video.duration ?? 0;
   const running = () => !video().paused && !video().ended;
+
+  // Out of sight, in a tab nobody looks at, or behind the window in use, nothing plays and nothing is drawn. A film that ran goes
+  // on from the same frame. One that plays with sound goes on behind another window: someone is listening.
+  let inView = true;
+  let held = false; // the film was stopped here, not by the person
+  let away = false; // the person works in another window
+  let back = -Infinity; // when they came back
+  const heard = () => running() && !video().muted;
+  const unseen = () => !inView || document.hidden || (away && !heard());
+  const loopIdle = () => {
+    if (idle.getAttribute('src') && film.dataset.state === 'still' && !unseen() && !calm.matches) idle.play().catch(() => {});
+    else idle.pause();
+  };
+  const rest = () => {
+    if (unseen()) {
+      if (running()) { held = true; video().pause(); }
+    } else if (held) {
+      held = false;
+      if (film.dataset.state === 'play' && !calm.matches) video().play().catch(() => {});
+    }
+    loopIdle();
+  };
 
   /* ---------------------------------------------------------------- files */
   const seconds = (s) => s.split(':').reduce((sum, x) => sum * 60 + Number(x), 0);
@@ -86,7 +108,7 @@
   const state = (name) => {
     film.dataset.state = name;
     introLink.tabIndex = name === 'still' ? 0 : -1;
-    endLink.tabIndex = name === 'end' ? 0 : -1;
+    endCard.inert = name !== 'end';
   };
   const bring = (i) => { // show one part; the other keeps its place but leaves the screen
     at = i;
@@ -102,13 +124,8 @@
   const small = Object.assign(document.createElement('canvas'), { width: 128, height: 72 }).getContext('2d');
   const [SIDE, FOOT] = [0.03, 0.05]; // the slice of the picture that fills a side, and the strip under it
   let drawn = 0;
-  let inView = true;
-  // At most 15 drawings a second while the film runs, none while it is out of sight. A pause or a seek draws once.
+  // At most 10 drawings a second while the film runs, none while it is out of sight. A pause or a seek draws once.
   const soften = (from, w, h) => {
-    const moving = running();
-    const now = performance.now();
-    if (!inView || (moving && now - drawn < 62)) return;
-    drawn = now;
     const c = ambient.canvas;
     if (c.width !== 64) [c.width, c.height] = [64, 36];
     if (calm.matches) { // no moving picture behind: one flat colour of the frame
@@ -144,7 +161,9 @@
   const paint = () => {
     const live = video().hasAttribute('data-frame');
     const [from, w, h] = live ? [video(), video().videoWidth, video().videoHeight] : [poster, poster.naturalWidth, poster.naturalHeight];
-    if (!w) return;
+    const now = performance.now();
+    if (!w || unseen() || (running() && now - drawn < 98)) return; // each look reads the picture back from the graphics chip
+    drawn = now;
     try {
       const [cw, ch] = [w * 0.07, h * 0.1];
       if (!upright.matches) {
@@ -164,7 +183,7 @@
         const up = Math.max(0, (164 - l) / (255 - l));
         return c.map((v) => v + (255 - v) * up);
       });
-      const pace = rows && running() ? 0.2 : 1;
+      const pace = rows && running() ? 0.4 : 1;
       rows = next.map((c, y) => c.map((v, k) => (rows ? rows[y][k] + (v - rows[y][k]) * pace : v)));
       rows.forEach((c, y) => { ambient.fillStyle = `rgb(${c.map(Math.round).join(' ')})`; ambient.fillRect(0, y, 2, 1); });
       root.dataset.film = inks.top;
@@ -196,7 +215,19 @@
     if (video().requestVideoFrameCallback) video().requestVideoFrameCallback(watch);
     else setTimeout(watch, 80);
   };
-  new IntersectionObserver(([e]) => { inView = e.isIntersecting; if (inView) show(); }).observe(film);
+  new IntersectionObserver(([e]) => { inView = e.isIntersecting; if (!inView) reopen(); rest(); if (inView) show(); }).observe(film);
+  document.addEventListener('visibilitychange', () => { rest(); if (!document.hidden) show(); });
+  const leave = (gone) => {
+    if (gone === away) return;
+    away = gone;
+    if (!gone && held) back = performance.now();
+    root.toggleAttribute('data-away', gone);
+    rest();
+    if (!gone) show();
+  };
+  addEventListener('blur', () => leave(!document.hasFocus()));
+  addEventListener('focus', () => leave(false));
+  addEventListener('pointerdown', () => leave(false));
   // The menu links and the chapter names stand back while the film runs and nobody moves.
   const moved = () => {
     root.removeAttribute('data-quiet');
@@ -220,13 +251,56 @@
       if (part.video.paused) { state('still'); show(); }
       return;
     }
-    idle.pause();
     state('play');
+    rest();
     show();
     moved();
     if (invited || !part.video.muted || calm.matches) return;
     invited = true;
     sound.setAttribute('data-invite', '');
+  };
+  // A tile with data-film plays its own small film in the same frame, then the card comes back and offers its part of the page.
+  // Without this script, or before a film exists, the tile is a plain link to that part.
+  const more = $('.film-more', film);
+  const swap = async (tile) => {
+    const v = parts[0].video;
+    if (!extra) Object.assign(big, { words, chapters, more: big.more ?? more.innerHTML });
+    extra = tile;
+    v.pause();
+    v.removeAttribute('data-frame');
+    at = 0;
+    parts[0].name = tile ? tile.dataset.film : names[0];
+    words = tile ? [] : big.words;
+    chapters = tile ? [{ start: 0, end: +tile.dataset.seconds, text: $('b', tile).textContent }] : big.chapters;
+    drawChapters();
+    v.src = file(parts[0]);
+    if (!tile) { more.innerHTML = big.more; return; }
+    const link = Object.assign(document.createElement('a'), { href: tile.hash, textContent: tile.dataset.read ?? `Read about ${$('b', tile).textContent}` });
+    more.replaceChildren(link, ', or pick another.');
+    const [w, c] = await Promise.all([cues(`assets/film/${tile.dataset.film}.en.vtt`), cues(tile.dataset.chapters)]);
+    if (extra !== tile) return;
+    words = w;
+    if (c.length > 1) { chapters = c; drawChapters(); }
+    show();
+  };
+  endCard.addEventListener('click', (e) => {
+    const tile = e.target.closest('a[data-film]');
+    if (!tile || calm.matches || e.metaKey || e.ctrlKey || e.shiftKey) return;
+    e.preventDefault();
+    swap(tile);
+    go(0);
+    play.focus({ preventScroll: true });
+  });
+  // Back to the headline, once nobody can see the end card.
+  const reopen = () => {
+    if (film.dataset.state !== 'end' || calm.matches) return;
+    parts.forEach((p) => { p.video.pause(); p.video.removeAttribute('data-frame'); });
+    at = 0;
+    if (extra) swap(null);
+    state('still');
+    if (parts[0].video.readyState) parts[0].video.currentTime = 0;
+    loopIdle();
+    show();
   };
   // A film with no sound must not look like a broken button.
   const silent = (v) => {
@@ -251,6 +325,7 @@
       state('end');
       show();
       moved();
+      if (!inView) reopen();
     });
     v.addEventListener('error', () => {
       if (!v.getAttribute('src')) return;
@@ -267,9 +342,9 @@
   });
 
   play.addEventListener('click', () => {
-    if (film.dataset.state !== 'play') { if (parts[0].video.error) parts[0].video.removeAttribute('src'); go(0); }
-    else if (running()) video().pause();
-    else video().play();
+    if (film.dataset.state !== 'play') { if (parts[0].video.error) parts[0].video.removeAttribute('src'); if (extra) swap(null); go(0); }
+    else if (running()) { if (performance.now() - back > 600) video().pause(); } // the click that brought the window back already started it
+    else { held = false; video().play(); }
   });
   sound.addEventListener('animationend', (e) => { if (e.target === sound) sound.removeAttribute('data-invite'); });
   sound.addEventListener('click', () => {
@@ -292,13 +367,18 @@
   });
   upright.addEventListener('change', () => { // the phone was turned
     const [t, on] = [video().currentTime, running()];
-    for (const p of parts) if (p.video.getAttribute('src')) p.video.src = file(p);
+    for (const p of parts) if (p.video.getAttribute('src')) { p.video.removeAttribute('data-frame'); p.video.src = file(p); }
+    if (idle.getAttribute('src')) { // the waiting loop has two shapes too
+      idle.removeAttribute('data-frame');
+      idle.src = idleFile();
+      loopIdle();
+    }
+    show();
     video().addEventListener('loadedmetadata', () => { video().currentTime = t; if (on) video().play(); }, { once: true });
   });
   calm.addEventListener('change', () => {
     show();
     if (!calm.matches) return;
-    clearTimeout(waiting);
     video().pause();
     idle.pause();
   });
@@ -309,7 +389,7 @@
     const [t, on] = [el.currentTime, !el.paused];
     av1 = false;
     el.src = el === idle ? idleFile() : file(parts.find((p) => p.video === el));
-    el.addEventListener('loadedmetadata', () => { el.currentTime = t; if (on || el === idle) el.play().catch(() => {}); }, { once: true });
+    el.addEventListener('loadedmetadata', () => { el.currentTime = t; if (el === idle) loopIdle(); else if (on) el.play().catch(() => {}); }, { once: true });
   });
 
   /* ---------------------------------------------------------------- the chapter line and the words */
@@ -351,7 +431,9 @@
   state('still');
   drawChapters();
   show();
-  if (!poster.complete) poster.addEventListener('load', show);
+  poster.addEventListener('load', show); // also after a turn: the other shape
+  new ResizeObserver(([e]) => film.style.setProperty('--say', `${Math.ceil(e.borderBoxSize?.[0].blockSize ?? e.contentRect.height)}px`)).observe($('.film-intro', film));
+  addEventListener('resize', () => requestAnimationFrame(show));
   parts[0].video.addEventListener('loadedmetadata', () => { if (chapters.length === 1 && !chapters[0].text) { drawChapters(chapters.length = 0); show(); } });
   Promise.all([cues(film.dataset.words), cues(film.dataset.chapters)]).then(([w, c]) => {
     words = w;
@@ -376,15 +458,15 @@
     if (loop) {
       idle.src = loop;
       idle.addEventListener('playing', () => { if (film.dataset.state === 'still') idle.setAttribute('data-frame', ''); });
-      idle.play().catch(() => {});
+      loopIdle();
     }
-    // Start after a short look at the headline, and only for someone who is looking at it.
+    // After one round of the headline (say.js says so), and only for someone who is looking at it.
     const ready = () => {
       if (film.dataset.state !== 'still' || running()) return;
-      const seen = !document.hidden && film.getBoundingClientRect().bottom > innerHeight * 0.5;
-      if (seen && parts[0].video.readyState >= 3) go(0);
+      const seen = !document.hidden && !away && film.getBoundingClientRect().bottom > innerHeight * 0.5;
+      if ('said' in film.dataset && seen && parts[0].video.readyState >= 3) go(0);
       else waiting = setTimeout(ready, 400);
     };
-    waiting = setTimeout(ready, WAIT);
+    waiting = setTimeout(ready, 400);
   }
 })();

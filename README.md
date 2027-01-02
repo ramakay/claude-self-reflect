@@ -45,7 +45,7 @@ Import, index and search run on your machine, in one Rust binary with SQLite ins
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs-site/public/images/readme/loop-still-dark.webp">
   <source media="(prefers-reduced-motion: reduce)" srcset="docs-site/public/images/readme/loop-still-light.webp">
   <source media="(prefers-color-scheme: dark)" srcset="docs-site/public/images/readme/loop-dark.webp">
-  <img src="docs-site/public/images/readme/loop-light.webp" alt="A 15-second loop with an invented example. In Claude Code someone asks why refund retries stop at five. Self-Reflect finds the reason in a past Codex session: the payment provider blocks the sixth. In the panel beside it, a click opens a dream, Ask sends its question to the agent, and the Bridge page shows three agents at work.">
+  <img src="docs-site/public/images/readme/loop-light.webp" alt="A 15-second loop with an invented example. In Claude Code someone asks why retries wait a random time. Self-Reflect finds the reason in a past Codex session: so the refunds never all come back at once. In the panel beside it, a click opens a dream, Ask sends its question to the agent, and the Bridge page shows three agents at work.">
 </picture></p>
 
 You ask in plain words. The answer can come from another agent's session. In the panel, a dream's question goes to your agent after five seconds or with one press, and the answer comes back.

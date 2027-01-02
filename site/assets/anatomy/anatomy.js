@@ -1,4 +1,5 @@
-// The machine, part by part. The texts and their order are in the HTML list; nothing to change here for a new heading.
+// The machine, part by part. The rows and their order are in the HTML (.an-row); nothing to change here for a new one.
+// One row is open at a time. It says which part of the machine lights up and which picture stands beside it.
 // The drawing (machine.js, machine.html) and the panel pictures load only when they are needed.
 
 /* Timing of the light, in ms. Chosen by eye: long enough to read a panel, never a flash. The change itself takes 1.8 s (--an-fade), of which the eye sees about 0.8 s. */
@@ -21,7 +22,7 @@ const note = $('.an-side .an-note');
 const folder = root.dataset.pictures, kind = root.dataset.kind || 'webp';
 const ratio = (size) => { const [w, h] = size.split('x').map(Number); return { w, h }; };
 { const { w, h } = ratio(root.dataset.size); root.style.setProperty('--an-ratio', `${w} / ${h}`); root.style.setProperty('--an-w', w / h); }
-const chapters = [...root.querySelectorAll('.an-ch')].map((el) => {
+const chapters = [...root.querySelectorAll('.an-row')].map((el) => {
   const { w, h } = ratio(el.dataset.size || root.dataset.size);
   // data-ends="798": the picture ends at that line, with a margin of its own ground under it. Light and dark alike.
   const ends = +el.dataset.ends || h, tail = ends < h ? 34 : 0, tall = ends + tail;
@@ -59,8 +60,9 @@ let layout = '', line = .5;
 function place(view) {
   const s = stage.getBoundingClientRect(), f = free.getBoundingClientRect();
   if (view !== 'whole' || layout === 'narrow') return { size: [s.width, s.height - (layout === 'narrow' ? pick.offsetHeight : 0)], free: [f.x - s.x, f.y - s.y, f.width, f.height] };
-  const top = parseFloat(getComputedStyle(stage).paddingTop), side = Math.max(24, s.width * .04);
-  return { size: [s.width, s.height], free: [side, top, s.width - side * 2, s.height - top - 30] };
+  // Before the first stop the whole machine stands beside the first slide's words.
+  const top = parseFloat(getComputedStyle(stage).paddingTop), side = Math.max(24, s.width * .04), words = $('.an-hook-agent .an-text').getBoundingClientRect(), from = words.right - s.x + 28;
+  return { size: [s.width, s.height], free: [from, top, s.width - side - from, s.height - top - 30] };
 }
 function arrange() {
   const css = getComputedStyle(root), next = css.getPropertyValue('--an-layout').trim();
@@ -68,7 +70,7 @@ function arrange() {
   if (next !== layout) {
     layout = next;
     for (const c of chapters) {
-      (layout === 'wide' ? desk : c.el).append(c.fig);
+      (layout === 'wide' ? desk : c.el.querySelector('.an-body')).append(c.fig);
       delete c.fig.dataset.up;
       c.fig.style.zIndex = '';
       settle(c.fig, light);
@@ -85,7 +87,7 @@ let mode = 'both', picked = false, light = theme(), now = null, timer = 0, turne
 function settle(fig, to, how = '') { fig.dataset.how = how; fig.dataset.light = to; }
 function rest(ms) {
   clearTimeout(timer);
-  if (mode !== 'both' || calm() || !now || !near || document.hidden) return;
+  if (mode !== 'both' || layout === 'narrow' || calm() || !now || !near || document.hidden) return;
   timer = setTimeout(turn, ms);
 }
 function turn() {
@@ -177,13 +179,51 @@ document.addEventListener('visibilitychange', () => rest(FIRST));
 
 /* ------------------------------------------------------------ the chapter you are in */
 let drawing = null, view = '', active = null, soon = 0, queued = false;
+const rows = $('.an-ex'), who = $('.an-who'), sets = [...rows.querySelectorAll('.an-set')];
+let open = chapters.find((c) => c.el.open);
+
+function unfold(c) {                // one row of a set is open; the others close
+  for (const x of chapters) if (x !== c && x.el.parentNode === c.el.parentNode) x.el.open = false;
+  c.el.open = true;
+  open = c;
+  queue();
+}
+function side(name) {
+  for (const s of sets) s.hidden = s.dataset.side !== name;
+  who.querySelector(`[value="${name}"]`).checked = true;
+  const mine = chapters.filter((c) => c.el.parentNode.dataset.side === name);
+  unfold(mine.find((c) => c.el.open) ?? mine[0]);
+}
+who.addEventListener('change', (e) => side(e.target.value));
+rows.addEventListener('click', (e) => {
+  const sum = e.target.closest('summary'), c = sum && chapters.find((x) => x.el === sum.parentNode);
+  if (!c || c.el.open) return;      // an open row closes by itself
+  e.preventDefault();
+  const y = sum.getBoundingClientRect().top;
+  unfold(c);
+  // Under a tall picture that has just closed, the row you pressed would run away: it stays under the finger.
+  if (layout !== 'wide') scrollBy({ top: sum.getBoundingClientRect().top - y, behavior: 'instant' });
+});
+// A link to a feature chooses its set and opens its row.
+function follow() {
+  const to = location.hash.length > 1 && document.getElementById(location.hash.slice(1));
+  const c = to && chapters.find((x) => x.el === to);
+  if (c) { side(c.el.parentNode.dataset.side); unfold(c); }
+  else if (to === rows) side('you');
+  if (c || to === rows) (c && layout !== 'wide' ? c.el : rows).scrollIntoView({ behavior: 'instant' });
+}
+addEventListener('hashchange', follow);
+// The browser goes to a link's target once more when the page has loaded. Then the whole screen comes back, unless somebody has moved.
+const hands = new AbortController();
+for (const e of ['wheel', 'touchstart', 'keydown', 'pointerdown']) addEventListener(e, () => hands.abort(), { passive: true, signal: hands.signal });
+addEventListener('load', () => requestAnimationFrame(() => setTimeout(() => { if (!hands.signal.aborted) follow(); hands.abort(); }, 60)), { signal: hands.signal });
 
 function sync() {
   queued = false;
-  // The first chapter is taken a little earlier, so the big machine has moved aside before the text gets there.
-  const h = innerHeight, early = layout === 'narrow' ? 0 : .15;
-  let c = null;
-  for (const x of chapters) { if (x.el.getBoundingClientRect().top <= h * (line + (c ? 0 : early))) c = x; else break; }
+  // The rows are taken a little early, so the big machine has moved aside before the text gets there.
+  const h = innerHeight, top = rows.getBoundingClientRect().top;
+  root.toggleAttribute('data-you', layout === 'narrow' && top < stage.getBoundingClientRect().bottom);   // on a phone the machine steps aside
+  const c = top <= h * (line + (layout === 'narrow' ? 0 : .15)) ? open : null;
   const next = c ? c.part : 'whole';
   if (next !== view || c !== active) {
     view = next;
@@ -192,26 +232,20 @@ function sync() {
     root.toggleAttribute('data-taken', !!c);
     if (c) read.textContent = c.el.dataset.machine;
     drawing?.show(view);
-    // A quick scroll past a chapter does not load its pictures. The next pair comes when this one is there.
+    // The next row's pair comes when this one is there.
     clearTimeout(soon);
-    const i = chapters.indexOf(c);
-    if (c) soon = setTimeout(() => load(c).then(() => { if (active === c) load(chapters[i + 1]); }), c.load ? 0 : 170);
+    const after = c && chapters[chapters.indexOf(c) + 1];
+    if (c) soon = setTimeout(() => load(c).then(() => { if (active === c) load(after); }), 0);
   }
   // The first pair comes when the section comes into view, not with the page.
-  if (!c && root.getBoundingClientRect().top < h - 2) load(chapters[0]);
+  if (!c && root.getBoundingClientRect().top < h - 2) load(open);
   if (layout === 'wide') return look(c);
-  const top = layout === 'narrow' ? stage.getBoundingClientRect().bottom : 0;
-  let best = null, most = .6;
-  if (h - top > 80) for (const x of chapters) {
-    const r = x.fig.firstChild.getBoundingClientRect();
-    const share = (Math.min(r.bottom, h) - Math.max(r.top, top)) / Math.min(r.height, h - top);
-    if (share > most) { most = share; best = x; }
-    // Out of sight: back to the visitor's own light, so it starts there when it comes again.
-    if (share <= 0 && mode === 'both' && x.fig.dataset.light !== theme()) settle(x.fig, theme());
-  }
-  look(best);
+  const r = open.fig.firstChild.getBoundingClientRect(), share = (Math.min(r.bottom, h) - Math.max(r.top, 0)) / Math.min(r.height || 1, h);
+  // Out of sight: back to the visitor's own light, so it starts there when it comes again.
+  if (share <= 0 && mode === 'both' && open.fig.dataset.light !== theme()) settle(open.fig, theme());
+  look(share > .6 ? open : null);
 }
-const queue = () => { if (!queued) { queued = true; requestAnimationFrame(sync); } };
+function queue() { if (!queued) { queued = true; requestAnimationFrame(sync); } }
 
 new IntersectionObserver(([e]) => {
   near = e.isIntersecting;
@@ -239,6 +273,9 @@ const after = () => idle(() => { if (!navigator.connection?.saveData) bring(); }
 document.readyState === 'complete' ? after() : addEventListener('load', after, { once: true });
 
 stage.hidden = false;
+who.hidden = false;
 arrange();
 comfort();
+side('you');
+follow();
 sync();

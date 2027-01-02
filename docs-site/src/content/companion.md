@@ -63,7 +63,7 @@ The session as a story, newest first. Each row starts with one word, such as ask
 
 One "what if" question at a time, with what it rests on. Answer it with **Helpful**, **Considered**, **Not relevant** or **Ask**. For a few seconds, **Undo** or `u` takes an answer back. [How the Companion thinks](#/docs/how-the-companion-thinks) says where the questions come from.
 
-![The Dreams page with invented data: the question What if a sixth retry reaches the provider, four answers, the reason under it, and the last 30 days in this project: Agent accepted 6 of 14 (43%)](images/pane/panel-dreams.webp)
+![The Dreams page with invented data: the question What if the provider says when to retry, four answers, the reason under it, and the last 30 days in this project: Agent accepted 6 of 14 (43%)](images/pane/panel-dreams.webp)
 
 ### Usage
 
