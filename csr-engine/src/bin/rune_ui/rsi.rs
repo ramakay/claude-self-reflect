@@ -175,6 +175,11 @@ pub(super) fn embedded_summary(
     reduced: bool,
     active_dream: bool,
 ) -> El {
+    // Dreams has a dark surface even when the surrounding Home is light.
+    let mut p = p;
+    p.fg = tiles::DREAM_INK.lit;
+    p.dim = tiles::DREAM_INK.rest;
+    p.accent = tiles::DREAM_INK.accent;
     summary_inner(s, w, h, p, reduced, active_dream).key("embedded-rsi")
 }
 
